@@ -11,8 +11,14 @@ pub const GUID_DAIMON_PROFILE_ZH_CN: GUID =
 /// Windows LANGID for Simplified Chinese (PRC).
 pub const LANGID_ZH_CN: u16 = 0x0804;
 
+/// Human-readable name registered with TSF.
+pub const DAIMON_DISPLAY_NAME: &str = "Daimon IME";
+
 /// Named Pipe endpoint shared by the TSF shell and the daemon process.
 pub const IPC_PIPE_NAME: &str = r"\\.\pipe\DaimonImeIpcV1";
+
+/// SDDL allowing Low/AppContainer/Medium/High integrity processes to connect safely.
+pub const IPC_PIPE_SDDL: &str = "D:(A;;GRGW;;;WD)(A;;GRGW;;;AC)S:(ML;;NW;;;LW)";
 
 /// Binary IPC wire format version.
 pub const IPC_PROTOCOL_VERSION: u16 = 1;

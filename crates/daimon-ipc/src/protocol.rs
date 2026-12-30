@@ -47,6 +47,37 @@ pub struct KeyEvent {
     pub is_key_up: bool,
 }
 
+/// Modifier bit flags packed into `KeyEvent::modifiers`.
+pub mod modifiers {
+    pub const SHIFT: u8 = 0b0001;
+    pub const CTRL: u8 = 0b0010;
+    pub const ALT: u8 = 0b0100;
+    pub const CAPS_LOCK: u8 = 0b1000;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CaretRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateItem {
+    pub text: String,
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompositionState {
+    pub preedit: String,
+    pub candidates: Vec<CandidateItem>,
+    pub selected: u16,
+    pub page_index: u16,
+    pub total_candidates: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyAction {
     PassThrough,
@@ -58,12 +89,20 @@ pub enum IpcRequest {
     Hello(ClientHello),
     Key(KeyEvent),
     FocusChanged { has_focus: bool, is_password: bool },
+    UpdateCaret(CaretRect),
+    Reset,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcResponse {
     Ack(DaemonAck),
     Action(KeyAction),
+    StateUpdate {
+        consume: bool,
+        commit_text: Option<String>,
+        composition: Option<CompositionState>,
+        mode: InputMode,
+    },
     Ok,
 }
 
@@ -80,11 +119,14 @@ pub enum DecodeError {
 const TAG_REQ_HELLO: u8 = 0x01;
 const TAG_REQ_KEY: u8 = 0x02;
 const TAG_REQ_FOCUS: u8 = 0x03;
+const TAG_REQ_CARET: u8 = 0x04;
+const TAG_REQ_RESET: u8 = 0x05;
 
 const TAG_RESP_ACK: u8 = 0x81;
 const TAG_RESP_ACTION_PASS: u8 = 0x82;
 const TAG_RESP_ACTION_CONSUME: u8 = 0x83;
 const TAG_RESP_OK: u8 = 0x84;
+const TAG_RESP_STATE_UPDATE: u8 = 0x85;
 
 pub fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, DecodeError> {
     if payload.len() > MAX_FRAME_LEN {
@@ -111,9 +153,25 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(&[u8], usize), DecodeError> {
     Ok((&bytes[4..total], total))
 }
 
+fn write_str(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn write_opt_str(buf: &mut Vec<u8>, opt: &Option<String>) {
+    match opt {
+        Some(text) => {
+            buf.push(1);
+            write_str(buf, text);
+        }
+        None => buf.push(0),
+    }
+}
+
 impl IpcRequest {
     pub fn encode(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(16);
+        let mut buf = Vec::with_capacity(24);
         match self {
             Self::Hello(h) => {
                 buf.push(TAG_REQ_HELLO);
@@ -137,6 +195,14 @@ impl IpcRequest {
                 buf.push(u8::from(*has_focus));
                 buf.push(u8::from(*is_password));
             }
+            Self::UpdateCaret(rect) => {
+                buf.push(TAG_REQ_CARET);
+                buf.extend_from_slice(&rect.left.to_le_bytes());
+                buf.extend_from_slice(&rect.top.to_le_bytes());
+                buf.extend_from_slice(&rect.right.to_le_bytes());
+                buf.extend_from_slice(&rect.bottom.to_le_bytes());
+            }
+            Self::Reset => buf.push(TAG_REQ_RESET),
         }
         buf
     }
@@ -161,6 +227,13 @@ impl IpcRequest {
                 has_focus: cursor.read_bool()?,
                 is_password: cursor.read_bool()?,
             },
+            TAG_REQ_CARET => Self::UpdateCaret(CaretRect {
+                left: cursor.read_i32()?,
+                top: cursor.read_i32()?,
+                right: cursor.read_i32()?,
+                bottom: cursor.read_i32()?,
+            }),
+            TAG_REQ_RESET => Self::Reset,
             _ => return Err(DecodeError::InvalidTag(tag)),
         };
         cursor.finish()?;
@@ -174,7 +247,7 @@ impl IpcRequest {
 
 impl IpcResponse {
     pub fn encode(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(16);
+        let mut buf = Vec::with_capacity(64);
         match self {
             Self::Ack(ack) => {
                 buf.push(TAG_RESP_ACK);
@@ -187,12 +260,30 @@ impl IpcResponse {
             }
             Self::Action(KeyAction::Consumed { commit_text }) => {
                 buf.push(TAG_RESP_ACTION_CONSUME);
-                match commit_text {
-                    Some(text) => {
+                write_opt_str(&mut buf, commit_text);
+            }
+            Self::StateUpdate {
+                consume,
+                commit_text,
+                composition,
+                mode,
+            } => {
+                buf.push(TAG_RESP_STATE_UPDATE);
+                buf.push(u8::from(*consume));
+                buf.push(*mode as u8);
+                write_opt_str(&mut buf, commit_text);
+                match composition {
+                    Some(comp) => {
                         buf.push(1);
-                        let bytes = text.as_bytes();
-                        buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                        buf.extend_from_slice(bytes);
+                        write_str(&mut buf, &comp.preedit);
+                        buf.extend_from_slice(&comp.selected.to_le_bytes());
+                        buf.extend_from_slice(&comp.page_index.to_le_bytes());
+                        buf.extend_from_slice(&comp.total_candidates.to_le_bytes());
+                        buf.extend_from_slice(&(comp.candidates.len() as u16).to_le_bytes());
+                        for item in &comp.candidates {
+                            write_str(&mut buf, &item.text);
+                            write_opt_str(&mut buf, &item.comment);
+                        }
                     }
                     None => buf.push(0),
                 }
@@ -213,16 +304,42 @@ impl IpcResponse {
             }),
             TAG_RESP_ACTION_PASS => Self::Action(KeyAction::PassThrough),
             TAG_RESP_ACTION_CONSUME => {
-                let has_text = cursor.read_bool()?;
-                let commit_text = if has_text {
-                    let len = cursor.read_u32()? as usize;
-                    let raw = cursor.read_slice(len)?;
-                    let s = std::str::from_utf8(raw).map_err(|_| DecodeError::InvalidUtf8)?;
-                    Some(s.to_owned())
+                let commit_text = cursor.read_opt_string()?;
+                Self::Action(KeyAction::Consumed { commit_text })
+            }
+            TAG_RESP_STATE_UPDATE => {
+                let consume = cursor.read_bool()?;
+                let mode = InputMode::try_from(cursor.read_u8()?)?;
+                let commit_text = cursor.read_opt_string()?;
+                let has_comp = cursor.read_bool()?;
+                let composition = if has_comp {
+                    let preedit = cursor.read_string()?;
+                    let selected = cursor.read_u16()?;
+                    let page_index = cursor.read_u16()?;
+                    let total_candidates = cursor.read_u16()?;
+                    let count = cursor.read_u16()? as usize;
+                    let mut candidates = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let text = cursor.read_string()?;
+                        let comment = cursor.read_opt_string()?;
+                        candidates.push(CandidateItem { text, comment });
+                    }
+                    Some(CompositionState {
+                        preedit,
+                        candidates,
+                        selected,
+                        page_index,
+                        total_candidates,
+                    })
                 } else {
                     None
                 };
-                Self::Action(KeyAction::Consumed { commit_text })
+                Self::StateUpdate {
+                    consume,
+                    commit_text,
+                    composition,
+                    mode,
+                }
             }
             TAG_RESP_OK => Self::Ok,
             _ => return Err(DecodeError::InvalidTag(tag)),
@@ -289,6 +406,27 @@ impl<'a> Cursor<'a> {
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    fn read_i32(&mut self) -> Result<i32, DecodeError> {
+        let b = self.read_slice(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_string(&mut self) -> Result<String, DecodeError> {
+        let len = self.read_u32()? as usize;
+        let raw = self.read_slice(len)?;
+        std::str::from_utf8(raw)
+            .map(str::to_owned)
+            .map_err(|_| DecodeError::InvalidUtf8)
+    }
+
+    fn read_opt_string(&mut self) -> Result<Option<String>, DecodeError> {
+        if self.read_bool()? {
+            Ok(Some(self.read_string()?))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn finish(&self) -> Result<(), DecodeError> {
         let rem = self.data.len() - self.pos;
         if rem != 0 {
@@ -313,11 +451,11 @@ mod tests {
     }
 
     #[test]
-    fn request_key_and_focus_roundtrip() {
+    fn request_key_focus_caret_and_reset_roundtrip() {
         let key_req = IpcRequest::Key(KeyEvent {
             virtual_key: 0x41,
             scan_code: 0x1E,
-            modifiers: 0b0010,
+            modifiers: modifiers::SHIFT | modifiers::CTRL,
             is_key_up: false,
         });
         assert_eq!(IpcRequest::decode(&key_req.encode()).unwrap(), key_req);
@@ -327,6 +465,59 @@ mod tests {
             is_password: true,
         };
         assert_eq!(IpcRequest::decode(&focus_req.encode()).unwrap(), focus_req);
+
+        let caret_req = IpcRequest::UpdateCaret(CaretRect {
+            left: 120,
+            top: 340,
+            right: 122,
+            bottom: 364,
+        });
+        assert_eq!(IpcRequest::decode(&caret_req.encode()).unwrap(), caret_req);
+
+        assert_eq!(
+            IpcRequest::decode(&IpcRequest::Reset.encode()).unwrap(),
+            IpcRequest::Reset
+        );
+    }
+
+    #[test]
+    fn response_state_update_roundtrip() {
+        let resp = IpcResponse::StateUpdate {
+            consume: true,
+            commit_text: Some("你好".to_owned()),
+            composition: Some(CompositionState {
+                preedit: "zhongwen".to_owned(),
+                candidates: vec![
+                    CandidateItem {
+                        text: "中文".to_owned(),
+                        comment: None,
+                    },
+                    CandidateItem {
+                        text: "重温".to_owned(),
+                        comment: Some("alt".to_owned()),
+                    },
+                ],
+                selected: 0,
+                page_index: 0,
+                total_candidates: 2,
+            }),
+            mode: InputMode::Chinese,
+        };
+        let framed = resp.encode_framed().unwrap();
+        let (payload, consumed) = decode_frame(&framed).unwrap();
+        assert_eq!(consumed, framed.len());
+        assert_eq!(IpcResponse::decode(payload).unwrap(), resp);
+
+        let empty_state = IpcResponse::StateUpdate {
+            consume: false,
+            commit_text: None,
+            composition: None,
+            mode: InputMode::GamePassThrough,
+        };
+        assert_eq!(
+            IpcResponse::decode(&empty_state.encode()).unwrap(),
+            empty_state
+        );
     }
 
     #[test]
