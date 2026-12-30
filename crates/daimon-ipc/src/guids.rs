@@ -14,11 +14,22 @@ pub const LANGID_ZH_CN: u16 = 0x0804;
 /// Human-readable name registered with TSF.
 pub const DAIMON_DISPLAY_NAME: &str = "Daimon IME";
 
-/// Named Pipe endpoint shared by the TSF shell and the daemon process.
+/// Base Named Pipe prefix shared by the TSF shell and the daemon process.
 pub const IPC_PIPE_NAME: &str = r"\\.\pipe\DaimonImeIpcV1";
 
-/// SDDL allowing Low/AppContainer/Medium/High integrity processes to connect safely.
+/// Fallback SDDL allowing Low/AppContainer/Medium/High integrity processes to connect.
 pub const IPC_PIPE_SDDL: &str = "D:(A;;GRGW;;;WD)(A;;GRGW;;;AC)S:(ML;;NW;;;LW)";
 
 /// Binary IPC wire format version.
 pub const IPC_PROTOCOL_VERSION: u16 = 1;
+
+/// Returns the session-scoped Named Pipe path for `session_id`.
+pub fn session_pipe_name(session_id: u32) -> String {
+    format!(r"\\.\pipe\DaimonImeIpcV1_S{session_id}")
+}
+
+/// Builds a tightened Named Pipe SDDL granting read/write only to `user_sid`
+/// and AppContainer (`AC`), with Low mandatory integrity label for sandboxed clients.
+pub fn build_user_pipe_sddl(user_sid: &str) -> String {
+    format!("D:(A;;GRGW;;;{user_sid})(A;;GRGW;;;AC)S:(ML;;NW;;;LW)")
+}

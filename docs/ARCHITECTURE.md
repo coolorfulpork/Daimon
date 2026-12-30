@@ -28,6 +28,21 @@
   4. **300 ms TSF handshake fallback**: If a game blocks the third-party TSF DLL (e.g., CS2 default Trusted Mode, Vanguard, FACEIT, 5E, Perfect World) or runs exclusive fullscreen without UILess self-rendering, Daimon automatically falls back to the Windows default IME and restores itself upon switching back to the desktop.
 - **Note on CS local callout glossary**: Intentionally excluded from scope. Translation uses the unified pluggable provider below.
 
+## 3.1 Production Hardening & Pitfall Prevention Rules
+
+Lessons distilled from real-world Windows TSF IME issues and user feedback:
+
+1. **IPC Session & Identity Isolation**: Per-session Named Pipe (`\\.\pipe\DaimonImeIpcV1_S<SessionId>`), `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first server instance to prevent pipe squatting, SDDL tightened from `WD` to current user SID + AppContainer `AC` (`D:(A;;GRGW;;;{user_sid})(A;;GRGW;;;AC)S:(ML;;NW;;;LW)`), and client connection with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`.
+2. **Zero Privilege Escalation / DLL Hijacking**: `daimon_tsf` MUST NEVER spawn `daimon-daemon.exe` from inside a host process (prevents elevated hosts from spawning an elevated daemon). Any dynamic system DLL load MUST specify `LOAD_LIBRARY_SEARCH_SYSTEM32`.
+3. **Null-Context Passthrough**: In `OnTestKeyDown`/`OnKeyDown`/`OnTestKeyUp`/`OnKeyUp`, if no valid `ITfContext` exists, pass keys through immediately without touching IPC (prevents WASD lockup in games without TSF/IMM contexts).
+4. **Document Teardown Safety**: Clear pending compositions and cached key state inside `OnUninitDocumentMgr` / `OnPopContext` and send `Reset` without re-entering edit sessions on dying documents (prevents permanent input freeze when busy apps close documents).
+5. **Single-Key Pairing**: Keep `OnTestKey*` / `OnKey*` consumption and commit decisions strictly paired so no host receives duplicated characters.
+6. **Stable Candidate Slots**: AI continuation and translation MUST live in a dedicated bottom row and NEVER displace or reorder local candidates `1..7` or shift horizontal layout.
+7. **Click-Through & Dirty-Checked Rendering**: Candidate popup uses `WS_EX_TRANSPARENT` (or tight card region) so transparent margins/shadows never block clicks behind the window, and skips redundant Direct2D `Present` calls when visual state is unchanged.
+8. **Unified Lattice & Ergonomics**: Jointly score full pinyin and initialism/mixed input inside the same lattice; support adjacent-key, transposition, repeated-letter, and fuzzy/missing-`g` tolerance; keep decimals (`1.5`), times (`12:30`), URLs, and emails half-width; support `Ctrl+Del` removal and backspace-after-commit demotion so rejected words never rise to rank 1.
+9. **Secret Protection & Non-C: Storage**: Encrypt any stored BYOK API keys with Windows DPAPI (`CryptProtectData`); never log raw keystrokes or passwords in diagnostics; allow custom non-`C:` data directories with atomic temp-file replacement to prevent data loss on full disks.
+10. **Visual Polish Deferral**: During M2/M3, keep the candidate popup minimal and functional while prioritizing correctness, game safety, and memory footprint; final visual styling and skin polish follow once core engineering milestones are verified.
+
 ## 4. Feature Roadmap
 
 ### v1.0 (P0 Core MVP)

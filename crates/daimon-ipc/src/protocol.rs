@@ -91,6 +91,8 @@ pub enum IpcRequest {
     FocusChanged { has_focus: bool, is_password: bool },
     UpdateCaret(CaretRect),
     Reset,
+    UiLessVisibility { host_renders_ui: bool },
+    ReloadSnapshot { path: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +123,8 @@ const TAG_REQ_KEY: u8 = 0x02;
 const TAG_REQ_FOCUS: u8 = 0x03;
 const TAG_REQ_CARET: u8 = 0x04;
 const TAG_REQ_RESET: u8 = 0x05;
+const TAG_REQ_UILESS_VISIBILITY: u8 = 0x06;
+const TAG_REQ_RELOAD_SNAPSHOT: u8 = 0x07;
 
 const TAG_RESP_ACK: u8 = 0x81;
 const TAG_RESP_ACTION_PASS: u8 = 0x82;
@@ -203,6 +207,14 @@ impl IpcRequest {
                 buf.extend_from_slice(&rect.bottom.to_le_bytes());
             }
             Self::Reset => buf.push(TAG_REQ_RESET),
+            Self::UiLessVisibility { host_renders_ui } => {
+                buf.push(TAG_REQ_UILESS_VISIBILITY);
+                buf.push(u8::from(*host_renders_ui));
+            }
+            Self::ReloadSnapshot { path } => {
+                buf.push(TAG_REQ_RELOAD_SNAPSHOT);
+                write_str(&mut buf, path);
+            }
         }
         buf
     }
@@ -234,6 +246,12 @@ impl IpcRequest {
                 bottom: cursor.read_i32()?,
             }),
             TAG_REQ_RESET => Self::Reset,
+            TAG_REQ_UILESS_VISIBILITY => Self::UiLessVisibility {
+                host_renders_ui: cursor.read_bool()?,
+            },
+            TAG_REQ_RELOAD_SNAPSHOT => Self::ReloadSnapshot {
+                path: cursor.read_string()?,
+            },
             _ => return Err(DecodeError::InvalidTag(tag)),
         };
         cursor.finish()?;
@@ -440,6 +458,16 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guids::{build_user_pipe_sddl, session_pipe_name};
+
+    #[test]
+    fn session_pipe_and_sddl_helpers() {
+        assert_eq!(session_pipe_name(2), r"\\.\pipe\DaimonImeIpcV1_S2");
+        assert_eq!(
+            build_user_pipe_sddl("S-1-5-21-1000"),
+            "D:(A;;GRGW;;;S-1-5-21-1000)(A;;GRGW;;;AC)S:(ML;;NW;;;LW)"
+        );
+    }
 
     #[test]
     fn request_hello_roundtrip() {
@@ -478,6 +506,22 @@ mod tests {
             IpcRequest::decode(&IpcRequest::Reset.encode()).unwrap(),
             IpcRequest::Reset
         );
+    }
+
+    #[test]
+    fn request_uiless_and_reload_roundtrip() {
+        let uiless = IpcRequest::UiLessVisibility {
+            host_renders_ui: true,
+        };
+        assert_eq!(IpcRequest::decode(&uiless.encode()).unwrap(), uiless);
+
+        let reload = IpcRequest::ReloadSnapshot {
+            path: r"D:\DaimonData\dict.ddict".to_owned(),
+        };
+        let framed = reload.encode_framed().unwrap();
+        let (payload, consumed) = decode_frame(&framed).unwrap();
+        assert_eq!(consumed, framed.len());
+        assert_eq!(IpcRequest::decode(payload).unwrap(), reload);
     }
 
     #[test]
