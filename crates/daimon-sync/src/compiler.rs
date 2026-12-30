@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Dictionary merging, `.ddict` atomic compilation, habit store maintenance,
+//! and fail-open session-scoped Named Pipe reload notification for `daimon-sync`.
+
+use daimon_engine::{CompiledDict, HabitLoadReport, HabitStore, Lexicon};
+use daimon_ipc::guids::{session_pipe_name, IPC_PIPE_NAME};
+use daimon_ipc::protocol::{decode_frame, IpcRequest, IpcResponse, MAX_FRAME_LEN};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use windows::Win32::Foundation::{
+    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, OPEN_EXISTING,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows_core::PCWSTR;
+
+/// Default filename for the active compiled dictionary snapshot inside `data_dir`.
+pub const ACTIVE_SNAPSHOT_FILE: &str = "active.ddict";
+
+/// Default frequency applied when a Rime text line omits the third column or has
+/// an unparseable frequency token.
+const DEFAULT_RIME_FREQ: i32 = 100;
+
+/// Errors raised during compilation or snapshot persistence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompileError {
+    DictFormat(String),
+    HabitIo(String),
+}
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DictFormat(msg) => write!(f, "dictionary compile error: {msg}"),
+            Self::HabitIo(msg) => write!(f, "habit store maintenance error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CompileError {}
+
+/// Parsed single record from Rime plain-text or `.dict.yaml` input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RimeRecord {
+    pub word: String,
+    pub pinyin: String,
+    pub freq: i32,
+}
+
+/// Statistics returned after compiling and writing `active.ddict`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileReport {
+    pub snapshot_path: PathBuf,
+    pub starter_entries: usize,
+    pub external_entries: usize,
+    pub compiled_keys: usize,
+    pub compiled_entries: usize,
+    pub snapshot_bytes: usize,
+}
+
+/// Summary returned after running habit store maintenance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HabitMaintenanceReport {
+    pub load_report: HabitLoadReport,
+    pub learned_words: usize,
+}
+
+/// Result of notifying `daimon-daemon` over the session-scoped Named Pipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyOutcome {
+    Reloaded,
+    DaemonUnavailable,
+    ProtocolMismatch,
+}
+
+/// Parses Rime `.dict.yaml` or plain tab-separated `word\tpinyin[\tfreq]` text.
+///
+/// Tolerates:
+/// - UTF-8 BOM prefix
+/// - Optional YAML front-matter delimited by `---` and `...`
+/// - `#` comment lines and blank lines
+/// - Missing or non-integer frequency values (defaults to `100`)
+/// - Malformed lines without a valid word or pinyin column (skipped safely)
+pub fn parse_rime_text(text: &str) -> Vec<RimeRecord> {
+    let trimmed_bom = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let mut records = Vec::new();
+    let mut in_yaml_header = false;
+
+    for raw_line in trimmed_bom.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "---" {
+            in_yaml_header = true;
+            continue;
+        }
+        if line == "..." {
+            in_yaml_header = false;
+            continue;
+        }
+        if in_yaml_header {
+            continue;
+        }
+
+        let mut cols = line.split('\t');
+        let Some(word) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(pinyin) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !has_pinyin_letters(pinyin) {
+            continue;
+        }
+
+        let freq = cols
+            .next()
+            .map(str::trim)
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|&v| v >= 0)
+            .unwrap_or(DEFAULT_RIME_FREQ);
+
+        records.push(RimeRecord {
+            word: word.to_owned(),
+            pinyin: pinyin.to_owned(),
+            freq,
+        });
+    }
+
+    records
+}
+
+/// Merges `Lexicon::starter()` base entries with all external Rime texts,
+/// compiles them via `CompiledDict::compile_records`, and atomically writes
+/// `<data_dir>/active.ddict` using `CompiledDict::write_atomic`.
+pub fn compile_and_write_snapshot(
+    data_dir: &Path,
+    extra_rime_texts: &[String],
+) -> Result<CompileReport, CompileError> {
+    let starter = Lexicon::starter();
+    let starter_entries = starter.len();
+
+    let mut external_records: Vec<RimeRecord> = Vec::new();
+    for text in extra_rime_texts {
+        external_records.extend(parse_rime_text(text));
+    }
+    let external_entries = external_records.len();
+
+    let merged_iter = starter
+        .iter_entries()
+        .map(|(pinyin, word, score)| (word, pinyin, score))
+        .chain(
+            external_records
+                .iter()
+                .map(|r| (r.word.as_str(), r.pinyin.as_str(), r.freq)),
+        );
+
+    let bytes = CompiledDict::compile_records(merged_iter);
+    let validated =
+        CompiledDict::from_bytes(bytes).map_err(|e| CompileError::DictFormat(e.to_string()))?;
+    let view = validated.view();
+    let compiled_keys = view.key_count();
+    let compiled_entries = view.entry_count();
+    let snapshot_bytes = validated.as_bytes().len();
+
+    let snapshot_path = data_dir.join(ACTIVE_SNAPSHOT_FILE);
+    CompiledDict::write_atomic(&snapshot_path, validated.as_bytes())
+        .map_err(|e| CompileError::DictFormat(e.to_string()))?;
+
+    Ok(CompileReport {
+        snapshot_path,
+        starter_entries,
+        external_entries,
+        compiled_keys,
+        compiled_entries,
+        snapshot_bytes,
+    })
+}
+
+/// Runs one maintenance pass over `<data_dir>/habits.dat`: fault-tolerantly loads
+/// existing records and rewrites a clean compacted file atomically.
+pub fn maintain_habits(data_dir: &Path) -> Result<HabitMaintenanceReport, CompileError> {
+    let store = HabitStore::load_or_new(data_dir.to_path_buf());
+    let load_report = store.load_report();
+    let learned_words = store.learned_word_count();
+    store
+        .save()
+        .map_err(|e| CompileError::HabitIo(e.to_string()))?;
+
+    Ok(HabitMaintenanceReport {
+        load_report,
+        learned_words,
+    })
+}
+
+/// Resolves the session-scoped Named Pipe path for the current Windows session,
+/// falling back to `IPC_PIPE_NAME` only if `ProcessIdToSessionId` fails.
+pub fn default_session_pipe_name() -> String {
+    let pid = unsafe { GetCurrentProcessId() };
+    let mut session_id = 0u32;
+    if unsafe { ProcessIdToSessionId(pid, &mut session_id) }.is_ok() {
+        session_pipe_name(session_id)
+    } else {
+        IPC_PIPE_NAME.to_owned()
+    }
+}
+
+/// Connects to the daemon Named Pipe with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`
+/// and sends `IpcRequest::ReloadSnapshot { path }`.
+///
+/// Strictly fail-open: if the daemon is not running or rejects the connection,
+/// returns `NotifyOutcome::DaemonUnavailable` without raising an error.
+pub fn notify_daemon_reload(pipe_name: &str, snapshot_path: &Path) -> NotifyOutcome {
+    let wide_name: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let raw_handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide_name.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_NONE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            None,
+        )
+    };
+
+    let handle = match raw_handle {
+        Ok(h) if h != INVALID_HANDLE_VALUE && !h.is_invalid() => OwnedHandle(h),
+        _ => return NotifyOutcome::DaemonUnavailable,
+    };
+
+    let req = IpcRequest::ReloadSnapshot {
+        path: snapshot_path.to_string_lossy().into_owned(),
+    };
+    let Ok(frame) = req.encode_framed() else {
+        return NotifyOutcome::ProtocolMismatch;
+    };
+
+    if !write_all(handle.0, &frame) {
+        return NotifyOutcome::DaemonUnavailable;
+    }
+
+    let mut len_buf = [0u8; 4];
+    if !read_exact(handle.0, &mut len_buf) {
+        return NotifyOutcome::DaemonUnavailable;
+    }
+    let payload_len = u32::from_le_bytes(len_buf) as usize;
+    if payload_len > MAX_FRAME_LEN {
+        return NotifyOutcome::ProtocolMismatch;
+    }
+
+    let mut frame_buf = vec![0u8; 4 + payload_len];
+    frame_buf[..4].copy_from_slice(&len_buf);
+    if payload_len > 0 && !read_exact(handle.0, &mut frame_buf[4..]) {
+        return NotifyOutcome::DaemonUnavailable;
+    }
+
+    let Ok((payload, _)) = decode_frame(&frame_buf) else {
+        return NotifyOutcome::ProtocolMismatch;
+    };
+    match IpcResponse::decode(payload) {
+        Ok(IpcResponse::Ok) => NotifyOutcome::Reloaded,
+        _ => NotifyOutcome::ProtocolMismatch,
+    }
+}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0 .0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn write_all(handle: HANDLE, data: &[u8]) -> bool {
+    let mut written = 0usize;
+    while written < data.len() {
+        let mut chunk = 0u32;
+        let ok = unsafe { WriteFile(handle, Some(&data[written..]), Some(&mut chunk), None) };
+        if ok.is_err() || chunk == 0 {
+            return false;
+        }
+        written = written.saturating_add(chunk as usize);
+    }
+    true
+}
+
+fn read_exact(handle: HANDLE, buf: &mut [u8]) -> bool {
+    let mut total = 0usize;
+    while total < buf.len() {
+        let mut chunk = 0u32;
+        let ok = unsafe { ReadFile(handle, Some(&mut buf[total..]), Some(&mut chunk), None) };
+        if ok.is_err() || chunk == 0 {
+            return false;
+        }
+        total = total.saturating_add(chunk as usize);
+    }
+    true
+}
+
+fn has_pinyin_letters(raw: &str) -> bool {
+    raw.chars().any(|c| c.is_ascii_alphabetic() || c == 'ü' || c == 'Ü')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::thread;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::ERROR_PIPE_CONNECTED;
+    use windows::Win32::Storage::FileSystem::{
+        FlushFileBuffers, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+    };
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "daimon_sync_compile_test_{}_{}_{}",
+            std::process::id(),
+            nonce,
+            tag
+        ))
+    }
+
+    #[test]
+    fn parse_rime_text_skips_yaml_header_comments_and_malformed_lines() {
+        let sample = "\u{FEFF}# Rime dictionary header\n\
+---\n\
+name: sample_dict\n\
+version: \"2026.12\"\n\
+sort: by_weight\n\
+...\n\
+\n\
+# valid entries\n\
+测试词条\tce shi ci tiao\t1200\n\
+缺省频率\tque sheng pin lv\n\
+非数字频率\tfei shu zi\t5%\n\
+\n\
+bad_line_without_tab\n\
+\tonly_pinyin\t50\n\
+纯标点词\t12345\t50\n";
+
+        let records = parse_rime_text(sample);
+        assert_eq!(records.len(), 3);
+        assert_eq!(
+            records[0],
+            RimeRecord {
+                word: "测试词条".to_owned(),
+                pinyin: "ce shi ci tiao".to_owned(),
+                freq: 1200,
+            }
+        );
+        assert_eq!(records[1].word, "缺省频率");
+        assert_eq!(records[1].freq, DEFAULT_RIME_FREQ);
+        assert_eq!(records[2].word, "非数字频率");
+        assert_eq!(records[2].freq, DEFAULT_RIME_FREQ);
+    }
+
+    #[test]
+    fn merge_starter_and_rime_compiles_atomically_and_reads_back() {
+        let dir = temp_dir("merge_ddict");
+        let rime = "\
+---\n\
+name: custom_test\n\
+...\n\
+星河璀璨\txing he cui can\t2500\n\
+云端同步\tyun duan tong bu\t1800\n";
+
+        let report =
+            compile_and_write_snapshot(&dir, &[rime.to_owned()]).expect("compile should succeed");
+        assert!(report.snapshot_path.exists());
+        assert_eq!(report.external_entries, 2);
+        assert!(report.compiled_entries > report.starter_entries);
+
+        let loaded = CompiledDict::from_file(&report.snapshot_path)
+            .expect("CompiledDict::from_file should validate written snapshot");
+        let view = loaded.view();
+
+        let starter_hit = view.lookup_exact("nihao");
+        assert!(starter_hit.iter().any(|e| e.word == "你好"));
+
+        let custom_hit = view.lookup_exact("xinghecuican");
+        assert_eq!(custom_hit.len(), 1);
+        assert_eq!(custom_hit[0].word, "星河璀璨");
+        assert_eq!(custom_hit[0].syllables, "xing he cui can");
+        assert_eq!(custom_hit[0].freq, 2500);
+
+        let initials_hit = view.lookup_initials("ydtb");
+        assert!(initials_hit.iter().any(|e| e.word == "云端同步"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maintain_habits_loads_corrupted_file_and_rewrites_cleanly() {
+        let dir = temp_dir("habits_maint");
+        fs::create_dir_all(&dir).unwrap();
+        let raw_habits = "DMNHABIT1\n\
+W\tdaimon\tdai mon\t守护灵\t920\n\
+CORRUPTED_LINE_WITHOUT_FIELDS\n";
+        fs::write(dir.join("habits.dat"), raw_habits).unwrap();
+
+        let first = maintain_habits(&dir).expect("first habit maintenance should succeed");
+        assert_eq!(first.load_report.loaded_records, 1);
+        assert_eq!(first.load_report.skipped_corrupted_lines, 1);
+        assert_eq!(first.learned_words, 1);
+
+        let second = maintain_habits(&dir).expect("second habit maintenance should succeed");
+        assert_eq!(second.load_report.loaded_records, 1);
+        assert_eq!(second.load_report.skipped_corrupted_lines, 0);
+        assert_eq!(second.learned_words, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notify_daemon_reload_fails_open_when_unavailable_and_succeeds_with_pipe_server() {
+        let missing_pipe = format!(
+            r"\\.\pipe\DaimonSyncMissing_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let outcome = notify_daemon_reload(&missing_pipe, Path::new(r"C:\Temp\active.ddict"));
+        assert_eq!(outcome, NotifyOutcome::DaemonUnavailable);
+
+        // Spin up a single-shot local Named Pipe server to verify the exact IPC frame.
+        let test_pipe = format!(
+            r"\\.\pipe\DaimonSyncReloadTest_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let pipe_w = HSTRING::from(test_pipe.as_str());
+        let server_handle = unsafe {
+            CreateNamedPipeW(
+                &pipe_w,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                MAX_FRAME_LEN as u32,
+                MAX_FRAME_LEN as u32,
+                0,
+                None,
+            )
+        };
+        assert_ne!(server_handle, INVALID_HANDLE_VALUE);
+        let server_raw = server_handle.0 as isize;
+
+        let server_thread = thread::spawn(move || {
+            let pipe = HANDLE(server_raw as *mut std::ffi::c_void);
+            let connected = match unsafe { ConnectNamedPipe(pipe, None) } {
+                Ok(()) => true,
+                Err(e) => e.code() == ERROR_PIPE_CONNECTED.to_hresult(),
+            };
+            assert!(connected);
+
+            let mut hdr = [0u8; 4];
+            assert!(read_exact(pipe, &mut hdr));
+            let len = u32::from_le_bytes(hdr) as usize;
+            let mut body = vec![0u8; len];
+            assert!(read_exact(pipe, &mut body));
+            let req = IpcRequest::decode(&body).expect("valid IPC request");
+
+            let resp = IpcResponse::Ok.encode_framed().unwrap();
+            assert!(write_all(pipe, &resp));
+            unsafe {
+                let _ = FlushFileBuffers(pipe);
+                let _ = DisconnectNamedPipe(pipe);
+                let _ = CloseHandle(pipe);
+            }
+            req
+        });
+
+        let expected_path = Path::new(r"D:\DaimonData\active.ddict");
+        let outcome = notify_daemon_reload(&test_pipe, expected_path);
+        assert_eq!(outcome, NotifyOutcome::Reloaded);
+
+        let received = server_thread.join().expect("server thread join");
+        assert_eq!(
+            received,
+            IpcRequest::ReloadSnapshot {
+                path: expected_path.to_string_lossy().into_owned()
+            }
+        );
+    }
+}

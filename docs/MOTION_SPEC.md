@@ -19,6 +19,9 @@ Inspired by tactile component micro-interactions (such as [LeiBox](https://leibo
 | 4 | **Retraction Micro-Pulse** | Backspace-after-commit demotion feedback | Single muted opacity pulse on retracted glyph indicator | 90 ms | No bounce; skipped in Game Shield mode |
 | 5 | **Mode Halo Micro-Bubble** | Minimal `28×28` DIP dual-arc glyph (`中` / `EN` / `锁`) beside caret on mode switch | 18 ms rise + ease-out hold + fade | 450 ms total | Optional toggle; zero focus steal (`WS_EX_NOACTIVATE \| WS_EX_TRANSPARENT`) |
 | 6 | **Daimon Core Sync Card** | Boot-delayed `daimon-sync.exe` bottom-right `280×68` DIP status card | Slide up `12 px` + 2 px progress hairline sweep + fade out on exit | 1–3 s total lifetime | Process terminates immediately after fade; OS reclaims 100% RAM (`0 MB` steady state) |
+| 7 | **Dual-Arc Awakening Splash** | First-launch / optional boot splash morphing into bottom-right sync card | Center dual-arc emblem convergence + light sweep + shrink-dock transition | ~1.2 s total | `WS_EX_NOACTIVATE \| WS_EX_TRANSPARENT \| WS_EX_LAYERED`; 3-mode setting (Every Boot / First Launch / Silent); exits to `0 MB` |
+| 8 | **Preedit Smooth Caret & Caret-Follow Glide** | 2 px rounded caret inside candidate preedit row + small same-line candidate window step | Critically damped glide + sinusoidal breathing blink (~65 ms caret, ~70 ms window) | 65–70 ms settle | Snaps immediately on `< 60 ms` rapid typing, line wrap, or window change |
+| 9 | **Experimental Smooth Caret Overlay** | Optional desktop-only zero-injection 2 px transparent caret driven by TSF `GetTextExt` | Interpolated screen-space glide over reported caret rect | ~65 ms settle | Strictly zero injection; auto-disabled in Game Shield mode and when host omits caret updates |
 
 ## Milestone Mapping
 

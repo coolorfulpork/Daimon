@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app_memory;
+mod aux_provider;
 mod candidate_ui;
 mod config;
 mod game_shield;
@@ -9,18 +10,19 @@ mod pipe_server;
 mod security;
 
 use app_memory::AppMemory;
+use aux_provider::{AuxConfig, AuxProvider};
 use candidate_ui::CandidateUi;
 use config::{log_diag, resolve_data_dir, DaemonConfig};
 use daimon_engine::{Engine, GameProfileRegistry};
 use daimon_ipc::guids::IPC_PROTOCOL_VERSION;
 use daimon_ipc::protocol::{CandidateItem, CaretRect, CompositionState, InputMode};
 use game_shield::{diagnose_foreground, GameShieldMonitor, HandshakeRegistry};
-use pipe_server::run_pipe_server;
+use pipe_server::{run_pipe_server, DaemonMetrics};
 use security::default_pipe_name;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
 };
@@ -144,6 +146,24 @@ fn main() {
         daemon_cfg.to_engine_config(),
         data_dir.clone(),
     ));
+    let mut custom_snapshot_loaded = false;
+    let active_dict_path = data_dir.join("active.ddict");
+    if active_dict_path.is_file() {
+        let t0 = Instant::now();
+        match engine.load_dict_file(&active_dict_path) {
+            Ok(()) => {
+                custom_snapshot_loaded = true;
+                log_diag("dict.load_active", Some(t0.elapsed().as_micros()), Some(0));
+            }
+            Err(_) => {
+                log_diag(
+                    "dict.load_active_failed",
+                    Some(t0.elapsed().as_micros()),
+                    Some(-1),
+                );
+            }
+        }
+    }
     let app_memory = Arc::new(Mutex::new(AppMemory::load_or_new(
         Some(&data_dir),
         daemon_cfg.default_mode,
@@ -162,6 +182,10 @@ fn main() {
         println!("  game_shield: {}", daemon_cfg.game_shield);
         println!("  game_profiles: {}", game_profiles.len());
         println!("  default_scheme: {:?}", engine.config().scheme);
+        println!("  dict_entries: {}", engine.dict().view().entry_count());
+        println!("  custom_snapshot_loaded: {}", custom_snapshot_loaded);
+        println!("  translate_target_lang: {}", daemon_cfg.translate_target_lang);
+        println!("  aux_auto_debounce_ms: {}", daemon_cfg.aux_auto_debounce_ms);
         println!("  lexicon_entries: {}", engine.lexicon().len());
         println!("  target_resident_ram: 15-35 MB (idle 0% CPU)");
         return;
@@ -248,6 +272,12 @@ fn main() {
         None
     };
 
+    let aux_provider = Arc::new(AuxProvider::new(AuxConfig::from_daemon_config(&daemon_cfg)));
+    let metrics = Arc::new(DaemonMetrics::new(
+        daemon_cfg.offline_only,
+        daemon_cfg.game_shield,
+        custom_snapshot_loaded,
+    ));
     let stop_flag = Arc::new(AtomicBool::new(false));
 
     let server_res = run_pipe_server(
@@ -256,11 +286,14 @@ fn main() {
         app_memory,
         game_profiles,
         handshake_registry,
+        Arc::clone(&aux_provider),
+        metrics,
         daemon_cfg.game_shield,
         ui_handle,
         stop_flag,
     );
 
+    aux_provider.shutdown();
     if let Some(ref mut monitor) = shield_monitor {
         monitor.shutdown();
     }

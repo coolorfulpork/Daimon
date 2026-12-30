@@ -782,8 +782,9 @@ fn response_should_consume(resp: &IpcResponse) -> bool {
             ..
         } => *consume || commit_text.is_some(),
         IpcResponse::Action(KeyAction::Consumed { .. }) => true,
-        IpcResponse::Action(KeyAction::PassThrough) | IpcResponse::Ack(_) | IpcResponse::Ok => {
-            false
-        }
+        IpcResponse::Action(KeyAction::PassThrough)
+        | IpcResponse::Ack(_)
+        | IpcResponse::Ok
+        | IpcResponse::Stats(_) => false,
     }
 }

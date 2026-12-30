@@ -6,6 +6,7 @@
 //! `WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW` so it never steals focus
 //! from host applications or games.
 
+use crate::aux_provider::AuxSlot;
 use daimon_ipc::protocol::{CaretRect, CompositionState, InputMode};
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -19,15 +20,16 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_OPTIONS,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_METRICS,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -60,6 +62,9 @@ const PAD_Y: f32 = 8.0;
 const PREEDIT_HEIGHT: f32 = 22.0;
 const DIVIDER_GAP: f32 = 6.0;
 const CANDIDATE_ROW_HEIGHT: f32 = 30.0;
+const AUX_DIVIDER_GAP: f32 = 6.0;
+const AUX_ROW_HEIGHT: f32 = 24.0;
+const AUX_LABEL_GAP: f32 = 8.0;
 const CANDIDATE_GAP: f32 = 10.0;
 const ITEM_PAD_X: f32 = 8.0;
 const ITEM_PAD_Y: f32 = 3.0;
@@ -89,6 +94,8 @@ const INDEX_SEL_COLOR: D2D1_COLOR_F = color_rgb(0x8A, 0xB4, 0xF8);
 const TEXT_COLOR: D2D1_COLOR_F = color_rgb(0xF2, 0xF4, 0xF8);
 const TEXT_SEL_COLOR: D2D1_COLOR_F = color_rgb(0xFF, 0xFF, 0xFF);
 const HIGHLIGHT_BG: D2D1_COLOR_F = color_rgb(0x2F, 0x4C, 0x7A);
+const AUX_TEXT_COLOR: D2D1_COLOR_F = color_rgb(0xD4, 0xDC, 0xF0);
+const AUX_SHIMMER_COLOR: D2D1_COLOR_F = color_rgb(0x6B, 0x9B, 0xF5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiSnapshot {
@@ -97,6 +104,20 @@ pub struct UiSnapshot {
     pub mode: InputMode,
     pub uiless: bool,
     pub has_focus: bool,
+    pub aux_slot: Option<AuxSlot>,
+}
+
+fn compute_window_dip_height(has_candidates: bool, has_aux_slot: bool) -> f32 {
+    let base_h = if has_candidates {
+        PAD_Y * 2.0 + PREEDIT_HEIGHT + DIVIDER_GAP + CANDIDATE_ROW_HEIGHT
+    } else {
+        PAD_Y * 2.0 + PREEDIT_HEIGHT
+    };
+    if has_aux_slot {
+        base_h + AUX_DIVIDER_GAP + AUX_ROW_HEIGHT
+    } else {
+        base_h
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,12 +158,25 @@ impl CandidateUiHandle {
         has_focus: bool,
         uiless: bool,
     ) {
+        self.update_with_aux(composition, caret, mode, has_focus, uiless, None);
+    }
+
+    pub fn update_with_aux(
+        &self,
+        composition: Option<CompositionState>,
+        caret: CaretRect,
+        mode: InputMode,
+        has_focus: bool,
+        uiless: bool,
+        aux_slot: Option<AuxSlot>,
+    ) {
         if let Ok(mut guard) = self.state.lock() {
             guard.composition = composition;
             guard.caret = caret;
             guard.mode = mode;
             guard.has_focus = has_focus;
             guard.uiless = uiless;
+            guard.aux_slot = aux_slot;
         }
         let hwnd = HWND(self.hwnd_raw as *mut c_void);
         unsafe {
@@ -150,9 +184,30 @@ impl CandidateUiHandle {
         }
     }
 
+    pub fn set_aux_slot(&self, aux_slot: Option<AuxSlot>) {
+        let should_post = if let Ok(mut guard) = self.state.lock() {
+            if guard.composition.is_some() {
+                guard.aux_slot = aux_slot;
+                true
+            } else {
+                guard.aux_slot = None;
+                false
+            }
+        } else {
+            false
+        };
+        if should_post {
+            let hwnd = HWND(self.hwnd_raw as *mut c_void);
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_UPDATE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     pub fn hide(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.composition = None;
+            guard.aux_slot = None;
         }
         let hwnd = HWND(self.hwnd_raw as *mut c_void);
         unsafe {
@@ -175,6 +230,7 @@ impl CandidateUi {
             mode: InputMode::Chinese,
             uiless: false,
             has_focus: false,
+            aux_slot: None,
         }));
         let state_thread = Arc::clone(&state);
         let (tx, rx) = mpsc::sync_channel::<Result<isize, String>>(1);
@@ -222,6 +278,8 @@ struct WindowResources {
     mode_format: IDWriteTextFormat,
     index_format: IDWriteTextFormat,
     cand_format: IDWriteTextFormat,
+    aux_label_format: IDWriteTextFormat,
+    aux_text_format: IDWriteTextFormat,
     render_target: Option<ID2D1HwndRenderTarget>,
     dpi: f32,
 }
@@ -295,6 +353,42 @@ impl WindowResources {
                 )
                 .map_err(|e| format!("CreateTextFormat(cand) failed: {e}"))?
         };
+        let aux_label_format = unsafe {
+            dwrite_factory
+                .CreateTextFormat(
+                    font,
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    11.5,
+                    locale,
+                )
+                .map_err(|e| format!("CreateTextFormat(aux_label) failed: {e}"))?
+        };
+        let aux_text_format = unsafe {
+            let fmt = dwrite_factory
+                .CreateTextFormat(
+                    font,
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    12.5,
+                    locale,
+                )
+                .map_err(|e| format!("CreateTextFormat(aux_text) failed: {e}"))?;
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            if let Ok(ellipsis) = dwrite_factory.CreateEllipsisTrimmingSign(&fmt) {
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = fmt.SetTrimming(&trimming, &ellipsis);
+            }
+            fmt
+        };
 
         let dpi = unsafe {
             let d = GetDpiForWindow(hwnd);
@@ -312,6 +406,8 @@ impl WindowResources {
             mode_format,
             index_format,
             cand_format,
+            aux_label_format,
+            aux_text_format,
             render_target: None,
             dpi,
         })
@@ -450,13 +546,11 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
         }
     }
 
+    // Measure desired DIP width solely from preedit + top 1..7 candidates so
+    // the dedicated bottom AuxSlot row never widens or shifts local candidates.
     let badge_reserve = 36.0;
     let dip_w = (PAD_X * 2.0 + (preedit_w + badge_reserve).max(row_w)).clamp(MIN_WIDTH, MAX_WIDTH);
-    let dip_h = if comp.candidates.is_empty() {
-        PAD_Y * 2.0 + PREEDIT_HEIGHT
-    } else {
-        PAD_Y * 2.0 + PREEDIT_HEIGHT + DIVIDER_GAP + CANDIDATE_ROW_HEIGHT
-    };
+    let dip_h = compute_window_dip_height(!comp.candidates.is_empty(), snap.aux_slot.is_some());
 
     let win_w = (dip_w * scale).ceil() as i32;
     let win_h = (dip_h * scale).ceil() as i32;
@@ -559,7 +653,20 @@ fn paint_window(
         unsafe { rt.CreateSolidColorBrush(&c, None).ok() }
     };
 
-    let (Some(bg_brush), Some(border_brush), Some(div_brush), Some(pre_brush), Some(mode_brush), Some(idx_brush), Some(idx_sel_brush), Some(txt_brush), Some(txt_sel_brush), Some(hi_brush)) = (
+    let (
+        Some(bg_brush),
+        Some(border_brush),
+        Some(div_brush),
+        Some(pre_brush),
+        Some(mode_brush),
+        Some(idx_brush),
+        Some(idx_sel_brush),
+        Some(txt_brush),
+        Some(txt_sel_brush),
+        Some(hi_brush),
+        Some(aux_txt_brush),
+        Some(aux_shimmer_brush),
+    ) = (
         make_brush(BG_COLOR),
         make_brush(BORDER_COLOR),
         make_brush(DIVIDER_COLOR),
@@ -570,6 +677,8 @@ fn paint_window(
         make_brush(TEXT_COLOR),
         make_brush(TEXT_SEL_COLOR),
         make_brush(HIGHLIGHT_BG),
+        make_brush(AUX_TEXT_COLOR),
+        make_brush(AUX_SHIMMER_COLOR),
     ) else {
         return false;
     };
@@ -700,6 +809,84 @@ fn paint_window(
                 }
 
                 cursor_x += item_w + CANDIDATE_GAP;
+            }
+        }
+
+        // Dedicated bottom AuxSlot row (strictly below local candidates; never alters top row).
+        if let Some(ref aux) = snap.aux_slot {
+            let base_bottom = compute_window_dip_height(!comp.candidates.is_empty(), false) - PAD_Y;
+            let aux_div_y = base_bottom + 2.0;
+            rt.DrawLine(
+                D2D_POINT_2F {
+                    x: PAD_X,
+                    y: aux_div_y,
+                },
+                D2D_POINT_2F {
+                    x: dip_w - PAD_X,
+                    y: aux_div_y,
+                },
+                if aux.loading {
+                    &aux_shimmer_brush
+                } else {
+                    &div_brush
+                },
+                if aux.loading { 2.0 } else { 1.0 },
+                None,
+            );
+
+            let aux_row_top = base_bottom + AUX_DIVIDER_GAP;
+            let label_layout = ws.resources.create_layout(
+                &aux.label,
+                &ws.resources.aux_label_format,
+                96.0,
+            );
+            let label_w = label_layout
+                .as_ref()
+                .map(|(_, m)| m.widthIncludingTrailingWhitespace)
+                .unwrap_or(42.0);
+            if let Some((l, _)) = label_layout {
+                rt.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: PAD_X,
+                        y: aux_row_top + 4.0,
+                    },
+                    &l,
+                    if aux.loading {
+                        &mode_brush
+                    } else {
+                        &idx_sel_brush
+                    },
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+
+            let text_x = PAD_X + label_w + AUX_LABEL_GAP;
+            let avail_w = (dip_w - PAD_X - text_x).max(16.0);
+            // Flatten newlines and clamp extreme input length before layout creation.
+            let single_line: String = aux
+                .text
+                .chars()
+                .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+                .take(160)
+                .collect();
+            if let Some((l, _)) = ws.resources.create_layout(
+                &single_line,
+                &ws.resources.aux_text_format,
+                avail_w,
+            ) {
+                rt.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: text_x,
+                        y: aux_row_top + 3.0,
+                    },
+                    &l,
+                    if aux.loading {
+                        &mode_brush
+                    } else {
+                        &aux_txt_brush
+                    },
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
             }
         }
 
@@ -875,9 +1062,16 @@ fn run_ui_thread(snapshot: Arc<Mutex<UiSnapshot>>, ready_tx: mpsc::SyncSender<Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aux_provider::AuxKind;
     use daimon_ipc::protocol::CandidateItem;
 
-    fn sample_snapshot(preedit: &str, selected: u16, x: i32, has_focus: bool) -> UiSnapshot {
+    fn sample_snapshot(
+        preedit: &str,
+        selected: u16,
+        x: i32,
+        has_focus: bool,
+        aux_slot: Option<AuxSlot>,
+    ) -> UiSnapshot {
         UiSnapshot {
             composition: if preedit.is_empty() {
                 None
@@ -908,13 +1102,14 @@ mod tests {
             mode: InputMode::Chinese,
             uiless: false,
             has_focus,
+            aux_slot,
         }
     }
 
     #[test]
     fn dirty_check_skips_identical_visible_and_hidden_frames() {
         let base = RenderSnapshotKey {
-            snapshot: sample_snapshot("nihao", 0, 200, true),
+            snapshot: sample_snapshot("nihao", 0, 200, true, None),
             dpi_u32: 96,
         };
         // Identical visible snapshot skips present.
@@ -924,30 +1119,70 @@ mod tests {
 
         // Changing selection, caret coordinates, or DPI invalidates cache.
         let sel_changed = RenderSnapshotKey {
-            snapshot: sample_snapshot("nihao", 1, 200, true),
+            snapshot: sample_snapshot("nihao", 1, 200, true, None),
             dpi_u32: 96,
         };
         assert!(!should_skip_present(true, Some(&base), &sel_changed, true));
 
         let pos_changed = RenderSnapshotKey {
-            snapshot: sample_snapshot("nihao", 0, 240, true),
+            snapshot: sample_snapshot("nihao", 0, 240, true, None),
             dpi_u32: 96,
         };
         assert!(!should_skip_present(true, Some(&base), &pos_changed, true));
 
         let dpi_changed = RenderSnapshotKey {
-            snapshot: sample_snapshot("nihao", 0, 200, true),
+            snapshot: sample_snapshot("nihao", 0, 200, true, None),
             dpi_u32: 144,
         };
         assert!(!should_skip_present(true, Some(&base), &dpi_changed, true));
 
         // Hidden -> hidden skips redundant ShowWindow(SW_HIDE).
         let hidden = RenderSnapshotKey {
-            snapshot: sample_snapshot("", 0, 200, false),
+            snapshot: sample_snapshot("", 0, 200, false, None),
             dpi_u32: 96,
         };
         assert!(should_skip_present(false, None, &hidden, true));
         // Visible -> hidden must NOT skip so the window hides.
         assert!(!should_skip_present(true, Some(&base), &hidden, true));
+    }
+
+    #[test]
+    fn aux_slot_dirty_check_and_zero_extra_height_when_none() {
+        let base = RenderSnapshotKey {
+            snapshot: sample_snapshot("nihao", 0, 200, true, None),
+            dpi_u32: 96,
+        };
+        let loading = RenderSnapshotKey {
+            snapshot: sample_snapshot(
+                "nihao",
+                0,
+                200,
+                true,
+                Some(AuxSlot::loading(AuxKind::Translation, "en")),
+            ),
+            dpi_u32: 96,
+        };
+        let ready = RenderSnapshotKey {
+            snapshot: sample_snapshot(
+                "nihao",
+                0,
+                200,
+                true,
+                Some(AuxSlot::ready(AuxKind::Translation, "Hello", "en")),
+            ),
+            dpi_u32: 96,
+        };
+
+        // Transition None -> loading -> ready must trigger repaint each time.
+        assert!(!should_skip_present(true, Some(&base), &loading, true));
+        assert!(!should_skip_present(true, Some(&loading), &ready, true));
+        // Identical ready aux slot skips redundant repaint.
+        assert!(should_skip_present(true, Some(&ready), &ready, true));
+
+        // Height invariant: None adds zero height; Some expands strictly downward.
+        let h_none = compute_window_dip_height(true, false);
+        let h_some = compute_window_dip_height(true, true);
+        assert_eq!(h_none, PAD_Y * 2.0 + PREEDIT_HEIGHT + DIVIDER_GAP + CANDIDATE_ROW_HEIGHT);
+        assert_eq!(h_some, h_none + AUX_DIVIDER_GAP + AUX_ROW_HEIGHT);
     }
 }

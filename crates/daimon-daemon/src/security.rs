@@ -208,6 +208,114 @@ pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
     Ok(slice.to_vec())
 }
 
+/// Owned secret byte buffer that explicitly zeroes its memory on drop.
+pub struct ZeroizingBytes {
+    buf: Vec<u8>,
+}
+
+impl ZeroizingBytes {
+    pub fn new(buf: Vec<u8>) -> Self {
+        Self { buf }
+    }
+
+    #[allow(dead_code)]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
+    pub fn as_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.buf)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        zeroize_u8_slice(&mut self.buf);
+    }
+}
+
+/// Volatile-zeroes a byte slice so the compiler cannot elide clearing secrets.
+pub fn zeroize_u8_slice(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Volatile-zeroes a UTF-16 slice (e.g., transient WinHTTP authorization headers).
+pub fn zeroize_u16_slice(words: &mut [u16]) {
+    for w in words.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(w, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Encodes raw bytes into lowercase hexadecimal.
+#[allow(dead_code)]
+pub fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Decodes a hexadecimal string into raw bytes.
+pub fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
+    let trimmed = hex.trim();
+    if trimmed.len() % 2 != 0 {
+        return Err("hex string length must be even".to_owned());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = hex_nibble(bytes[i])?;
+        let lo = hex_nibble(bytes[i + 1])?;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err("invalid hex character".to_owned()),
+    }
+}
+
+/// Encrypts `plaintext` with Windows DPAPI and returns a lowercase hex ciphertext string.
+#[allow(dead_code)]
+pub fn dpapi_protect_hex(plaintext: &[u8]) -> Result<String, String> {
+    let ciphertext = dpapi_protect(plaintext)?;
+    Ok(encode_hex(&ciphertext))
+}
+
+/// Decrypts a DPAPI hex ciphertext into a self-zeroizing byte buffer.
+pub fn dpapi_unprotect_hex(hex: &str) -> Result<ZeroizingBytes, String> {
+    let trimmed = hex.trim();
+    if trimmed.is_empty() {
+        return Ok(ZeroizingBytes::new(Vec::new()));
+    }
+    let ciphertext = decode_hex(trimmed)?;
+    let plain = dpapi_unprotect(&ciphertext)?;
+    Ok(ZeroizingBytes::new(plain))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +359,12 @@ mod tests {
             *last ^= 0xFF;
         }
         assert!(dpapi_unprotect(&tampered).is_err());
+
+        // Hex DPAPI helper roundtrip & invalid hex rejection.
+        let hex = dpapi_protect_hex(secret).expect("dpapi_protect_hex");
+        let plain = dpapi_unprotect_hex(&hex).expect("dpapi_unprotect_hex");
+        assert_eq!(plain.as_bytes(), secret);
+        assert!(dpapi_unprotect_hex("zz").is_err());
+        assert!(dpapi_unprotect_hex("abc").is_err());
     }
 }

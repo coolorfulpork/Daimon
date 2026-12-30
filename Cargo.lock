@@ -30,14 +30,20 @@ dependencies = [
 name = "daimon-settings"
 version = "0.1.0"
 dependencies = [
+ "daimon-engine",
  "daimon-ipc",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]
 name = "daimon-sync"
 version = "0.1.0"
 dependencies = [
+ "daimon-engine",
  "daimon-ipc",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

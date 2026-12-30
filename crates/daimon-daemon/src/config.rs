@@ -29,6 +29,11 @@ pub struct DaemonConfig {
     pub enable_typo_correction: bool,
     pub default_mode: InputMode,
     pub game_shield: bool,
+    pub translate_target_lang: String,
+    pub ai_endpoint: String,
+    pub ai_model: String,
+    pub api_key_dpapi_hex: String,
+    pub aux_auto_debounce_ms: u32,
 }
 
 impl Default for DaemonConfig {
@@ -40,6 +45,11 @@ impl Default for DaemonConfig {
             enable_typo_correction: true,
             default_mode: InputMode::Chinese,
             game_shield: true,
+            translate_target_lang: "en".to_owned(),
+            ai_endpoint: String::new(),
+            ai_model: String::new(),
+            api_key_dpapi_hex: String::new(),
+            aux_auto_debounce_ms: 0,
         }
     }
 }
@@ -67,36 +77,56 @@ impl DaemonConfig {
                 continue;
             };
             let key = raw_key.trim();
-            let val = unquote(raw_val.trim());
+            let val = parse_toml_value(raw_val.trim());
             match key {
                 "offline_only" => {
-                    if let Some(b) = parse_bool(val) {
+                    if let Some(b) = parse_bool(&val) {
                         cfg.offline_only = b;
                     }
                 }
                 "scheme" => {
-                    if let Some(scheme) = parse_scheme(val) {
+                    if let Some(scheme) = parse_scheme(&val) {
                         cfg.scheme = scheme;
                     }
                 }
                 "fuzzy_pinyin" => {
-                    if let Some(b) = parse_bool(val) {
+                    if let Some(b) = parse_bool(&val) {
                         cfg.fuzzy_pinyin = b;
                     }
                 }
                 "enable_typo_correction" => {
-                    if let Some(b) = parse_bool(val) {
+                    if let Some(b) = parse_bool(&val) {
                         cfg.enable_typo_correction = b;
                     }
                 }
                 "default_mode" => {
-                    if let Some(mode) = parse_input_mode(val) {
+                    if let Some(mode) = parse_input_mode(&val) {
                         cfg.default_mode = mode;
                     }
                 }
                 "game_shield" => {
-                    if let Some(b) = parse_bool(val) {
+                    if let Some(b) = parse_bool(&val) {
                         cfg.game_shield = b;
+                    }
+                }
+                "translate_target_lang" => {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        cfg.translate_target_lang = trimmed.to_owned();
+                    }
+                }
+                "ai_endpoint" => {
+                    cfg.ai_endpoint = val.trim().to_owned();
+                }
+                "ai_model" => {
+                    cfg.ai_model = val.trim().to_owned();
+                }
+                "api_key_dpapi_hex" => {
+                    cfg.api_key_dpapi_hex = val.trim().to_owned();
+                }
+                "aux_auto_debounce_ms" => {
+                    if let Ok(ms) = val.trim().parse::<u32>() {
+                        cfg.aux_auto_debounce_ms = ms;
                     }
                 }
                 _ => {}
@@ -115,13 +145,23 @@ impl DaemonConfig {
              fuzzy_pinyin = {}\n\
              enable_typo_correction = {}\n\
              default_mode = \"{}\"\n\
-             game_shield = {}\n",
+             game_shield = {}\n\
+             translate_target_lang = \"{}\"\n\
+             ai_endpoint = \"{}\"\n\
+             ai_model = \"{}\"\n\
+             api_key_dpapi_hex = \"{}\"\n\
+             aux_auto_debounce_ms = {}\n",
             self.offline_only,
             format_scheme(self.scheme),
             self.fuzzy_pinyin,
             self.enable_typo_correction,
             format_input_mode(self.default_mode),
             self.game_shield,
+            escape_toml_string(&self.translate_target_lang),
+            escape_toml_string(&self.ai_endpoint),
+            escape_toml_string(&self.ai_model),
+            escape_toml_string(&self.api_key_dpapi_hex),
+            self.aux_auto_debounce_ms,
         )
     }
 
@@ -257,8 +297,14 @@ pub fn log_diag(event: &str, elapsed_us: Option<u128>, status_code: Option<i32>)
 fn strip_comment(line: &str) -> &str {
     let mut in_double = false;
     let mut in_single = false;
+    let mut escaped = false;
     for (idx, ch) in line.char_indices() {
+        if in_double && escaped {
+            escaped = false;
+            continue;
+        }
         match ch {
+            '\\' if in_double => escaped = true,
             '"' if !in_single => in_double = !in_double,
             '\'' if !in_double => in_single = !in_single,
             '#' if !in_double && !in_single => return &line[..idx],
@@ -268,15 +314,51 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
-fn unquote(val: &str) -> &str {
-    if val.len() >= 2
-        && ((val.starts_with('"') && val.ends_with('"'))
-            || (val.starts_with('\'') && val.ends_with('\'')))
-    {
-        &val[1..val.len() - 1]
-    } else {
-        val
+#[allow(dead_code)]
+fn escape_toml_string(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
     }
+    out
+}
+
+fn parse_toml_value(val: &str) -> String {
+    if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+        let inner = &val[1..val.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    if val.len() >= 2 && val.starts_with('\'') && val.ends_with('\'') {
+        return val[1..val.len() - 1].to_owned();
+    }
+    val.to_owned()
 }
 
 fn parse_bool(val: &str) -> Option<bool> {
@@ -328,6 +410,7 @@ fn format_input_mode(mode: InputMode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::security::{dpapi_protect_hex, dpapi_unprotect_hex};
 
     #[test]
     fn config_toml_roundtrip_all_fields() {
@@ -338,10 +421,48 @@ mod tests {
             enable_typo_correction: false,
             default_mode: InputMode::English,
             game_shield: false,
+            translate_target_lang: "ja".to_owned(),
+            ai_endpoint: "https://api.example.com/v1/chat/completions".to_owned(),
+            ai_model: "gpt-4o-mini".to_owned(),
+            api_key_dpapi_hex: "01020304abcdef".to_owned(),
+            aux_auto_debounce_ms: 350,
         };
         let toml = cfg.to_toml();
         let parsed = DaemonConfig::parse_toml(&toml);
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn config_aux_defaults_and_dpapi_key_roundtrip() {
+        let def = DaemonConfig::default();
+        assert_eq!(def.translate_target_lang, "en");
+        assert!(def.ai_endpoint.is_empty());
+        assert!(def.ai_model.is_empty());
+        assert!(def.api_key_dpapi_hex.is_empty());
+        assert_eq!(def.aux_auto_debounce_ms, 0);
+
+        let raw_key = b"sk-test-daimon-secret-key-999";
+        let encrypted_hex = dpapi_protect_hex(raw_key).expect("DPAPI hex encrypt");
+        let cfg = DaemonConfig {
+            offline_only: false,
+            translate_target_lang: "en".to_owned(),
+            ai_endpoint: "https://api.openai.com/v1/chat/completions".to_owned(),
+            ai_model: "gpt-4o-mini".to_owned(),
+            api_key_dpapi_hex: encrypted_hex.clone(),
+            aux_auto_debounce_ms: 0,
+            ..DaemonConfig::default()
+        };
+        let serialized = cfg.to_toml();
+        // Plaintext API key must never appear in serialized config.toml.
+        assert!(!serialized.contains("sk-test-daimon-secret-key-999"));
+        assert!(serialized.contains(&encrypted_hex));
+
+        let reparsed = DaemonConfig::parse_toml(&serialized);
+        assert_eq!(reparsed, cfg);
+
+        let decrypted =
+            dpapi_unprotect_hex(&reparsed.api_key_dpapi_hex).expect("DPAPI hex decrypt");
+        assert_eq!(decrypted.as_bytes(), raw_key);
     }
 
     #[test]
@@ -374,6 +495,11 @@ mod tests {
             enable_typo_correction: true,
             default_mode: InputMode::Chinese,
             game_shield: true,
+            translate_target_lang: "en".to_owned(),
+            ai_endpoint: "https://api.example.com/v1/chat/completions".to_owned(),
+            ai_model: "model-x".to_owned(),
+            api_key_dpapi_hex: "deadbeef".to_owned(),
+            aux_auto_debounce_ms: 0,
         };
         let saved = cfg.save(&dir).expect("first save");
         assert!(saved.exists());
@@ -398,11 +524,13 @@ mod tests {
             scheme = "unknown_scheme"
             fuzzy_pinyin = true # inline comment
             default_mode = 'english'
+            aux_auto_debounce_ms = not_a_number
         "#;
         let parsed = DaemonConfig::parse_toml(raw);
         assert_eq!(parsed.scheme, PinyinScheme::FullPinyin);
         assert!(parsed.fuzzy_pinyin);
         assert_eq!(parsed.default_mode, InputMode::English);
+        assert_eq!(parsed.aux_auto_debounce_ms, 0);
     }
 
     #[test]

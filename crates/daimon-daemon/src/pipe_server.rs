@@ -7,6 +7,7 @@
 //! the local machine.
 
 use crate::app_memory::AppMemory;
+use crate::aux_provider::{AuxKind, AuxProvider};
 use crate::candidate_ui::CandidateUiHandle;
 use crate::config::log_diag;
 use crate::game_shield::HandshakeRegistry;
@@ -14,10 +15,12 @@ use crate::security::user_pipe_sddl;
 use daimon_engine::{Engine, GameProfileRegistry};
 use daimon_ipc::guids::IPC_PROTOCOL_VERSION;
 use daimon_ipc::protocol::{
-    CaretRect, DaemonAck, InputMode, IpcRequest, IpcResponse, KeyAction, MAX_FRAME_LEN,
+    modifiers, CaretRect, DaemonAck, DaemonStats, InputMode, IpcRequest, IpcResponse, KeyAction,
+    KeyEvent, MAX_FRAME_LEN,
 };
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -38,9 +41,104 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Threading::GetCurrentProcess;
 
 const PIPE_BUFFER_SIZE: u32 = MAX_FRAME_LEN as u32;
 const HABIT_SAVE_INTERVAL: Duration = Duration::from_secs(30);
+const VK_TAB: u16 = 0x09;
+const VK_ESCAPE: u16 = 0x1B;
+
+/// Live runtime telemetry shared across IPC worker threads for `IpcRequest::GetStats`.
+pub struct DaemonMetrics {
+    started_at: Instant,
+    total_key_events: AtomicU64,
+    total_key_latency_us: AtomicU64,
+    custom_snapshot_loaded: AtomicBool,
+    offline_only: bool,
+    game_shield_enabled: bool,
+}
+
+impl DaemonMetrics {
+    pub fn new(
+        offline_only: bool,
+        game_shield_enabled: bool,
+        custom_snapshot_loaded: bool,
+    ) -> Self {
+        Self {
+            started_at: Instant::now(),
+            total_key_events: AtomicU64::new(0),
+            total_key_latency_us: AtomicU64::new(0),
+            custom_snapshot_loaded: AtomicBool::new(custom_snapshot_loaded),
+            offline_only,
+            game_shield_enabled,
+        }
+    }
+
+    pub fn record_key_latency_us(&self, latency_us: u64) {
+        self.total_key_events.fetch_add(1, Ordering::Relaxed);
+        self.total_key_latency_us
+            .fetch_add(latency_us, Ordering::Relaxed);
+    }
+
+    pub fn set_custom_snapshot_loaded(&self, loaded: bool) {
+        self.custom_snapshot_loaded.store(loaded, Ordering::Release);
+    }
+
+    pub fn snapshot(&self, engine: &Engine, game_profiles: &GameProfileRegistry) -> DaemonStats {
+        let count = self.total_key_events.load(Ordering::Relaxed);
+        let total_us = self.total_key_latency_us.load(Ordering::Relaxed);
+        let avg_key_latency_us = if count == 0 {
+            0
+        } else {
+            (total_us / count).min(u32::MAX as u64) as u32
+        };
+
+        let dict_entries = engine
+            .dict()
+            .view()
+            .entry_count()
+            .min(u32::MAX as usize) as u32;
+        let learned_words = engine
+            .habits()
+            .lock()
+            .map(|h| h.learned_word_count())
+            .unwrap_or(0)
+            .min(u32::MAX as usize) as u32;
+
+        DaemonStats {
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            working_set_kb: query_working_set_kb(),
+            avg_key_latency_us,
+            dict_entries,
+            learned_words,
+            game_profiles: game_profiles.len().min(u16::MAX as usize) as u16,
+            offline_only: self.offline_only,
+            game_shield_enabled: self.game_shield_enabled,
+            custom_snapshot_loaded: self.custom_snapshot_loaded.load(Ordering::Acquire),
+        }
+    }
+}
+
+fn query_working_set_kb() -> u64 {
+    let mut pmc = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut pmc,
+            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
+        .as_bool()
+    };
+    if ok {
+        (pmc.WorkingSetSize as u64) / 1024
+    } else {
+        0
+    }
+}
 
 /// Runs the blocking Named Pipe accept loop until `stop_flag` is set.
 #[allow(clippy::too_many_arguments)]
@@ -50,6 +148,8 @@ pub fn run_pipe_server(
     app_memory: Arc<Mutex<AppMemory>>,
     game_profiles: Arc<GameProfileRegistry>,
     handshake_registry: Arc<HandshakeRegistry>,
+    aux_provider: Arc<AuxProvider>,
+    metrics: Arc<DaemonMetrics>,
     game_shield_enabled: bool,
     ui: Option<CandidateUiHandle>,
     stop_flag: Arc<AtomicBool>,
@@ -133,6 +233,8 @@ pub fn run_pipe_server(
         let app_mem_clone = Arc::clone(&app_memory);
         let profiles_clone = Arc::clone(&game_profiles);
         let handshakes_clone = Arc::clone(&handshake_registry);
+        let aux_clone = Arc::clone(&aux_provider);
+        let metrics_clone = Arc::clone(&metrics);
         let active_clone = Arc::clone(&active_client_id);
         let dirty_clone = Arc::clone(&habits_dirty);
         let last_save_clone = Arc::clone(&last_habit_save);
@@ -148,6 +250,8 @@ pub fn run_pipe_server(
                     app_mem_clone,
                     profiles_clone,
                     handshakes_clone,
+                    aux_clone,
+                    metrics_clone,
                     game_shield_enabled,
                     active_clone,
                     dirty_clone,
@@ -236,6 +340,8 @@ fn handle_client(
     app_memory: Arc<Mutex<AppMemory>>,
     game_profiles: Arc<GameProfileRegistry>,
     handshake_registry: Arc<HandshakeRegistry>,
+    aux_provider: Arc<AuxProvider>,
+    metrics: Arc<DaemonMetrics>,
     game_shield_enabled: bool,
     active_client_id: Arc<AtomicU64>,
     habits_dirty: Arc<AtomicBool>,
@@ -305,43 +411,135 @@ fn handle_client(
                 })
             }
             IpcRequest::Key(ev) => {
+                let key_started = Instant::now();
                 active_client_id.store(client_id, Ordering::Release);
                 if client_pid != 0 {
                     handshake_registry.record_activity(client_pid);
                 }
-                let prev_mode = session.mode();
-                let resp = session.handle_key(ev);
-                let new_mode = session.mode();
 
-                if should_record_app_mode(prev_mode, new_mode, session.is_game_shield_active()) {
-                    if let Some(ref exe) = client_exe {
-                        if let Ok(mut mem) = app_memory.lock() {
-                            let _ = mem.record_mode(exe, new_mode);
+                let ctrl_or_alt = (ev.modifiers & (modifiers::CTRL | modifiers::ALT)) != 0;
+                let active_comp = session.composition();
+                let is_composing_chinese = !is_password
+                    && session.mode() == InputMode::Chinese
+                    && active_comp.as_ref().is_some_and(|c| !c.preedit.is_empty());
+
+                let resp = if ev.virtual_key == VK_TAB && !ctrl_or_alt && is_composing_chinese {
+                    if ev.is_key_up {
+                        IpcResponse::StateUpdate {
+                            consume: true,
+                            commit_text: None,
+                            composition: active_comp,
+                            mode: session.mode(),
+                        }
+                    } else {
+                        let comp = active_comp.expect("composing state verified non-empty");
+                        let source_text = comp
+                            .candidates
+                            .get(comp.selected as usize)
+                            .map(|c| c.text.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(comp.preedit.as_str())
+                            .to_owned();
+
+                        if let Some(aux_text) =
+                            aux_provider.take_ready_commit(client_id, &source_text)
+                        {
+                            // Commit ready auxiliary translation/continuation directly and clear composition.
+                            let _ = session.handle_key(KeyEvent {
+                                virtual_key: VK_ESCAPE,
+                                scan_code: 0,
+                                modifiers: 0,
+                                is_key_up: false,
+                            });
+                            if let Some(ref handle) = ui {
+                                handle.update_with_aux(
+                                    None,
+                                    caret,
+                                    session.mode(),
+                                    has_focus && !is_password,
+                                    uiless_requested || host_renders_ui,
+                                    None,
+                                );
+                            }
+                            IpcResponse::StateUpdate {
+                                consume: true,
+                                commit_text: Some(aux_text),
+                                composition: None,
+                                mode: session.mode(),
+                            }
+                        } else {
+                            let kind = if (ev.modifiers & modifiers::SHIFT) != 0 {
+                                AuxKind::Continuation
+                            } else {
+                                AuxKind::Translation
+                            };
+                            let slot =
+                                aux_provider.trigger(client_id, kind, &source_text, ui.clone());
+                            if let Some(ref handle) = ui {
+                                handle.update_with_aux(
+                                    Some(comp.clone()),
+                                    caret,
+                                    session.mode(),
+                                    has_focus && !is_password,
+                                    uiless_requested || host_renders_ui,
+                                    Some(slot),
+                                );
+                            }
+                            // Top 1..7 local candidates stay completely unchanged.
+                            IpcResponse::StateUpdate {
+                                consume: true,
+                                commit_text: None,
+                                composition: Some(comp),
+                                mode: session.mode(),
+                            }
                         }
                     }
-                }
-
-                if !is_password && response_has_commit(&resp) {
-                    habits_dirty.store(true, Ordering::Release);
-                    maybe_flush_habits(&engine, &habits_dirty, &last_habit_save, false);
-                }
-
-                if let IpcResponse::StateUpdate {
-                    ref composition,
-                    mode,
-                    ..
-                } = resp
-                {
-                    if let Some(ref handle) = ui {
-                        handle.update(
-                            composition.clone(),
-                            caret,
-                            mode,
-                            has_focus && !is_password,
-                            uiless_requested || host_renders_ui,
-                        );
+                } else {
+                    if !ev.is_key_up {
+                        aux_provider.invalidate_client(client_id);
                     }
-                }
+                    let prev_mode = session.mode();
+                    let resp = session.handle_key(ev);
+                    let new_mode = session.mode();
+                    if session.composition().is_none() {
+                        aux_provider.invalidate_client(client_id);
+                    }
+
+                    if should_record_app_mode(prev_mode, new_mode, session.is_game_shield_active())
+                    {
+                        if let Some(ref exe) = client_exe {
+                            if let Ok(mut mem) = app_memory.lock() {
+                                let _ = mem.record_mode(exe, new_mode);
+                            }
+                        }
+                    }
+
+                    if !is_password && response_has_commit(&resp) {
+                        habits_dirty.store(true, Ordering::Release);
+                        maybe_flush_habits(&engine, &habits_dirty, &last_habit_save, false);
+                    }
+
+                    if let IpcResponse::StateUpdate {
+                        ref composition,
+                        mode,
+                        ..
+                    } = resp
+                    {
+                        if let Some(ref handle) = ui {
+                            handle.update_with_aux(
+                                composition.clone(),
+                                caret,
+                                mode,
+                                has_focus && !is_password,
+                                uiless_requested || host_renders_ui,
+                                aux_provider.current_slot_for(client_id),
+                            );
+                        }
+                    }
+                    resp
+                };
+
+                metrics.record_key_latency_us(key_started.elapsed().as_micros() as u64);
                 resp
             }
             IpcRequest::FocusChanged {
@@ -350,6 +548,9 @@ fn handle_client(
             } => {
                 has_focus = hf;
                 is_password = ip;
+                if !hf || ip {
+                    aux_provider.invalidate_client(client_id);
+                }
                 if client_pid != 0 {
                     handshake_registry.record_activity(client_pid);
                 }
@@ -372,18 +573,20 @@ fn handle_client(
                 caret = rect;
                 if is_active_client(&active_client_id, client_id) {
                     if let Some(ref handle) = ui {
-                        handle.update(
+                        handle.update_with_aux(
                             session.composition(),
                             caret,
                             session.mode(),
                             has_focus && !is_password,
                             uiless_requested || host_renders_ui,
+                            aux_provider.current_slot_for(client_id),
                         );
                     }
                 }
                 IpcResponse::Ok
             }
             IpcRequest::Reset => {
+                aux_provider.invalidate_client(client_id);
                 session.reset();
                 if is_active_client(&active_client_id, client_id) {
                     if let Some(ref handle) = ui {
@@ -404,12 +607,13 @@ fn handle_client(
                         if uiless_requested || host_renders_ui {
                             handle.hide();
                         } else {
-                            handle.update(
+                            handle.update_with_aux(
                                 session.composition(),
                                 caret,
                                 session.mode(),
                                 has_focus && !is_password,
                                 false,
+                                aux_provider.current_slot_for(client_id),
                             );
                         }
                     }
@@ -418,11 +622,27 @@ fn handle_client(
                 IpcResponse::Ok
             }
             IpcRequest::ReloadSnapshot { path } => {
-                // M4 will wire atomic dictionary snapshot hot-swap; log sanitized length only.
-                let path_len = path.len().min(i32::MAX as usize) as i32;
-                log_diag("ipc.reload_snapshot_deferred", None, Some(path_len));
+                let t0 = Instant::now();
+                match engine.load_dict_file(Path::new(&path)) {
+                    Ok(()) => {
+                        metrics.set_custom_snapshot_loaded(true);
+                        log_diag(
+                            "ipc.reload_snapshot_ok",
+                            Some(t0.elapsed().as_micros()),
+                            Some(0),
+                        );
+                    }
+                    Err(_) => {
+                        log_diag(
+                            "ipc.reload_snapshot_failed",
+                            Some(t0.elapsed().as_micros()),
+                            Some(-1),
+                        );
+                    }
+                }
                 IpcResponse::Ok
             }
+            IpcRequest::GetStats => IpcResponse::Stats(metrics.snapshot(&engine, &game_profiles)),
         };
 
         let framed = match response.encode_framed() {
@@ -433,6 +653,9 @@ fn handle_client(
             break;
         }
     }
+
+    // Invalidate any pending auxiliary slot owned by this disconnecting client.
+    aux_provider.invalidate_client(client_id);
 
     // Flush dirty user habits when a client disconnects.
     maybe_flush_habits(&engine, &habits_dirty, &last_habit_save, true);
