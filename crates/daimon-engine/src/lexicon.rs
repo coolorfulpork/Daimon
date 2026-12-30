@@ -37,6 +37,11 @@ impl Default for Lexicon {
 
 impl Lexicon {
     pub fn new() -> Self {
+        Self::starter()
+    }
+
+    /// Creates the built-in clean-room starter lexicon.
+    pub fn starter() -> Self {
         let mut entries: HashMap<&'static str, Vec<LexiconEntry>> = HashMap::new();
         let mut max_key_len = 0usize;
 
@@ -56,6 +61,16 @@ impl Lexicon {
             entries,
             max_key_len,
         }
+    }
+
+    /// Returns an iterator over all `(pinyin, word, score)` base entries.
+    pub fn iter_entries(&self) -> impl Iterator<Item = (&'static str, &'static str, i32)> {
+        BASE_ENTRIES.iter().copied()
+    }
+
+    /// Returns the static slice of clean-room starter entries `(pinyin, word, score)`.
+    pub fn base_entries() -> &'static [(&'static str, &'static str, i32)] {
+        BASE_ENTRIES
     }
 
     pub fn len(&self) -> usize {
@@ -240,6 +255,7 @@ const BASE_ENTRIES: &[(&str, &str, i32)] = &[
     ("nihao", "你豪", 200),
     ("nihao", "泥号", 120),
     ("nihao", "腻好", 100),
+    ("nihaoma", "你好吗", 920),
     ("ninhao", "您好", 950),
     ("dajiahao", "大家好", 920),
     ("zaoshanghao", "早上好", 900),
@@ -288,6 +304,26 @@ const BASE_ENTRIES: &[(&str, &str, i32)] = &[
     ("shuru", "输入", 950),
     ("shuchu", "输出", 910),
     ("shuru", "熟人", 100),
+    ("shuangpin", "双拼", 940),
+    ("xiaohe", "小鹤", 900),
+    ("ziranma", "自然码", 900),
+    ("weiruan", "微软", 920),
+    ("yingxionglianmeng", "英雄联盟", 960),
+    ("yingxiong", "英雄", 920),
+    ("lianmeng", "联盟", 910),
+    ("jiuzhidao", "就知道", 950),
+    ("wanji", "玩机", 910),
+    ("wangji", "忘记", 950),
+    ("zhongjian", "中间", 940),
+    ("zhongjianye", "中间页", 890),
+    ("zhongjiaoyu", "中教育", 860),
+    ("zhongji", "中级", 890),
+    ("zhongxin", "中心", 930),
+    ("zhongjiang", "中奖", 900),
+    ("zhongguoren", "中国人", 940),
+    ("gongcheng", "工程", 920),
+    ("gongju", "工具", 930),
+    ("gongxiang", "共享", 900),
     ("diannao", "电脑", 980),
     ("shouji", "手机", 970),
     ("pingmu", "屏幕", 900),
@@ -763,6 +799,7 @@ const BASE_ENTRIES: &[(&str, &str, i32)] = &[
     ("hao", "号", 890),
     ("he", "和", 970),
     ("he", "喝", 860),
+    ("he", "鹤", 780),
     ("hei", "黑", 870),
     ("hen", "很", 960),
     ("hong", "红", 880),
@@ -834,8 +871,11 @@ const BASE_ENTRIES: &[(&str, &str, i32)] = &[
     ("liu", "流", 860),
     ("lu", "路", 890),
     ("lv", "绿", 840),
+    ("lv", "旅", 830),
+    ("lve", "略", 820),
     ("ma", "吗", 960),
     ("ma", "嘛", 830),
+    ("ma", "码", 850),
     ("mai", "买", 910),
     ("mai", "卖", 860),
     ("man", "满", 850),
@@ -847,6 +887,8 @@ const BASE_ENTRIES: &[(&str, &str, i32)] = &[
     ("mei", "美", 880),
     ("men", "们", 950),
     ("men", "门", 890),
+    ("meng", "梦", 870),
+    ("meng", "盟", 840),
     ("mi", "米", 850),
     ("mian", "面", 910),
     ("ming", "明", 920),
@@ -867,6 +909,7 @@ const BASE_ENTRIES: &[(&str, &str, i32)] = &[
     ("nong", "弄", 840),
     ("nu", "努", 820),
     ("nv", "女", 880),
+    ("nve", "虐", 790),
     ("o", "哦", 900),
     ("pa", "怕", 850),
     ("pai", "排", 850),
@@ -878,7 +921,10 @@ const BASE_ENTRIES: &[(&str, &str, i32)] = &[
     ("pi", "批", 820),
     ("pian", "片", 870),
     ("piao", "票", 850),
+    ("pin", "拼", 890),
+    ("pin", "品", 870),
     ("ping", "平", 880),
+    ("ping", "屏", 850),
     ("pu", "普", 820),
     ("qi", "起", 940),
     ("qi", "七", 870),
@@ -931,6 +977,7 @@ const BASE_ENTRIES: &[(&str, &str, i32)] = &[
     ("shu", "数", 900),
     ("shu", "书", 880),
     ("shu", "输", 850),
+    ("shuang", "双", 900),
     ("shui", "谁", 900),
     ("shui", "水", 880),
     ("shuo", "说", 960),
@@ -970,6 +1017,7 @@ const BASE_ENTRIES: &[(&str, &str, i32)] = &[
     ("wang", "忘", 850),
     ("wei", "为", 950),
     ("wei", "位", 900),
+    ("wei", "微", 880),
     ("wen", "问", 930),
     ("wen", "文", 920),
     ("wo", "我", 1000),
@@ -996,6 +1044,8 @@ const BASE_ENTRIES: &[(&str, &str, i32)] = &[
     ("xing", "行", 920),
     ("xing", "星", 850),
     ("xing", "形", 830),
+    ("xiong", "雄", 860),
+    ("xiong", "熊", 830),
     ("xu", "需", 880),
     ("xuan", "选", 890),
     ("xue", "学", 910),

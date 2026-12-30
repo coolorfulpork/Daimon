@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Zero-dependency `config.toml` persistence, data directory resolution, atomic
+//! file replacement, and sanitized diagnostic logging for `daimon-daemon`.
+
+use daimon_engine::{EngineConfig, PinyinScheme};
+use daimon_ipc::protocol::InputMode;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows::core::HSTRING;
+use windows::Win32::Storage::FileSystem::{
+    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+};
+
+const CONFIG_FILE_NAME: &str = "config.toml";
+const DATA_DIR_ENV: &str = "DAIMON_DATA_DIR";
+const DIAG_LOG_ENV: &str = "DAIMON_DIAG_LOG";
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Daemon runtime configuration persisted in `<data_dir>/config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonConfig {
+    pub offline_only: bool,
+    pub scheme: PinyinScheme,
+    pub fuzzy_pinyin: bool,
+    pub enable_typo_correction: bool,
+    pub default_mode: InputMode,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            offline_only: true,
+            scheme: PinyinScheme::FullPinyin,
+            fuzzy_pinyin: false,
+            enable_typo_correction: true,
+            default_mode: InputMode::Chinese,
+        }
+    }
+}
+
+impl DaemonConfig {
+    /// Loads `<data_dir>/config.toml`, falling back to defaults when missing or
+    /// partially malformed.
+    pub fn load_or_default(data_dir: &Path) -> Self {
+        let path = data_dir.join(CONFIG_FILE_NAME);
+        match fs::read_to_string(&path) {
+            Ok(content) => Self::parse_toml(&content),
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// Parses a minimal flat TOML representation without third-party dependencies.
+    pub fn parse_toml(content: &str) -> Self {
+        let mut cfg = Self::default();
+        for raw_line in content.lines() {
+            let line = strip_comment(raw_line).trim();
+            if line.is_empty() || line.starts_with('[') {
+                continue;
+            }
+            let Some((raw_key, raw_val)) = line.split_once('=') else {
+                continue;
+            };
+            let key = raw_key.trim();
+            let val = unquote(raw_val.trim());
+            match key {
+                "offline_only" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.offline_only = b;
+                    }
+                }
+                "scheme" => {
+                    if let Some(scheme) = parse_scheme(val) {
+                        cfg.scheme = scheme;
+                    }
+                }
+                "fuzzy_pinyin" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.fuzzy_pinyin = b;
+                    }
+                }
+                "enable_typo_correction" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.enable_typo_correction = b;
+                    }
+                }
+                "default_mode" => {
+                    if let Some(mode) = parse_input_mode(val) {
+                        cfg.default_mode = mode;
+                    }
+                }
+                _ => {}
+            }
+        }
+        cfg
+    }
+
+    /// Serializes the configuration into deterministic minimal TOML.
+    #[allow(dead_code)]
+    pub fn to_toml(&self) -> String {
+        format!(
+            "# Daimon IME daemon configuration\n\
+             offline_only = {}\n\
+             scheme = \"{}\"\n\
+             fuzzy_pinyin = {}\n\
+             enable_typo_correction = {}\n\
+             default_mode = \"{}\"\n",
+            self.offline_only,
+            format_scheme(self.scheme),
+            self.fuzzy_pinyin,
+            self.enable_typo_correction,
+            format_input_mode(self.default_mode),
+        )
+    }
+
+    /// Atomically writes `<data_dir>/config.toml`.
+    #[allow(dead_code)]
+    pub fn save(&self, data_dir: &Path) -> Result<PathBuf, String> {
+        let path = data_dir.join(CONFIG_FILE_NAME);
+        atomic_write(&path, self.to_toml().as_bytes())?;
+        Ok(path)
+    }
+
+    /// Converts daemon config into the core engine configuration.
+    pub fn to_engine_config(&self) -> EngineConfig {
+        let mut engine_cfg = EngineConfig::default();
+        engine_cfg.scheme = self.scheme;
+        engine_cfg.fuzzy_pinyin = self.fuzzy_pinyin;
+        engine_cfg.enable_typo_correction = self.enable_typo_correction;
+        engine_cfg
+    }
+}
+
+/// Resolves the daemon data directory using precedence:
+/// 1. `--data-dir` CLI override
+/// 2. `DAIMON_DATA_DIR` environment variable
+/// 3. `%LOCALAPPDATA%\DaimonIme`
+pub fn resolve_data_dir(cli_override: Option<&Path>) -> PathBuf {
+    if let Some(path) = cli_override {
+        if !path.as_os_str().is_empty() {
+            return path.to_path_buf();
+        }
+    }
+
+    if let Ok(env_dir) = std::env::var(DATA_DIR_ENV) {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("DaimonIme");
+        }
+    }
+
+    std::env::temp_dir().join("DaimonIme")
+}
+
+/// Atomically writes `bytes` to `target` via a sibling temporary file, flush +
+/// `sync_all`, and `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`.
+pub fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+        }
+    }
+
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("daimon");
+    let tmp_name = format!("{file_name}.tmp.{}.{}", std::process::id(), seq);
+    let tmp_path = target.with_file_name(tmp_name);
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write temp file {}: {e}", tmp_path.display()));
+    }
+
+    let src_w = HSTRING::from(tmp_path.as_os_str());
+    let dst_w = HSTRING::from(target.as_os_str());
+    let move_res = unsafe {
+        MoveFileExW(
+            &src_w,
+            &dst_w,
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+
+    if let Err(e) = move_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "MoveFileExW failed for {}: {e}",
+            target.display()
+        ));
+    }
+
+    Ok(())
+}
+
+/// Formats a sanitized diagnostic log entry containing only event identifiers,
+/// numeric latencies, and numeric status codes (never keystrokes, preedit, or passwords).
+pub fn format_diag_event(event: &str, elapsed_us: Option<u128>, status_code: Option<i32>) -> String {
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let safe_event: String = event
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == '.')
+        .take(64)
+        .collect();
+
+    let mut line = format!("ts_ms={ts_ms} event={safe_event}");
+    if let Some(us) = elapsed_us {
+        line.push_str(&format!(" elapsed_us={us}"));
+    }
+    if let Some(code) = status_code {
+        line.push_str(&format!(" code={code}"));
+    }
+    line
+}
+
+/// Emits a sanitized diagnostic line to stderr when `DAIMON_DIAG_LOG=1` is set.
+/// Strictly omits raw keystrokes, preedit buffers, candidate text, and passwords.
+pub fn log_diag(event: &str, elapsed_us: Option<u128>, status_code: Option<i32>) {
+    if std::env::var_os(DIAG_LOG_ENV).as_deref() == Some(std::ffi::OsStr::new("1")) {
+        eprintln!("{}", format_diag_event(event, elapsed_us, status_code));
+    }
+}
+
+fn strip_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_double && !in_single => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn unquote(val: &str) -> &str {
+    if val.len() >= 2
+        && ((val.starts_with('"') && val.ends_with('"'))
+            || (val.starts_with('\'') && val.ends_with('\'')))
+    {
+        &val[1..val.len() - 1]
+    } else {
+        val
+    }
+}
+
+fn parse_bool(val: &str) -> Option<bool> {
+    match val.to_ascii_lowercase().as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_scheme(val: &str) -> Option<PinyinScheme> {
+    match val.to_ascii_lowercase().as_str() {
+        "full_pinyin" | "fullpinyin" | "full" => Some(PinyinScheme::FullPinyin),
+        "xiaohe" => Some(PinyinScheme::Xiaohe),
+        "ziranma" => Some(PinyinScheme::Ziranma),
+        "microsoft" | "ms" => Some(PinyinScheme::Microsoft),
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+fn format_scheme(scheme: PinyinScheme) -> &'static str {
+    match scheme {
+        PinyinScheme::FullPinyin => "full_pinyin",
+        PinyinScheme::Xiaohe => "xiaohe",
+        PinyinScheme::Ziranma => "ziranma",
+        PinyinScheme::Microsoft => "microsoft",
+    }
+}
+
+fn parse_input_mode(val: &str) -> Option<InputMode> {
+    match val.to_ascii_lowercase().as_str() {
+        "chinese" | "zh" => Some(InputMode::Chinese),
+        "english" | "en" => Some(InputMode::English),
+        "game_passthrough" | "game" => Some(InputMode::GamePassThrough),
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+fn format_input_mode(mode: InputMode) -> &'static str {
+    match mode {
+        InputMode::Chinese => "chinese",
+        InputMode::English => "english",
+        InputMode::GamePassThrough => "game_passthrough",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_toml_roundtrip_all_fields() {
+        let cfg = DaemonConfig {
+            offline_only: false,
+            scheme: PinyinScheme::Xiaohe,
+            fuzzy_pinyin: true,
+            enable_typo_correction: false,
+            default_mode: InputMode::English,
+        };
+        let toml = cfg.to_toml();
+        let parsed = DaemonConfig::parse_toml(&toml);
+        assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn config_atomic_save_and_reload() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("daimon_cfg_test_{}_{}", std::process::id(), nonce));
+
+        let cfg = DaemonConfig {
+            offline_only: true,
+            scheme: PinyinScheme::Microsoft,
+            fuzzy_pinyin: true,
+            enable_typo_correction: true,
+            default_mode: InputMode::Chinese,
+        };
+        let saved = cfg.save(&dir).expect("first save");
+        assert!(saved.exists());
+        assert_eq!(DaemonConfig::load_or_default(&dir), cfg);
+
+        // Overwrite atomically and verify update.
+        let cfg2 = DaemonConfig {
+            scheme: PinyinScheme::Ziranma,
+            ..cfg
+        };
+        cfg2.save(&dir).expect("second save");
+        assert_eq!(DaemonConfig::load_or_default(&dir), cfg2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_malformed_lines_fall_back_gracefully() {
+        let raw = r#"
+            # comment line
+            broken_line_without_equals
+            scheme = "unknown_scheme"
+            fuzzy_pinyin = true # inline comment
+            default_mode = 'english'
+        "#;
+        let parsed = DaemonConfig::parse_toml(raw);
+        assert_eq!(parsed.scheme, PinyinScheme::FullPinyin);
+        assert!(parsed.fuzzy_pinyin);
+        assert_eq!(parsed.default_mode, InputMode::English);
+    }
+
+    #[test]
+    fn diag_event_strips_unsafe_characters() {
+        let line = format_diag_event("pipe.reload_snapshot\nsecret", Some(42), Some(0));
+        assert!(line.contains("event=pipe.reload_snapshotsecret"));
+        assert!(line.contains("elapsed_us=42"));
+        assert!(line.contains("code=0"));
+        assert!(!line.contains('\n'));
+    }
+}

@@ -1,13 +1,15 @@
 use std::time::{Duration, Instant};
 
-use daimon_ipc::guids::{IPC_PIPE_NAME, IPC_PROTOCOL_VERSION};
+use daimon_ipc::guids::{session_pipe_name, IPC_PIPE_NAME, IPC_PROTOCOL_VERSION};
 use daimon_ipc::protocol::{decode_frame, ClientHello, IpcRequest, IpcResponse, MAX_FRAME_LEN};
 use windows::Win32::Foundation::{
     BOOL, CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, OPEN_EXISTING,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, IsWow64Process};
 use windows_core::PCWSTR;
 
@@ -52,6 +54,10 @@ impl PipeClient {
         self.uiless_requested = requested;
     }
 
+    pub fn is_connected(&self) -> bool {
+        self.handle.is_some()
+    }
+
     /// Attempts to connect to the daemon and complete the `Hello` handshake.
     /// Returns `true` when connected and accepted by the daemon.
     pub fn connect(&mut self) -> bool {
@@ -64,7 +70,8 @@ impl PipeClient {
             }
         }
 
-        let wide_name = to_wide_null(IPC_PIPE_NAME);
+        let pipe_name = resolve_pipe_name();
+        let wide_name = to_wide_null(&pipe_name);
         let raw_handle = unsafe {
             CreateFileW(
                 PCWSTR(wide_name.as_ptr()),
@@ -72,7 +79,7 @@ impl PipeClient {
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                 None,
             )
         };
@@ -115,6 +122,20 @@ impl PipeClient {
             return None;
         }
         self.transact(req)
+    }
+
+    /// Sends a request only when an active pipe connection already exists.
+    pub fn request_if_connected(&mut self, req: &IpcRequest) -> Option<IpcResponse> {
+        if self.handle.is_none() {
+            return None;
+        }
+        self.transact(req)
+    }
+
+    /// Notifies the daemon whether the host renders the candidate UI in UILess mode.
+    pub fn send_uiless_visibility(&mut self, host_renders_ui: bool) -> bool {
+        self.request(&IpcRequest::UiLessVisibility { host_renders_ui })
+            .is_some()
     }
 
     fn transact(&mut self, req: &IpcRequest) -> Option<IpcResponse> {
@@ -189,4 +210,14 @@ pub fn current_process_info() -> (u32, bool) {
     let mut wow64 = BOOL(0);
     let is_wow64 = unsafe { IsWow64Process(GetCurrentProcess(), &mut wow64) }.is_ok() && wow64.as_bool();
     (pid, is_wow64)
+}
+
+fn resolve_pipe_name() -> String {
+    let pid = unsafe { GetCurrentProcessId() };
+    let mut session_id = 0u32;
+    if unsafe { ProcessIdToSessionId(pid, &mut session_id) }.is_ok() {
+        session_pipe_name(session_id)
+    } else {
+        IPC_PIPE_NAME.to_owned()
+    }
 }

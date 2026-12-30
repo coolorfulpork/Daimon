@@ -46,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, MA_NOACTIVATE, MSG,
     SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY,
     WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_APP_UPDATE: u32 = WM_APP + 1;
@@ -90,13 +90,35 @@ const TEXT_COLOR: D2D1_COLOR_F = color_rgb(0xF2, 0xF4, 0xF8);
 const TEXT_SEL_COLOR: D2D1_COLOR_F = color_rgb(0xFF, 0xFF, 0xFF);
 const HIGHLIGHT_BG: D2D1_COLOR_F = color_rgb(0x2F, 0x4C, 0x7A);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiSnapshot {
     pub composition: Option<CompositionState>,
     pub caret: CaretRect,
     pub mode: InputMode,
     pub uiless: bool,
     pub has_focus: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RenderSnapshotKey {
+    snapshot: UiSnapshot,
+    dpi_u32: u32,
+}
+
+fn is_snapshot_visible(snap: &UiSnapshot) -> bool {
+    matches!(&snap.composition, Some(c) if snap.has_focus && !snap.uiless && !c.preedit.is_empty())
+}
+
+fn should_skip_present(
+    last_visible: bool,
+    last_rendered: Option<&RenderSnapshotKey>,
+    current: &RenderSnapshotKey,
+    has_render_target: bool,
+) -> bool {
+    if !is_snapshot_visible(&current.snapshot) {
+        return !last_visible;
+    }
+    last_visible && has_render_target && last_rendered == Some(current)
 }
 
 /// Thread-safe handle used by IPC worker threads to push UI updates.
@@ -353,6 +375,8 @@ struct WindowState {
     resources: WindowResources,
     last_width_px: u32,
     last_height_px: u32,
+    last_visible: bool,
+    last_rendered: Option<RenderSnapshotKey>,
 }
 
 fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
@@ -361,24 +385,41 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
         Err(_) => return,
     };
 
+    let dpi_u32 = unsafe {
+        let d = GetDpiForWindow(hwnd);
+        if d == 0 {
+            96
+        } else {
+            d
+        }
+    };
+    let render_key = RenderSnapshotKey {
+        snapshot: snap.clone(),
+        dpi_u32,
+    };
+
+    if should_skip_present(
+        ws.last_visible,
+        ws.last_rendered.as_ref(),
+        &render_key,
+        ws.resources.render_target.is_some(),
+    ) {
+        return;
+    }
+
     let comp = match snap.composition.as_ref() {
-        Some(c) if snap.has_focus && !snap.uiless && !c.preedit.is_empty() => c,
+        Some(c) if is_snapshot_visible(&snap) => c,
         _ => {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
+            ws.last_visible = false;
+            ws.last_rendered = None;
             return;
         }
     };
 
-    let dpi = unsafe {
-        let d = GetDpiForWindow(hwnd);
-        if d == 0 {
-            96.0
-        } else {
-            d as f32
-        }
-    };
+    let dpi = dpi_u32 as f32;
     ws.resources.dpi = dpi;
     let scale = dpi / 96.0;
 
@@ -436,7 +477,9 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
         );
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
-    paint_window(hwnd, ws, &snap, comp, dip_w, dip_h);
+    let painted = paint_window(hwnd, ws, &snap, comp, dip_w, dip_h);
+    ws.last_visible = true;
+    ws.last_rendered = if painted { Some(render_key) } else { None };
 }
 
 fn compute_clamped_position(caret: CaretRect, win_w: i32, win_h: i32) -> (i32, i32) {
@@ -503,13 +546,13 @@ fn paint_window(
     comp: &CompositionState,
     dip_w: f32,
     dip_h: f32,
-) {
+) -> bool {
     let rt = match ws
         .resources
         .ensure_target(hwnd, ws.last_width_px, ws.last_height_px)
     {
         Ok(rt) => rt,
-        Err(_) => return,
+        Err(_) => return false,
     };
 
     let make_brush = |c: D2D1_COLOR_F| -> Option<ID2D1SolidColorBrush> {
@@ -528,7 +571,7 @@ fn paint_window(
         make_brush(TEXT_SEL_COLOR),
         make_brush(HIGHLIGHT_BG),
     ) else {
-        return;
+        return false;
     };
 
     unsafe {
@@ -663,6 +706,9 @@ fn paint_window(
         if rt.EndDraw(None, None).is_err() {
             // Recreate render target on device lost during next update.
             ws.resources.render_target = None;
+            false
+        } else {
+            true
         }
     }
 }
@@ -757,10 +803,11 @@ fn run_ui_thread(snapshot: Arc<Mutex<UiSnapshot>>, ready_tx: mpsc::SyncSender<Re
         let _ = RegisterClassExW(&wc);
     }
 
-    // Create the popup window with strict no-activate flags so games/apps keep focus.
+    // Create the popup window with strict no-activate + click-through flags so
+    // games/apps keep focus and transparent margins never block pointer clicks.
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
             CLASS_NAME,
             w!("Daimon Candidate"),
             WS_POPUP,
@@ -800,6 +847,8 @@ fn run_ui_thread(snapshot: Arc<Mutex<UiSnapshot>>, ready_tx: mpsc::SyncSender<Re
         resources,
         last_width_px: 240,
         last_height_px: 64,
+        last_visible: false,
+        last_rendered: None,
     });
     unsafe {
         SetWindowLongPtrW(
@@ -821,4 +870,84 @@ fn run_ui_thread(snapshot: Arc<Mutex<UiSnapshot>>, ready_tx: mpsc::SyncSender<Re
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     }
     drop(ws);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daimon_ipc::protocol::CandidateItem;
+
+    fn sample_snapshot(preedit: &str, selected: u16, x: i32, has_focus: bool) -> UiSnapshot {
+        UiSnapshot {
+            composition: if preedit.is_empty() {
+                None
+            } else {
+                Some(CompositionState {
+                    preedit: preedit.to_owned(),
+                    candidates: vec![
+                        CandidateItem {
+                            text: "你好".to_owned(),
+                            comment: None,
+                        },
+                        CandidateItem {
+                            text: "拟好".to_owned(),
+                            comment: None,
+                        },
+                    ],
+                    selected,
+                    page_index: 0,
+                    total_candidates: 2,
+                })
+            },
+            caret: CaretRect {
+                left: x,
+                top: 100,
+                right: x + 2,
+                bottom: 120,
+            },
+            mode: InputMode::Chinese,
+            uiless: false,
+            has_focus,
+        }
+    }
+
+    #[test]
+    fn dirty_check_skips_identical_visible_and_hidden_frames() {
+        let base = RenderSnapshotKey {
+            snapshot: sample_snapshot("nihao", 0, 200, true),
+            dpi_u32: 96,
+        };
+        // Identical visible snapshot skips present.
+        assert!(should_skip_present(true, Some(&base), &base, true));
+        // Missing render target forces present.
+        assert!(!should_skip_present(true, Some(&base), &base, false));
+
+        // Changing selection, caret coordinates, or DPI invalidates cache.
+        let sel_changed = RenderSnapshotKey {
+            snapshot: sample_snapshot("nihao", 1, 200, true),
+            dpi_u32: 96,
+        };
+        assert!(!should_skip_present(true, Some(&base), &sel_changed, true));
+
+        let pos_changed = RenderSnapshotKey {
+            snapshot: sample_snapshot("nihao", 0, 240, true),
+            dpi_u32: 96,
+        };
+        assert!(!should_skip_present(true, Some(&base), &pos_changed, true));
+
+        let dpi_changed = RenderSnapshotKey {
+            snapshot: sample_snapshot("nihao", 0, 200, true),
+            dpi_u32: 144,
+        };
+        assert!(!should_skip_present(true, Some(&base), &dpi_changed, true));
+
+        // Hidden -> hidden skips redundant ShowWindow(SW_HIDE).
+        let hidden = RenderSnapshotKey {
+            snapshot: sample_snapshot("", 0, 200, false),
+            dpi_u32: 96,
+        };
+        assert!(should_skip_present(false, None, &hidden, true));
+        // Visible -> hidden must NOT skip so the window hides.
+        assert!(!should_skip_present(true, Some(&base), &hidden, true));
+    }
 }

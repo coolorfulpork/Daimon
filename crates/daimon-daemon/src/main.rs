@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod app_memory;
 mod candidate_ui;
+mod config;
 mod pipe_server;
+mod security;
 
+use app_memory::AppMemory;
 use candidate_ui::CandidateUi;
-use daimon_engine::{Engine, EngineConfig};
-use daimon_ipc::guids::{IPC_PIPE_NAME, IPC_PROTOCOL_VERSION};
+use config::{resolve_data_dir, DaemonConfig};
+use daimon_engine::Engine;
+use daimon_ipc::guids::IPC_PROTOCOL_VERSION;
 use daimon_ipc::protocol::{CandidateItem, CaretRect, CompositionState, InputMode};
 use pipe_server::run_pipe_server;
+use security::default_pipe_name;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
@@ -21,6 +28,8 @@ struct CliOptions {
     show_check: bool,
     headless: bool,
     demo_ui: bool,
+    offline_only: bool,
+    data_dir: Option<PathBuf>,
     pipe_name: String,
 }
 
@@ -31,7 +40,9 @@ fn parse_args() -> CliOptions {
         show_check: false,
         headless: false,
         demo_ui: false,
-        pipe_name: IPC_PIPE_NAME.to_owned(),
+        offline_only: false,
+        data_dir: None,
+        pipe_name: default_pipe_name(),
     };
 
     let mut i = 0;
@@ -41,6 +52,7 @@ fn parse_args() -> CliOptions {
             "--check" => opts.show_check = true,
             "--headless" => opts.headless = true,
             "--demo-ui" => opts.demo_ui = true,
+            "--offline-only" => opts.offline_only = true,
             "--pipe-name" => {
                 if let Some(name) = args.get(i + 1) {
                     opts.pipe_name = name.clone();
@@ -49,6 +61,15 @@ fn parse_args() -> CliOptions {
             }
             other if other.starts_with("--pipe-name=") => {
                 opts.pipe_name = other["--pipe-name=".len()..].to_owned();
+            }
+            "--data-dir" => {
+                if let Some(dir) = args.get(i + 1) {
+                    opts.data_dir = Some(PathBuf::from(dir));
+                    i += 1;
+                }
+            }
+            other if other.starts_with("--data-dir=") => {
+                opts.data_dir = Some(PathBuf::from(&other["--data-dir=".len()..]));
             }
             _ => {}
         }
@@ -78,13 +99,31 @@ fn main() {
         return;
     }
 
-    let engine = Engine::new(EngineConfig::default());
+    let data_dir = resolve_data_dir(opts.data_dir.as_deref());
+    let mut daemon_cfg = DaemonConfig::load_or_default(&data_dir);
+    if opts.offline_only {
+        daemon_cfg.offline_only = true;
+    }
+
+    let engine = Arc::new(Engine::with_data_dir(
+        daemon_cfg.to_engine_config(),
+        data_dir.clone(),
+    ));
+    let app_memory = Arc::new(Mutex::new(AppMemory::load_or_new(
+        Some(&data_dir),
+        daemon_cfg.default_mode,
+    )));
 
     if opts.show_check {
         attach_parent_console_if_needed();
         println!("daimon-daemon check ok");
         println!("  version: {}", env!("CARGO_PKG_VERSION"));
-        println!("  ipc_pipe: {} (protocol v{IPC_PROTOCOL_VERSION})", opts.pipe_name);
+        println!(
+            "  ipc_pipe: {} (protocol v{IPC_PROTOCOL_VERSION})",
+            opts.pipe_name
+        );
+        println!("  data_dir: {}", data_dir.display());
+        println!("  offline_only: {}", daemon_cfg.offline_only);
         println!("  default_scheme: {:?}", engine.config().scheme);
         println!("  lexicon_entries: {}", engine.lexicon().len());
         println!("  target_resident_ram: 15-35 MB (idle 0% CPU)");
@@ -156,7 +195,13 @@ fn main() {
     let ui_handle = ui.as_ref().map(|u| u.handle());
     let stop_flag = Arc::new(AtomicBool::new(false));
 
-    if let Err(e) = run_pipe_server(&opts.pipe_name, engine.lexicon(), ui_handle, stop_flag) {
+    if let Err(e) = run_pipe_server(
+        &opts.pipe_name,
+        engine,
+        app_memory,
+        ui_handle,
+        stop_flag,
+    ) {
         attach_parent_console_if_needed();
         eprintln!("pipe server error: {e}");
         if let Some(ref mut u) = ui {

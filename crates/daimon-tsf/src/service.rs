@@ -83,7 +83,9 @@ impl IClassFactory_Impl for DaimonClassFactory_Impl {
 }
 
 struct PendingKeyResponse {
-    key: KeyEvent,
+    wparam: usize,
+    lparam: isize,
+    is_key_up: bool,
     response: IpcResponse,
 }
 
@@ -95,6 +97,7 @@ struct ServiceState {
     pipe: PipeClient,
     ui_element: Option<ITfUIElement>,
     ui_element_id: Option<u32>,
+    host_renders_ui: bool,
     pending_key: Option<PendingKeyResponse>,
     is_password: bool,
     keyboard_disabled: bool,
@@ -110,6 +113,7 @@ impl ServiceState {
             pipe: PipeClient::new(false),
             ui_element: None,
             ui_element_id: None,
+            host_renders_ui: false,
             pending_key: None,
             is_password: false,
             keyboard_disabled: false,
@@ -211,7 +215,17 @@ impl DaimonTextService {
         }
     }
 
-    fn test_key(&self, wparam: WPARAM, lparam: LPARAM, is_key_up: bool) -> BOOL {
+    fn test_key(
+        &self,
+        pic: Option<&ITfContext>,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        is_key_up: bool,
+    ) -> BOOL {
+        if pic.is_none() {
+            return FALSE;
+        }
+
         let key = build_key_event(wparam, lparam, is_key_up);
         let Ok(mut st) = self.state.lock() else {
             return FALSE;
@@ -228,11 +242,15 @@ impl DaimonTextService {
         };
 
         let consume = response_should_consume(&resp);
+        st.pending_key = Some(PendingKeyResponse {
+            wparam: wparam.0,
+            lparam: lparam.0,
+            is_key_up,
+            response: resp,
+        });
         if consume {
-            st.pending_key = Some(PendingKeyResponse { key, response: resp });
             TRUE
         } else {
-            st.pending_key = None;
             FALSE
         }
     }
@@ -245,6 +263,10 @@ impl DaimonTextService {
         lparam: LPARAM,
         is_key_up: bool,
     ) -> BOOL {
+        if pic.is_none() {
+            return FALSE;
+        }
+
         let key = build_key_event(wparam, lparam, is_key_up);
         let (response, client_id, thread_mgr, doc_mgr) = match self.state.lock() {
             Ok(mut st) => {
@@ -253,7 +275,7 @@ impl DaimonTextService {
                     return FALSE;
                 }
                 let cached = st.pending_key.take().and_then(|p| {
-                    if p.key == key {
+                    if p.wparam == wparam.0 && p.lparam == lparam.0 && p.is_key_up == is_key_up {
                         Some(p.response)
                     } else {
                         None
@@ -374,8 +396,16 @@ impl DaimonTextService {
             let mut elem_id = 0u32;
             if unsafe { ui_mgr.BeginUIElement(&elem, &mut show, &mut elem_id) }.is_ok() {
                 let _ = unsafe { elem.Show(show) };
+                let host_renders_ui = !show.as_bool();
                 if let Ok(mut st) = self.state.lock() {
                     st.ui_element_id = Some(elem_id);
+                    if host_renders_ui {
+                        st.host_renders_ui = true;
+                        let _ = st.pipe.send_uiless_visibility(true);
+                    } else if st.host_renders_ui {
+                        st.host_renders_ui = false;
+                        let _ = st.pipe.send_uiless_visibility(false);
+                    }
                 }
                 let _ = unsafe { ui_mgr.UpdateUIElement(elem_id) };
             }
@@ -383,9 +413,14 @@ impl DaimonTextService {
     }
 
     fn end_ui_element(&self, thread_mgr: Option<&ITfThreadMgr>) {
-        let elem_id = match self.state.lock() {
-            Ok(mut st) => st.ui_element_id.take(),
-            Err(_) => None,
+        let (elem_id, notify_uiless_off) = match self.state.lock() {
+            Ok(mut st) => {
+                let id = st.ui_element_id.take();
+                let was_host_ui = st.host_renders_ui;
+                st.host_renders_ui = false;
+                (id, id.is_some() || was_host_ui)
+            }
+            Err(_) => (None, false),
         };
 
         if let Ok(mut data) = self.candidate_data.lock() {
@@ -397,6 +432,53 @@ impl DaimonTextService {
                 let _ = unsafe { ui_mgr.EndUIElement(id) };
             }
         }
+
+        if notify_uiless_off {
+            if let Ok(mut st) = self.state.lock() {
+                if st.pipe.is_connected() {
+                    let _ = st.pipe.send_uiless_visibility(false);
+                }
+            }
+        }
+    }
+
+    /// Cleans up local composition/key state and resets the daemon session when a
+    /// document or context is tearing down. Never re-enters `RequestEditSession`
+    /// on the dying document to prevent host deadlocks.
+    fn clear_dying_context(&self, closing_doc: Option<&ITfDocumentMgr>) {
+        let (should_clear, thread_mgr) = match self.state.lock() {
+            Ok(mut st) => {
+                let matches_active = match closing_doc {
+                    Some(dm) => st.doc_mgr.as_ref().is_none_or(|active| active == dm),
+                    None => true,
+                };
+                if !matches_active {
+                    (false, None)
+                } else {
+                    st.pending_key = None;
+                    if let Some(dm) = closing_doc {
+                        if st.doc_mgr.as_ref() == Some(dm) {
+                            st.doc_mgr = None;
+                            st.is_password = false;
+                            st.keyboard_disabled = false;
+                        }
+                    }
+                    let _ = st.pipe.request_if_connected(&IpcRequest::Reset);
+                    (true, st.thread_mgr.clone())
+                }
+            }
+            Err(_) => (false, None),
+        };
+
+        if !should_clear {
+            return;
+        }
+
+        if let Ok(mut comp) = self.composition.lock() {
+            *comp = None;
+        }
+
+        self.end_ui_element(thread_mgr.as_ref());
     }
 
     fn terminate_active_composition(&self, client_id: u32, doc_mgr: Option<&ITfDocumentMgr>) {
@@ -439,7 +521,6 @@ impl ITfTextInputProcessor_Impl for DaimonTextService_Impl {
         let res = catch_unwind(AssertUnwindSafe(|| {
             let (thread_mgr, doc_mgr, client_id, tm_cookie) = match self.state.lock() {
                 Ok(mut st) => {
-                    st.pipe.disconnect();
                     st.pending_key = None;
                     st.is_password = false;
                     st.keyboard_disabled = false;
@@ -455,6 +536,9 @@ impl ITfTextInputProcessor_Impl for DaimonTextService_Impl {
             };
 
             self.end_ui_element(thread_mgr.as_ref());
+            if let Ok(mut st) = self.state.lock() {
+                st.pipe.disconnect();
+            }
             self.terminate_active_composition(client_id, doc_mgr.as_ref());
 
             if let Some(tm) = thread_mgr {
@@ -521,7 +605,10 @@ impl ITfThreadMgrEventSink_Impl for DaimonTextService_Impl {
         Ok(())
     }
 
-    fn OnUninitDocumentMgr(&self, _pdim: Option<&ITfDocumentMgr>) -> Result<()> {
+    fn OnUninitDocumentMgr(&self, pdim: Option<&ITfDocumentMgr>) -> Result<()> {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            self.clear_dying_context(pdim);
+        }));
         Ok(())
     }
 
@@ -542,6 +629,9 @@ impl ITfThreadMgrEventSink_Impl for DaimonTextService_Impl {
     }
 
     fn OnPopContext(&self, _pic: Option<&ITfContext>) -> Result<()> {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            self.clear_dying_context(None);
+        }));
         Ok(())
     }
 }
@@ -562,21 +652,31 @@ impl ITfKeyEventSink_Impl for DaimonTextService_Impl {
 
     fn OnTestKeyDown(
         &self,
-        _pic: Option<&ITfContext>,
+        pic: Option<&ITfContext>,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Result<BOOL> {
-        let res = catch_unwind(AssertUnwindSafe(|| self.test_key(wparam, lparam, false)));
+        if pic.is_none() {
+            return Ok(FALSE);
+        }
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            self.test_key(pic, wparam, lparam, false)
+        }));
         Ok(res.unwrap_or(FALSE))
     }
 
     fn OnTestKeyUp(
         &self,
-        _pic: Option<&ITfContext>,
+        pic: Option<&ITfContext>,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Result<BOOL> {
-        let res = catch_unwind(AssertUnwindSafe(|| self.test_key(wparam, lparam, true)));
+        if pic.is_none() {
+            return Ok(FALSE);
+        }
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            self.test_key(pic, wparam, lparam, true)
+        }));
         Ok(res.unwrap_or(FALSE))
     }
 
@@ -586,6 +686,9 @@ impl ITfKeyEventSink_Impl for DaimonTextService_Impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Result<BOOL> {
+        if pic.is_none() {
+            return Ok(FALSE);
+        }
         let res = catch_unwind(AssertUnwindSafe(|| {
             let comp_sink: ITfCompositionSink = self.to_interface();
             self.process_key(Some(comp_sink), pic, wparam, lparam, false)
@@ -599,6 +702,9 @@ impl ITfKeyEventSink_Impl for DaimonTextService_Impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Result<BOOL> {
+        if pic.is_none() {
+            return Ok(FALSE);
+        }
         let res = catch_unwind(AssertUnwindSafe(|| {
             let comp_sink: ITfCompositionSink = self.to_interface();
             self.process_key(Some(comp_sink), pic, wparam, lparam, true)
@@ -668,7 +774,11 @@ fn is_key_toggled(vk: i32) -> bool {
 
 fn response_should_consume(resp: &IpcResponse) -> bool {
     match resp {
-        IpcResponse::StateUpdate { consume, .. } => *consume,
+        IpcResponse::StateUpdate {
+            consume,
+            commit_text,
+            ..
+        } => *consume || commit_text.is_some(),
         IpcResponse::Action(KeyAction::Consumed { .. }) => true,
         IpcResponse::Action(KeyAction::PassThrough) | IpcResponse::Ack(_) | IpcResponse::Ok => {
             false

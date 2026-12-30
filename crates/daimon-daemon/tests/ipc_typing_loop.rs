@@ -1,25 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
-//! End-to-end integration test driving `daimon-daemon --headless` over a real
-//! Win32 Named Pipe.
+//! End-to-end integration tests driving `daimon-daemon --headless` over real
+//! Win32 Named Pipes.
 
 use daimon_ipc::guids::IPC_PROTOCOL_VERSION;
 use daimon_ipc::protocol::{
     ClientHello, InputMode, IpcRequest, IpcResponse, KeyEvent, MAX_FRAME_LEN,
 };
+use std::fs;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_SHARE_NONE, OPEN_EXISTING,
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, OPEN_EXISTING,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 
-struct ChildGuard(Child);
+static TEST_NONCE: AtomicU64 = AtomicU64::new(0);
+
+struct ChildGuard {
+    child: Child,
+    data_dir: PathBuf,
+}
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.data_dir);
     }
 }
 
@@ -37,7 +47,7 @@ impl PipeClient {
                     FILE_SHARE_NONE,
                     None,
                     OPEN_EXISTING,
-                    Default::default(),
+                    FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                     HANDLE::default(),
                 )
             };
@@ -91,24 +101,67 @@ impl Drop for PipeClient {
     }
 }
 
-#[test]
-fn headless_pipe_typing_loop_commits_nihao() {
-    let nonce = SystemTime::now()
+fn spawn_test_daemon() -> (String, ChildGuard) {
+    let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let pipe_name = format!(r"\\.\pipe\DaimonImeTest_{}_{}", std::process::id(), nonce);
+    let seq = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
+    let pipe_name = format!(
+        r"\\.\pipe\DaimonImeTest_{}_{}_{}",
+        std::process::id(),
+        ts,
+        seq
+    );
+    let data_dir = std::env::temp_dir().join(format!(
+        "daimon_ipc_test_{}_{}_{}",
+        std::process::id(),
+        ts,
+        seq
+    ));
 
     let bin = env!("CARGO_BIN_EXE_daimon-daemon");
     let child = Command::new(bin)
-        .args(["--headless", "--pipe-name", &pipe_name])
+        .args([
+            "--headless",
+            "--offline-only",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--pipe-name",
+            &pipe_name,
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn daimon-daemon");
-    let _guard = ChildGuard(child);
 
+    (pipe_name, ChildGuard { child, data_dir })
+}
+
+fn type_ascii(client: &PipeClient, text: &str) -> Option<IpcResponse> {
+    let mut last_resp = None;
+    for ch in text.chars() {
+        let vk = ch.to_ascii_uppercase() as u16;
+        last_resp = Some(client.send(&IpcRequest::Key(KeyEvent {
+            virtual_key: vk,
+            scan_code: 0,
+            modifiers: 0,
+            is_key_up: false,
+        })));
+        let _ = client.send(&IpcRequest::Key(KeyEvent {
+            virtual_key: vk,
+            scan_code: 0,
+            modifiers: 0,
+            is_key_up: true,
+        }));
+    }
+    last_resp
+}
+
+#[test]
+fn headless_pipe_typing_loop_commits_nihao_and_handles_uiless_and_reset() {
+    let (pipe_name, _guard) = spawn_test_daemon();
     let client = PipeClient::connect_with_retry(&pipe_name, Duration::from_secs(3));
 
     // Handshake.
@@ -127,23 +180,7 @@ fn headless_pipe_typing_loop_commits_nihao() {
     }
 
     // Type "nihao".
-    let mut last_resp = None;
-    for ch in ['n', 'i', 'h', 'a', 'o'] {
-        let vk = ch.to_ascii_uppercase() as u16;
-        last_resp = Some(client.send(&IpcRequest::Key(KeyEvent {
-            virtual_key: vk,
-            scan_code: 0,
-            modifiers: 0,
-            is_key_up: false,
-        })));
-        let _ = client.send(&IpcRequest::Key(KeyEvent {
-            virtual_key: vk,
-            scan_code: 0,
-            modifiers: 0,
-            is_key_up: true,
-        }));
-    }
-
+    let last_resp = type_ascii(&client, "nihao");
     match last_resp.unwrap() {
         IpcResponse::StateUpdate {
             consume,
@@ -154,7 +191,7 @@ fn headless_pipe_typing_loop_commits_nihao() {
             assert!(consume);
             assert_eq!(commit_text, None);
             assert_eq!(mode, InputMode::Chinese);
-            assert_eq!(comp.preedit, "nihao");
+            assert_eq!(comp.preedit.replace('\'', ""), "nihao");
             assert_eq!(comp.candidates[0].text, "你好");
         }
         other => panic!("unexpected state after typing nihao: {other:?}"),
@@ -162,6 +199,122 @@ fn headless_pipe_typing_loop_commits_nihao() {
 
     // Press Space to commit.
     let commit = client.send(&IpcRequest::Key(KeyEvent {
+        virtual_key: 0x20,
+        scan_code: 0x39,
+        modifiers: 0,
+        is_key_up: false,
+    }));
+    assert_eq!(
+        commit,
+        IpcResponse::StateUpdate {
+            consume: true,
+            commit_text: Some("你好".to_owned()),
+            composition: None,
+            mode: InputMode::Chinese,
+        }
+    );
+
+    // UiLessVisibility toggle must succeed cleanly.
+    assert_eq!(
+        client.send(&IpcRequest::UiLessVisibility {
+            host_renders_ui: true
+        }),
+        IpcResponse::Ok
+    );
+    assert_eq!(
+        client.send(&IpcRequest::UiLessVisibility {
+            host_renders_ui: false
+        }),
+        IpcResponse::Ok
+    );
+
+    // ReloadSnapshot acknowledges cleanly (deferred to M4 hot-swap).
+    assert_eq!(
+        client.send(&IpcRequest::ReloadSnapshot {
+            path: r"D:\DaimonData\dict.ddict".to_owned()
+        }),
+        IpcResponse::Ok
+    );
+
+    // Reset must clear active preedit so Space passes through afterwards.
+    let _ = type_ascii(&client, "ni");
+    assert_eq!(client.send(&IpcRequest::Reset), IpcResponse::Ok);
+    let space_after_reset = client.send(&IpcRequest::Key(KeyEvent {
+        virtual_key: 0x20,
+        scan_code: 0x39,
+        modifiers: 0,
+        is_key_up: false,
+    }));
+    assert_eq!(
+        space_after_reset,
+        IpcResponse::StateUpdate {
+            consume: false,
+            commit_text: None,
+            composition: None,
+            mode: InputMode::Chinese,
+        }
+    );
+}
+
+#[test]
+fn multi_client_inactive_disconnect_does_not_disrupt_active_client() {
+    let (pipe_name, _guard) = spawn_test_daemon();
+
+    // Foreground active client A connects, takes focus, and starts composing "ni".
+    let client_a = PipeClient::connect_with_retry(&pipe_name, Duration::from_secs(3));
+    let ack_a = client_a.send(&IpcRequest::Hello(ClientHello::new(
+        std::process::id(),
+        false,
+        false,
+    )));
+    assert!(matches!(ack_a, IpcResponse::Ack(d) if d.accepted));
+    assert_eq!(
+        client_a.send(&IpcRequest::FocusChanged {
+            has_focus: true,
+            is_password: false,
+        }),
+        IpcResponse::Ok
+    );
+    let _ = type_ascii(&client_a, "ni");
+
+    // Background inactive client B connects concurrently and disconnects.
+    {
+        let client_b = PipeClient::connect_with_retry(&pipe_name, Duration::from_secs(3));
+        let ack_b = client_b.send(&IpcRequest::Hello(ClientHello::new(
+            std::process::id(),
+            false,
+            false,
+        )));
+        assert!(matches!(ack_b, IpcResponse::Ack(d) if d.accepted));
+        assert_eq!(
+            client_b.send(&IpcRequest::FocusChanged {
+                has_focus: false,
+                is_password: false,
+            }),
+            IpcResponse::Ok
+        );
+        assert_eq!(client_b.send(&IpcRequest::Reset), IpcResponse::Ok);
+    }
+
+    // Give the daemon worker thread a brief window to observe client B's disconnect.
+    std::thread::sleep(Duration::from_millis(50));
+
+    // Active client A finishes typing "hao" + Space and commits "你好" intact.
+    let resp = type_ascii(&client_a, "hao").expect("typing hao");
+    match resp {
+        IpcResponse::StateUpdate {
+            consume,
+            composition: Some(comp),
+            ..
+        } => {
+            assert!(consume);
+            assert_eq!(comp.preedit.replace('\'', ""), "nihao");
+            assert_eq!(comp.candidates[0].text, "你好");
+        }
+        other => panic!("active client state corrupted after inactive disconnect: {other:?}"),
+    }
+
+    let commit = client_a.send(&IpcRequest::Key(KeyEvent {
         virtual_key: 0x20,
         scan_code: 0x39,
         modifiers: 0,

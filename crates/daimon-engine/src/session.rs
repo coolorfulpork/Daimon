@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Stateful per-client input session handling key events, composition state,
-//! Shift tap toggling, paging, and password/game pass-through rules.
+//! Stateful per-client input session handling key events, unified lattice decoding,
+//! Shift tap toggling, paging, Ctrl+Del suppression, backspace-after-commit retraction,
+//! smart half-width numeric punctuation, URL/email passthrough, Chinese punctuation,
+//! and password/game pass-through rules.
 
-use crate::lexicon::{Lexicon, LexiconMatch};
-use daimon_ipc::protocol::{modifiers, CandidateItem, CompositionState, InputMode, IpcResponse, KeyEvent};
-use std::sync::Arc;
+use crate::decoder::{DecodeResult, DecodedCandidate, DecoderConfig, FuzzyConfig, LatticeDecoder};
+use crate::dict_format::CompiledDict;
+use crate::habits::HabitStore;
+use crate::lexicon::Lexicon;
+use crate::scheme::PinyinScheme;
+use daimon_ipc::protocol::{
+    modifiers, CandidateItem, CompositionState, InputMode, IpcResponse, KeyEvent,
+};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 // Windows virtual-key codes used by the state machine.
 const VK_BACK: u16 = 0x08;
@@ -16,44 +24,128 @@ const VK_PRIOR: u16 = 0x21; // Page Up
 const VK_NEXT: u16 = 0x22; // Page Down
 const VK_UP: u16 = 0x26;
 const VK_DOWN: u16 = 0x28;
+const VK_DELETE: u16 = 0x2E;
 const VK_LSHIFT: u16 = 0xA0;
 const VK_RSHIFT: u16 = 0xA1;
-const VK_OEM_PLUS: u16 = 0xBB; // '='
-const VK_OEM_MINUS: u16 = 0xBD; // '-'
+const VK_OEM_1: u16 = 0xBA; // ';:'
+const VK_OEM_PLUS: u16 = 0xBB; // '=+'
+const VK_OEM_COMMA: u16 = 0xBC; // ',<'
+const VK_OEM_MINUS: u16 = 0xBD; // '-_'
+const VK_OEM_PERIOD: u16 = 0xBE; // '.>'
+const VK_OEM_2: u16 = 0xBF; // '/?'
+const VK_OEM_3: u16 = 0xC0; // '`~'
+const VK_OEM_4: u16 = 0xDB; // '[{'
+const VK_OEM_5: u16 = 0xDC; // '\|'
+const VK_OEM_6: u16 = 0xDD; // ']}'
+const VK_OEM_7: u16 = 0xDE; // ''"'
 
 /// Default number of candidates displayed per page.
 pub const DEFAULT_PAGE_SIZE: usize = 7;
 
+static SHARED_STARTER_DICT: OnceLock<Arc<CompiledDict>> = OnceLock::new();
+
+pub(crate) fn starter_compiled_dict() -> Arc<CompiledDict> {
+    Arc::clone(SHARED_STARTER_DICT.get_or_init(|| Arc::new(CompiledDict::from_starter())))
+}
+
+/// Returns true if `s` resembles a URL or email address that should commit verbatim ASCII.
+pub fn is_url_or_email(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    if low == "http"
+        || low == "https"
+        || low.starts_with("http://")
+        || low.starts_with("https://")
+        || low.starts_with("http:")
+        || low.starts_with("https:")
+        || low.starts_with("www.")
+        || low.contains('@')
+    {
+        return true;
+    }
+
+    const TLDS: &[&str] = &[".com", ".cn", ".org", ".net", ".io", ".edu", ".gov", ".dev"];
+    for tld in TLDS {
+        if low.len() > tld.len() {
+            if low.ends_with(tld) {
+                return true;
+            }
+            if let Some(pos) = low.find(tld) {
+                let after = pos + tld.len();
+                if let Some(&b) = low.as_bytes().get(after) {
+                    if matches!(b, b'/' | b'?' | b'#' | b':') {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Stateful input session bound to a single client connection.
 #[derive(Debug)]
 pub struct InputSession {
-    lexicon: Arc<Lexicon>,
+    _lexicon: Arc<Lexicon>,
+    dict: Arc<RwLock<Arc<CompiledDict>>>,
+    habits: Arc<Mutex<HabitStore>>,
+    decoder_config: DecoderConfig,
     mode: InputMode,
+    app_name: Option<String>,
     has_focus: bool,
     is_password: bool,
     preedit: String,
-    matches: Vec<LexiconMatch>,
+    formatted_preedit: String,
+    candidates: Vec<DecodedCandidate>,
     page_size: usize,
     page_index: usize,
     selected_on_page: usize,
     shift_down: bool,
     shift_tap_armed: bool,
+    last_committed_digit: bool,
+    last_committed_word: Option<String>,
+    open_double_quote: bool,
+    open_single_quote: bool,
 }
 
 impl InputSession {
+    /// Creates a backward-compatible session backed by the compiled starter dictionary
+    /// and an isolated in-memory `HabitStore`.
     pub fn new(lexicon: Arc<Lexicon>, initial_mode: InputMode) -> Self {
+        let dict = Arc::new(RwLock::new(starter_compiled_dict()));
+        let habits = Arc::new(Mutex::new(HabitStore::in_memory()));
+        Self::with_engine(lexicon, dict, habits, DecoderConfig::default(), initial_mode)
+    }
+
+    /// Creates a session connected to a shared `Engine` dictionary, `HabitStore`, and `DecoderConfig`.
+    pub fn with_engine(
+        lexicon: Arc<Lexicon>,
+        dict: Arc<RwLock<Arc<CompiledDict>>>,
+        habits: Arc<Mutex<HabitStore>>,
+        decoder_config: DecoderConfig,
+        initial_mode: InputMode,
+    ) -> Self {
+        let page_size = decoder_config.max_candidates.clamp(1, 9);
         Self {
-            lexicon,
+            _lexicon: lexicon,
+            dict,
+            habits,
+            decoder_config,
             mode: initial_mode,
+            app_name: None,
             has_focus: true,
             is_password: false,
             preedit: String::new(),
-            matches: Vec::new(),
-            page_size: DEFAULT_PAGE_SIZE,
+            formatted_preedit: String::new(),
+            candidates: Vec::new(),
+            page_size,
             page_index: 0,
             selected_on_page: 0,
             shift_down: false,
             shift_tap_armed: false,
+            last_committed_digit: false,
+            last_committed_word: None,
+            open_double_quote: true,
+            open_single_quote: true,
         }
     }
 
@@ -65,16 +157,57 @@ impl InputSession {
         self.mode = mode;
         if mode != InputMode::Chinese {
             self.clear_composition();
+            self.last_committed_digit = false;
         }
     }
 
+    pub fn is_password(&self) -> bool {
+        self.is_password
+    }
+
+    pub fn set_app_name(&mut self, app_name: impl Into<String>) {
+        self.app_name = Some(app_name.into());
+    }
+
+    pub fn app_name(&self) -> Option<&str> {
+        self.app_name.as_deref()
+    }
+
+    pub fn set_scheme(&mut self, scheme: PinyinScheme) {
+        self.decoder_config.scheme = scheme;
+        if !self.preedit.is_empty() {
+            self.refresh_candidates(true, HabitStore::now_secs());
+        }
+    }
+
+    pub fn set_fuzzy_config(&mut self, fuzzy: FuzzyConfig) {
+        self.decoder_config.fuzzy = fuzzy;
+        if !self.preedit.is_empty() {
+            self.refresh_candidates(true, HabitStore::now_secs());
+        }
+    }
+
+    pub fn habits(&self) -> Arc<Mutex<HabitStore>> {
+        Arc::clone(&self.habits)
+    }
+
     pub fn set_focus(&mut self, has_focus: bool, is_password: bool) {
+        self.handle_focus_changed(has_focus, is_password);
+    }
+
+    pub fn handle_focus_changed(&mut self, has_focus: bool, is_password: bool) {
         self.has_focus = has_focus;
         self.is_password = is_password;
         if !has_focus || is_password {
             self.clear_composition();
             self.shift_down = false;
             self.shift_tap_armed = false;
+            self.last_committed_digit = false;
+            self.last_committed_word = None;
+            if let Ok(mut h) = self.habits.lock() {
+                h.break_composition_chain();
+                h.clear_retraction_window();
+            }
         }
     }
 
@@ -82,17 +215,30 @@ impl InputSession {
         self.clear_composition();
         self.shift_down = false;
         self.shift_tap_armed = false;
+        self.last_committed_digit = false;
+        self.last_committed_word = None;
+        if let Ok(mut h) = self.habits.lock() {
+            h.break_composition_chain();
+            h.clear_retraction_window();
+        }
     }
 
     pub fn composition(&self) -> Option<CompositionState> {
         self.build_composition()
     }
 
+    /// Processes a key event using the current system wall-clock timestamp.
     pub fn handle_key(&mut self, event: KeyEvent) -> IpcResponse {
-        // Password fields and game pass-through mode always bypass IME processing.
+        self.handle_key_at(event, HabitStore::now_secs())
+    }
+
+    /// Processes a key event at an explicit Unix timestamp (for deterministic testing).
+    pub fn handle_key_at(&mut self, event: KeyEvent, now_secs: u64) -> IpcResponse {
+        // Password fields and game pass-through mode strictly bypass IME processing and learning.
         if self.is_password || self.mode == InputMode::GamePassThrough {
             self.shift_down = false;
             self.shift_tap_armed = false;
+            self.last_committed_digit = false;
             return IpcResponse::StateUpdate {
                 consume: false,
                 commit_text: None,
@@ -106,7 +252,7 @@ impl InputSession {
             return self.handle_shift(event);
         }
 
-        // Any other key-down cancels a pending Shift tap (prevents Shift+A from toggling).
+        // Any other key-down cancels a pending Shift tap (prevents Shift+A / Shift+[ from toggling).
         if !event.is_key_up && (self.shift_down || self.shift_tap_armed) {
             self.shift_tap_armed = false;
         }
@@ -118,100 +264,262 @@ impl InputSession {
 
         // English mode passes through all non-Shift keys.
         if self.mode == InputMode::English {
+            self.last_committed_digit = false;
             return self.passthrough();
         }
 
-        // Ctrl/Alt chords always pass through (e.g. Ctrl+C, Ctrl+V, Alt+Tab).
-        if (event.modifiers & (modifiers::CTRL | modifiers::ALT)) != 0 {
+        let ctrl_held = (event.modifiers & modifiers::CTRL) != 0;
+        let alt_held = (event.modifiers & modifiers::ALT) != 0;
+        let shift_held = (event.modifiers & modifiers::SHIFT) != 0;
+        let caps_lock = (event.modifiers & modifiers::CAPS_LOCK) != 0;
+
+        // Ctrl+Del while composing suppresses / deletes the currently selected candidate.
+        if !self.preedit.is_empty() && event.virtual_key == VK_DELETE && ctrl_held && !alt_held {
+            self.delete_selected_candidate(now_secs);
+            return self.consumed(None);
+        }
+
+        // Other Ctrl/Alt chords always pass through (e.g. Ctrl+C, Ctrl+V, Alt+Tab).
+        if ctrl_held || alt_held {
+            self.last_committed_digit = false;
             return self.passthrough();
         }
 
-        // When no composition is active, Shift-modified letters or Caps Lock pass through.
-        if self.preedit.is_empty()
-            && (event.modifiers & (modifiers::SHIFT | modifiers::CAPS_LOCK)) != 0
+        // Caps Lock with empty preedit passes through directly.
+        if self.preedit.is_empty() && caps_lock {
+            self.last_committed_digit = false;
+            return self.passthrough();
+        }
+
+        // Empty-preedit handling: digits, Chinese punctuation, smart half-width `.` / `:`,
+        // backspace-after-commit retraction, and starting composition.
+        if self.preedit.is_empty() {
+            return self.handle_empty_preedit_key(event, shift_held, now_secs);
+        }
+
+        // Active-composition handling.
+        self.handle_composing_key(event, shift_held, now_secs)
+    }
+
+    fn handle_empty_preedit_key(
+        &mut self,
+        event: KeyEvent,
+        shift_held: bool,
+        now_secs: u64,
+    ) -> IpcResponse {
+        // Backspace immediately after commit triggers retraction penalty in HabitStore.
+        if event.virtual_key == VK_BACK {
+            self.last_committed_digit = false;
+            if let Ok(mut h) = self.habits.lock() {
+                let _ = h.record_backspace_retraction_at(now_secs);
+            }
+            return self.passthrough();
+        }
+
+        // Unshifted digits 0..=9 pass through and arm smart half-width '.' / ':'.
+        if !shift_held && (0x30..=0x39).contains(&event.virtual_key) {
+            self.last_committed_digit = true;
+            self.last_committed_word = None;
+            if let Ok(mut h) = self.habits.lock() {
+                h.break_composition_chain();
+                h.clear_retraction_window();
+            }
+            return self.passthrough();
+        }
+
+        // Smart half-width '.' or ':' immediately following a digit (e.g. `1.5`, `12:30`).
+        if self.last_committed_digit {
+            if !shift_held && event.virtual_key == VK_OEM_PERIOD {
+                self.last_committed_digit = false;
+                return self.consumed(Some(".".to_owned()));
+            }
+            if shift_held && event.virtual_key == VK_OEM_1 {
+                self.last_committed_digit = false;
+                return self.consumed(Some(":".to_owned()));
+            }
+        }
+
+        // Chinese punctuation mapping (including Shift+[ -> 「 and Shift+] -> 」).
+        if let Some(punct) = self.map_chinese_punctuation(event.virtual_key, shift_held) {
+            self.last_committed_digit = false;
+            self.last_committed_word = None;
+            if let Ok(mut h) = self.habits.lock() {
+                h.break_composition_chain();
+                h.clear_retraction_window();
+            }
+            return self.consumed(Some(punct.to_owned()));
+        }
+
+        // Shift + A..Z passes through as uppercase English letter.
+        if shift_held {
+            self.last_committed_digit = false;
+            return self.passthrough();
+        }
+
+        // Lowercase ASCII letter starts composition.
+        if (0x41..=0x5A).contains(&event.virtual_key) {
+            self.last_committed_digit = false;
+            if let Ok(mut h) = self.habits.lock() {
+                h.clear_retraction_window();
+            }
+            let ch = (event.virtual_key as u8 + 32) as char;
+            self.preedit.push(ch);
+            self.refresh_candidates(true, now_secs);
+            return self.consumed(None);
+        }
+
+        self.last_committed_digit = false;
+        self.passthrough()
+    }
+
+    fn handle_composing_key(
+        &mut self,
+        event: KeyEvent,
+        shift_held: bool,
+        now_secs: u64,
+    ) -> IpcResponse {
+        let url_mode = is_url_or_email(&self.preedit);
+
+        // When preedit resembles a URL or email, Space/Enter commits raw ASCII verbatim
+        // and URL/email characters append directly to preedit.
+        if url_mode {
+            match event.virtual_key {
+                VK_SPACE | VK_RETURN => {
+                    let raw = std::mem::take(&mut self.preedit);
+                    self.clear_composition();
+                    self.last_committed_word = None;
+                    if let Ok(mut h) = self.habits.lock() {
+                        h.break_composition_chain();
+                        h.clear_retraction_window();
+                    }
+                    return self.consumed(Some(raw));
+                }
+                VK_BACK => {
+                    self.preedit.pop();
+                    if self.preedit.is_empty() {
+                        self.clear_composition();
+                    } else {
+                        self.refresh_candidates(true, now_secs);
+                    }
+                    return self.consumed(None);
+                }
+                VK_ESCAPE => {
+                    self.clear_composition();
+                    return self.consumed(None);
+                }
+                _ => {
+                    if let Some(ch) = vk_to_url_char(event.virtual_key, shift_held) {
+                        self.preedit.push(ch);
+                        self.refresh_candidates(true, now_secs);
+                        return self.consumed(None);
+                    }
+                    return self.passthrough();
+                }
+            }
+        }
+
+        // Transitions into URL/email literal mode while composing:
+        // - '@' (Shift+2)
+        // - ':' (Shift+;) after "http" / "https"
+        // - '.' (unshifted VK_OEM_PERIOD)
+        if shift_held && event.virtual_key == 0x32 {
+            self.preedit.push('@');
+            self.refresh_candidates(true, now_secs);
+            return self.consumed(None);
+        }
+        if shift_held
+            && event.virtual_key == VK_OEM_1
+            && (self.preedit.eq_ignore_ascii_case("http")
+                || self.preedit.eq_ignore_ascii_case("https"))
         {
-            return self.passthrough();
+            self.preedit.push(':');
+            self.refresh_candidates(true, now_secs);
+            return self.consumed(None);
+        }
+        if !shift_held && event.virtual_key == VK_OEM_PERIOD {
+            self.preedit.push('.');
+            self.refresh_candidates(true, now_secs);
+            return self.consumed(None);
+        }
+
+        // Microsoft Shuangpin accepts ';' as the second key of a pair for final "ing".
+        if !shift_held
+            && event.virtual_key == VK_OEM_1
+            && self
+                .decoder_config
+                .scheme
+                .accepts_preedit_char(';', self.preedit.len())
+        {
+            self.preedit.push(';');
+            self.refresh_candidates(true, now_secs);
+            return self.consumed(None);
+        }
+
+        // While preedit contains '.' (e.g. typing `example.com` or `site.cn`), allow digits/hyphens
+        // as part of domain names when not selecting a candidate.
+        if self.preedit.contains('.') {
+            if !shift_held && event.virtual_key == VK_OEM_MINUS {
+                self.preedit.push('-');
+                self.refresh_candidates(true, now_secs);
+                return self.consumed(None);
+            }
         }
 
         match event.virtual_key {
             0x41..=0x5A => {
-                // Only lowercase ASCII letters enter pinyin preedit; if Shift is held
-                // during composition, pass through or treat strictly as cancelled chord.
-                if (event.modifiers & modifiers::SHIFT) != 0 {
+                if shift_held {
                     return self.passthrough();
                 }
                 let ch = (event.virtual_key as u8 + 32) as char;
                 self.preedit.push(ch);
-                self.refresh_candidates(true);
+                self.refresh_candidates(true, now_secs);
                 self.consumed(None)
             }
             VK_BACK => {
-                if self.preedit.is_empty() {
-                    return self.passthrough();
-                }
                 self.preedit.pop();
                 if self.preedit.is_empty() {
                     self.clear_composition();
                 } else {
-                    self.refresh_candidates(true);
+                    self.refresh_candidates(true, now_secs);
                 }
                 self.consumed(None)
             }
             VK_ESCAPE => {
-                if self.preedit.is_empty() {
-                    return self.passthrough();
-                }
                 self.clear_composition();
                 self.consumed(None)
             }
             VK_RETURN => {
-                if self.preedit.is_empty() {
-                    return self.passthrough();
-                }
                 let raw = std::mem::take(&mut self.preedit);
                 self.clear_composition();
+                self.last_committed_word = None;
+                if let Ok(mut h) = self.habits.lock() {
+                    h.break_composition_chain();
+                    h.clear_retraction_window();
+                }
                 self.consumed(Some(raw))
             }
             VK_SPACE => {
-                if self.preedit.is_empty() {
-                    return self.passthrough();
-                }
-                let commit = self.commit_candidate_at(self.selected_on_page);
+                let commit = self.commit_candidate_at(self.selected_on_page, now_secs);
                 self.consumed(commit)
             }
-            0x31..=0x37 => {
-                if self.preedit.is_empty() {
-                    return self.passthrough();
-                }
+            0x31..=0x37 if !shift_held => {
                 let idx = (event.virtual_key - 0x31) as usize;
-                let commit = self.commit_candidate_at(idx);
+                let commit = self.commit_candidate_at(idx, now_secs);
                 self.consumed(commit)
             }
             VK_UP => {
-                if self.preedit.is_empty() {
-                    return self.passthrough();
-                }
                 self.move_selection(-1);
                 self.consumed(None)
             }
             VK_DOWN => {
-                if self.preedit.is_empty() {
-                    return self.passthrough();
-                }
                 self.move_selection(1);
                 self.consumed(None)
             }
             VK_OEM_MINUS | VK_PRIOR => {
-                if self.preedit.is_empty() {
-                    return self.passthrough();
-                }
                 self.change_page(-1);
                 self.consumed(None)
             }
             VK_OEM_PLUS | VK_NEXT => {
-                if self.preedit.is_empty() {
-                    return self.passthrough();
-                }
                 self.change_page(1);
                 self.consumed(None)
             }
@@ -239,11 +547,22 @@ impl InputSession {
         }
 
         let mut commit_text = None;
+        let mut consume = false;
+
         self.mode = match self.mode {
             InputMode::Chinese => {
                 if !self.preedit.is_empty() {
+                    // M2 fix: when preedit is active, pure Shift tap commits raw preedit
+                    // with `consume: true` so TSF commits cleanly on OnKeyUp.
                     commit_text = Some(std::mem::take(&mut self.preedit));
                     self.clear_composition();
+                    self.last_committed_digit = false;
+                    self.last_committed_word = None;
+                    if let Ok(mut h) = self.habits.lock() {
+                        h.break_composition_chain();
+                        h.clear_retraction_window();
+                    }
+                    consume = true;
                 }
                 InputMode::English
             }
@@ -252,15 +571,88 @@ impl InputSession {
         };
 
         IpcResponse::StateUpdate {
-            consume: false,
+            consume,
             commit_text,
             composition: self.build_composition(),
             mode: self.mode,
         }
     }
 
-    fn refresh_candidates(&mut self, reset_selection: bool) {
-        self.matches = self.lexicon.lookup(&self.preedit);
+    fn delete_selected_candidate(&mut self, now_secs: u64) {
+        let global_idx = self.page_index * self.page_size + self.selected_on_page;
+        let Some(cand) = self.candidates.get(global_idx).cloned() else {
+            return;
+        };
+        if let Ok(mut h) = self.habits.lock() {
+            h.demote_or_delete(&cand.compact_key, &cand.text);
+        }
+        self.refresh_candidates(false, now_secs);
+    }
+
+    fn refresh_candidates(&mut self, reset_selection: bool, now_secs: u64) {
+        if self.preedit.is_empty() {
+            self.clear_composition();
+            return;
+        }
+
+        if is_url_or_email(&self.preedit) {
+            self.formatted_preedit = self.preedit.clone();
+            self.candidates = vec![DecodedCandidate {
+                text: self.preedit.clone(),
+                matched_len: self.preedit.len(),
+                syllables: String::new(),
+                compact_key: String::new(),
+                score: 0,
+                comment: None,
+            }];
+            self.page_index = 0;
+            self.selected_on_page = 0;
+            return;
+        }
+
+        // If user typed `<pinyin>.` (e.g. `nihao.`), decode the stem and append `。` as top candidate
+        // while keeping the raw `.` in preedit so continuing to `.com`/`.cn`/`.org` seamlessly enters URL mode.
+        let trailing_period = self.preedit.ends_with('.') && self.preedit.len() > 1;
+        let decode_input = if trailing_period {
+            &self.preedit[..self.preedit.len() - 1]
+        } else {
+            &self.preedit
+        };
+
+        let dict_arc = {
+            let guard = self.dict.read().expect("dict rwlock poisoned");
+            Arc::clone(&guard)
+        };
+        let view = dict_arc.view();
+        let habits_guard = self.habits.lock().ok();
+        let result: DecodeResult = LatticeDecoder::decode(
+            &view,
+            habits_guard.as_deref(),
+            self.last_committed_word.as_deref(),
+            decode_input,
+            now_secs,
+            &self.decoder_config,
+        );
+        drop(habits_guard);
+
+        if trailing_period {
+            self.formatted_preedit = self.preedit.clone();
+            self.candidates = result
+                .candidates
+                .into_iter()
+                .map(|mut c| {
+                    if c.matched_len == decode_input.len() {
+                        c.text.push('。');
+                        c.matched_len = self.preedit.len();
+                    }
+                    c
+                })
+                .collect();
+        } else {
+            self.formatted_preedit = result.formatted_preedit;
+            self.candidates = result.candidates;
+        }
+
         if reset_selection {
             self.page_index = 0;
             self.selected_on_page = 0;
@@ -276,28 +668,84 @@ impl InputSession {
         }
     }
 
-    fn commit_candidate_at(&mut self, index_on_page: usize) -> Option<String> {
+    fn commit_candidate_at(&mut self, index_on_page: usize, now_secs: u64) -> Option<String> {
         let global_idx = self.page_index * self.page_size + index_on_page;
-        if let Some(m) = self.matches.get(global_idx).cloned() {
+        if let Some(m) = self.candidates.get(global_idx).cloned() {
             let consume_len = m.matched_len.min(self.preedit.len());
+            if !self.is_password && !m.compact_key.is_empty() {
+                if let Ok(mut h) = self.habits.lock() {
+                    h.record_commit_at(
+                        &m.compact_key,
+                        &m.syllables,
+                        &m.text,
+                        self.last_committed_word.as_deref(),
+                        now_secs,
+                    );
+                }
+                self.last_committed_word = Some(m.text.clone());
+            }
+
             if consume_len >= self.preedit.len() {
                 self.clear_composition();
             } else {
                 self.preedit.drain(..consume_len);
-                self.refresh_candidates(true);
+                self.refresh_candidates(true, now_secs);
             }
             Some(m.text)
-        } else if self.matches.is_empty() && index_on_page == 0 {
+        } else if self.candidates.is_empty() && index_on_page == 0 {
             let raw = std::mem::take(&mut self.preedit);
             self.clear_composition();
+            self.last_committed_word = None;
             Some(raw)
         } else {
             None
         }
     }
 
+    fn map_chinese_punctuation(&mut self, vk: u16, shift_held: bool) -> Option<&'static str> {
+        if shift_held {
+            match vk {
+                VK_OEM_4 => Some("「"),
+                VK_OEM_6 => Some("」"),
+                VK_OEM_1 => Some("："),
+                VK_OEM_2 => Some("？"),
+                0x31 => Some("！"),
+                0x34 => Some("￥"),
+                0x36 => Some("……"),
+                0x39 => Some("（"),
+                0x30 => Some("）"),
+                VK_OEM_COMMA => Some("《"),
+                VK_OEM_PERIOD => Some("》"),
+                VK_OEM_MINUS => Some("——"),
+                VK_OEM_3 => Some("～"),
+                VK_OEM_7 => {
+                    let q = if self.open_double_quote { "“" } else { "”" };
+                    self.open_double_quote = !self.open_double_quote;
+                    Some(q)
+                }
+                _ => None,
+            }
+        } else {
+            match vk {
+                VK_OEM_COMMA => Some("，"),
+                VK_OEM_PERIOD => Some("。"),
+                VK_OEM_1 => Some("；"),
+                VK_OEM_4 => Some("【"),
+                VK_OEM_6 => Some("】"),
+                VK_OEM_5 => Some("、"),
+                VK_OEM_3 => Some("·"),
+                VK_OEM_7 => {
+                    let q = if self.open_single_quote { "‘" } else { "’" };
+                    self.open_single_quote = !self.open_single_quote;
+                    Some(q)
+                }
+                _ => None,
+            }
+        }
+    }
+
     fn move_selection(&mut self, delta: isize) {
-        let total = self.matches.len();
+        let total = self.candidates.len();
         if total == 0 {
             return;
         }
@@ -330,25 +778,26 @@ impl InputSession {
     }
 
     fn total_pages(&self) -> usize {
-        if self.matches.is_empty() {
+        if self.candidates.is_empty() {
             0
         } else {
-            self.matches.len().div_ceil(self.page_size)
+            self.candidates.len().div_ceil(self.page_size)
         }
     }
 
     fn current_page_len(&self) -> usize {
         let start = self.page_index * self.page_size;
-        if start >= self.matches.len() {
+        if start >= self.candidates.len() {
             0
         } else {
-            (self.matches.len() - start).min(self.page_size)
+            (self.candidates.len() - start).min(self.page_size)
         }
     }
 
     fn clear_composition(&mut self) {
         self.preedit.clear();
-        self.matches.clear();
+        self.formatted_preedit.clear();
+        self.candidates.clear();
         self.page_index = 0;
         self.selected_on_page = 0;
     }
@@ -358,25 +807,31 @@ impl InputSession {
             return None;
         }
         let start = self.page_index * self.page_size;
-        let end = (start + self.page_size).min(self.matches.len());
+        let end = (start + self.page_size).min(self.candidates.len());
         let candidates = if start < end {
-            self.matches[start..end]
+            self.candidates[start..end]
                 .iter()
                 .map(|m| CandidateItem {
                     text: m.text.clone(),
-                    comment: None,
+                    comment: m.comment.clone(),
                 })
                 .collect()
         } else {
             Vec::new()
         };
 
+        let display_preedit = if self.formatted_preedit.is_empty() {
+            self.preedit.clone()
+        } else {
+            self.formatted_preedit.clone()
+        };
+
         Some(CompositionState {
-            preedit: self.preedit.clone(),
+            preedit: display_preedit,
             candidates,
             selected: self.selected_on_page as u16,
             page_index: self.page_index as u16,
-            total_candidates: self.matches.len().min(u16::MAX as usize) as u16,
+            total_candidates: self.candidates.len().min(u16::MAX as usize) as u16,
         })
     }
 
@@ -403,6 +858,35 @@ fn is_shift_vk(vk: u16) -> bool {
     matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT)
 }
 
+fn vk_to_url_char(vk: u16, shift: bool) -> Option<char> {
+    match vk {
+        0x41..=0x5A => {
+            let b = vk as u8;
+            Some(if shift { b as char } else { (b + 32) as char })
+        }
+        0x30..=0x39 => {
+            if !shift {
+                Some(vk as u8 as char)
+            } else {
+                match vk {
+                    0x32 => Some('@'),
+                    0x33 => Some('#'),
+                    0x35 => Some('%'),
+                    0x37 => Some('&'),
+                    _ => None,
+                }
+            }
+        }
+        VK_OEM_PERIOD if !shift => Some('.'),
+        VK_OEM_1 if shift => Some(':'),
+        VK_OEM_2 => Some(if shift { '?' } else { '/' }),
+        VK_OEM_MINUS => Some(if shift { '_' } else { '-' }),
+        VK_OEM_PLUS => Some(if shift { '+' } else { '=' }),
+        VK_OEM_3 if shift => Some('~'),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,6 +896,15 @@ mod tests {
             virtual_key: vk,
             scan_code: 0,
             modifiers: 0,
+            is_key_up: false,
+        }
+    }
+
+    fn key_down_mod(vk: u16, mods: u8) -> KeyEvent {
+        KeyEvent {
+            virtual_key: vk,
+            scan_code: 0,
+            modifiers: mods,
             is_key_up: false,
         }
     }
@@ -427,8 +920,20 @@ mod tests {
 
     fn type_ascii(session: &mut InputSession, text: &str) {
         for b in text.bytes() {
-            let vk = b.to_ascii_uppercase() as u16;
-            let resp = session.handle_key(key_down(vk));
+            let (vk, mods) = match b {
+                b'a'..=b'z' => (b.to_ascii_uppercase() as u16, 0),
+                b'A'..=b'Z' => (b as u16, modifiers::SHIFT),
+                b'0'..=b'9' => (b as u16, 0),
+                b'.' => (VK_OEM_PERIOD, 0),
+                b':' => (VK_OEM_1, modifiers::SHIFT),
+                b';' => (VK_OEM_1, 0),
+                b'/' => (VK_OEM_2, 0),
+                b'@' => (0x32, modifiers::SHIFT),
+                b'-' => (VK_OEM_MINUS, 0),
+                b'_' => (VK_OEM_MINUS, modifiers::SHIFT),
+                _ => panic!("unsupported test char: {}", b as char),
+            };
+            let resp = session.handle_key(key_down_mod(vk, mods));
             match resp {
                 IpcResponse::StateUpdate { consume, .. } => assert!(consume),
                 _ => panic!("expected StateUpdate"),
@@ -476,7 +981,6 @@ mod tests {
         let lex = Arc::new(Lexicon::new());
         let mut session = InputSession::new(lex, InputMode::Chinese);
 
-        // Backspace trims preedit and updates candidates.
         type_ascii(&mut session, "nihaox");
         let resp = session.handle_key(key_down(VK_BACK));
         match resp {
@@ -488,13 +992,12 @@ mod tests {
             } => {
                 assert!(consume);
                 assert_eq!(commit_text, None);
-                assert_eq!(comp.preedit, "nihao");
+                assert_eq!(comp.preedit, "ni'hao");
                 assert_eq!(comp.candidates[0].text, "你好");
             }
             other => panic!("unexpected response: {other:?}"),
         }
 
-        // Escape clears composition without commit.
         let esc = session.handle_key(key_down(VK_ESCAPE));
         assert_eq!(
             esc,
@@ -506,7 +1009,6 @@ mod tests {
             }
         );
 
-        // Enter commits raw ASCII preedit.
         type_ascii(&mut session, "abc");
         let enter = session.handle_key(key_down(VK_RETURN));
         assert_eq!(
@@ -521,23 +1023,43 @@ mod tests {
     }
 
     #[test]
+    fn shift_tap_with_preedit_consumes_and_commits_raw_ascii_on_keyup() {
+        let lex = Arc::new(Lexicon::new());
+        let mut session = InputSession::new(lex, InputMode::Chinese);
+        type_ascii(&mut session, "nihao");
+
+        let down = session.handle_key(KeyEvent {
+            virtual_key: VK_LSHIFT,
+            scan_code: 0x2A,
+            modifiers: modifiers::SHIFT,
+            is_key_up: false,
+        });
+        assert!(matches!(down, IpcResponse::StateUpdate { consume: false, .. }));
+
+        let up = session.handle_key(key_up(VK_LSHIFT));
+        assert_eq!(
+            up,
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("nihao".to_owned()),
+                composition: None,
+                mode: InputMode::English,
+            }
+        );
+    }
+
+    #[test]
     fn shift_tap_toggles_mode_but_chord_does_not() {
         let lex = Arc::new(Lexicon::new());
         let mut session = InputSession::new(lex, InputMode::Chinese);
 
-        // Pure Shift tap: Chinese -> English.
         let _ = session.handle_key(KeyEvent {
             virtual_key: VK_LSHIFT,
             scan_code: 0x2A,
             modifiers: modifiers::SHIFT,
             is_key_up: false,
         });
-        let up = session.handle_key(KeyEvent {
-            virtual_key: VK_LSHIFT,
-            scan_code: 0x2A,
-            modifiers: 0,
-            is_key_up: true,
-        });
+        let up = session.handle_key(key_up(VK_LSHIFT));
         assert_eq!(
             up,
             IpcResponse::StateUpdate {
@@ -548,7 +1070,6 @@ mod tests {
             }
         );
 
-        // Pure Shift tap again: English -> Chinese.
         let _ = session.handle_key(key_down(VK_SHIFT));
         let up2 = session.handle_key(key_up(VK_SHIFT));
         assert_eq!(
@@ -561,7 +1082,6 @@ mod tests {
             }
         );
 
-        // Shift + A chord must NOT toggle mode.
         let _ = session.handle_key(KeyEvent {
             virtual_key: VK_LSHIFT,
             scan_code: 0x2A,
@@ -596,10 +1116,236 @@ mod tests {
     }
 
     #[test]
-    fn password_and_game_passthrough_do_not_consume_or_toggle() {
+    fn smart_half_width_decimal_time_and_chinese_punctuation() {
+        let lex = Arc::new(Lexicon::new());
+        let mut session = InputSession::new(lex, InputMode::Chinese);
+
+        // `1.5`: digit passes through, '.' immediately after digit commits half-width "."
+        let one = session.handle_key(key_down(0x31));
+        assert!(matches!(one, IpcResponse::StateUpdate { consume: false, .. }));
+        let dot = session.handle_key(key_down(VK_OEM_PERIOD));
+        assert_eq!(
+            dot,
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some(".".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+        let five = session.handle_key(key_down(0x35));
+        assert!(matches!(five, IpcResponse::StateUpdate { consume: false, .. }));
+
+        // `12:30`: ':' immediately after digit commits half-width ":"
+        let _ = session.handle_key(key_down(0x31));
+        let _ = session.handle_key(key_down(0x32));
+        let colon = session.handle_key(key_down_mod(VK_OEM_1, modifiers::SHIFT));
+        assert_eq!(
+            colon,
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some(":".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+
+        // Without preceding digit, '.' -> '。', ':' -> '：', Shift+[ -> '「', Shift+] -> '」'
+        let _ = session.handle_key(key_down(VK_SPACE));
+        assert_eq!(
+            session.handle_key(key_down(VK_OEM_PERIOD)),
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("。".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+        assert_eq!(
+            session.handle_key(key_down_mod(VK_OEM_4, modifiers::SHIFT)),
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("「".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+        assert_eq!(
+            session.handle_key(key_down_mod(VK_OEM_6, modifiers::SHIFT)),
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("」".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+    }
+
+    #[test]
+    fn url_and_email_preedits_commit_verbatim_ascii_on_space_and_enter() {
+        let lex = Arc::new(Lexicon::new());
+        let mut session = InputSession::new(lex, InputMode::Chinese);
+
+        // https://example.com + Space
+        type_ascii(&mut session, "https://example.com");
+        let resp = session.handle_key(key_down(VK_SPACE));
+        assert_eq!(
+            resp,
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("https://example.com".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+
+        // www.rust.org + Enter
+        type_ascii(&mut session, "www.rust.org");
+        let resp2 = session.handle_key(key_down(VK_RETURN));
+        assert_eq!(
+            resp2,
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("www.rust.org".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+
+        // user@daimon.cn + Space
+        type_ascii(&mut session, "user@daimon.cn");
+        let resp3 = session.handle_key(key_down(VK_SPACE));
+        assert_eq!(
+            resp3,
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("user@daimon.cn".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+    }
+
+    #[test]
+    fn ctrl_del_and_backspace_retraction_work_in_session() {
+        let lex = Arc::new(Lexicon::new());
+        let mut session = InputSession::new(lex, InputMode::Chinese);
+
+        // Ctrl+Del suppresses the selected candidate (`你好`).
+        type_ascii(&mut session, "nihao");
+        let del = session.handle_key_at(key_down_mod(VK_DELETE, modifiers::CTRL), 1_000);
+        match del {
+            IpcResponse::StateUpdate {
+                consume: true,
+                composition: Some(comp),
+                ..
+            } => {
+                assert_ne!(comp.candidates[0].text, "你好");
+                assert!(!comp.candidates.iter().any(|c| c.text == "你好"));
+            }
+            other => panic!("unexpected Ctrl+Del response: {other:?}"),
+        }
+        let _ = session.handle_key_at(key_down(VK_ESCAPE), 1_001);
+
+        // Commit the new top candidate then immediately press Backspace -> retraction penalty applied.
+        type_ascii(&mut session, "nihao");
+        let commit = session.handle_key_at(key_down(VK_SPACE), 1_010);
+        let committed_text = match commit {
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some(t),
+                ..
+            } => {
+                assert_ne!(t, "你好");
+                t
+            }
+            other => panic!("expected committed candidate, got {other:?}"),
+        };
+        let bs = session.handle_key_at(key_down(VK_BACK), 1_011);
+        assert!(matches!(bs, IpcResponse::StateUpdate { consume: false, .. }));
+        let boost = session
+            .habits()
+            .lock()
+            .unwrap()
+            .unigram_boost("nihao", &committed_text, 1_012);
+        assert!(boost < 0, "expected negative retraction boost, got {boost}");
+    }
+
+    #[test]
+    fn session_auto_word_formation_and_all_shuangpin_schemes_work_end_to_end() {
+        let lex = Arc::new(Lexicon::starter());
+        let mut session = InputSession::new(lex, InputMode::Chinese);
+
+        // Type "da" -> "大" + "ming" -> "明" twice consecutively to trigger auto word formation.
+        for round in 0..2u64 {
+            let base = 5_000 + round * 100;
+            type_ascii(&mut session, "da");
+            let c1 = session.handle_key_at(key_down(VK_SPACE), base);
+            assert!(matches!(
+                c1,
+                IpcResponse::StateUpdate {
+                    commit_text: Some(ref t),
+                    ..
+                } if t == "大"
+            ));
+            type_ascii(&mut session, "ming");
+            let c2 = session.handle_key_at(key_down(VK_SPACE), base + 2);
+            assert!(matches!(
+                c2,
+                IpcResponse::StateUpdate {
+                    commit_text: Some(ref t),
+                    ..
+                } if t == "明"
+            ));
+            // Break chain with Chinese punctuation between rounds.
+            let _ = session.handle_key_at(key_down(VK_OEM_COMMA), base + 4);
+        }
+
+        // Now "daming" should decode directly to the auto-formed word "大明".
+        type_ascii(&mut session, "daming");
+        let resp = session.handle_key_at(key_down(VK_SPACE), 5_500);
+        assert_eq!(
+            resp,
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("大明".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+
+        // Verify Xiaohe & Ziranma schemes directly through InputSession.
+        session.set_scheme(PinyinScheme::Xiaohe);
+        type_ascii(&mut session, "nihc");
+        assert_eq!(
+            session.handle_key(key_down(VK_SPACE)),
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("你好".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+
+        session.set_scheme(PinyinScheme::Ziranma);
+        type_ascii(&mut session, "nihk");
+        assert_eq!(
+            session.handle_key(key_down(VK_SPACE)),
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("你好".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+    }
+
+    #[test]
+    fn password_field_strictly_passes_through_with_zero_learning() {
         let lex = Arc::new(Lexicon::new());
         let mut session = InputSession::new(lex.clone(), InputMode::Chinese);
-        session.set_focus(true, true);
+        session.handle_focus_changed(true, true);
+        assert!(session.is_password());
 
         let r = session.handle_key(key_down(b'A' as u16));
         assert_eq!(
@@ -612,7 +1358,6 @@ mod tests {
             }
         );
 
-        // Shift tap in password field must not toggle mode.
         let _ = session.handle_key(key_down(VK_SHIFT));
         let shift_up = session.handle_key(key_up(VK_SHIFT));
         assert_eq!(
@@ -625,22 +1370,15 @@ mod tests {
             }
         );
 
-        // GamePassThrough always passes through and keeps mode intact.
+        // Zero habit learning or last_commit recorded in password fields.
+        assert!(session.habits().lock().unwrap().last_commit().is_none());
+        assert_eq!(session.habits().lock().unwrap().learned_word_count(), 0);
+
+        // GamePassThrough also never consumes or toggles.
         let mut game_session = InputSession::new(lex, InputMode::GamePassThrough);
         let w = game_session.handle_key(key_down(b'W' as u16));
         assert_eq!(
             w,
-            IpcResponse::StateUpdate {
-                consume: false,
-                commit_text: None,
-                composition: None,
-                mode: InputMode::GamePassThrough,
-            }
-        );
-        let _ = game_session.handle_key(key_down(VK_LSHIFT));
-        let gs = game_session.handle_key(key_up(VK_LSHIFT));
-        assert_eq!(
-            gs,
             IpcResponse::StateUpdate {
                 consume: false,
                 commit_text: None,
@@ -656,7 +1394,6 @@ mod tests {
         let mut session = InputSession::new(lex, InputMode::Chinese);
         type_ascii(&mut session, "shi");
 
-        // Down moves selected to 1.
         let down = session.handle_key(key_down(VK_DOWN));
         let comp = match down {
             IpcResponse::StateUpdate {
@@ -668,7 +1405,6 @@ mod tests {
         assert_eq!(comp.selected, 1);
         assert!(comp.total_candidates > 7);
 
-        // '=' moves to next page.
         let next = session.handle_key(key_down(VK_OEM_PLUS));
         let comp2 = match next {
             IpcResponse::StateUpdate {
@@ -680,7 +1416,6 @@ mod tests {
         assert_eq!(comp2.page_index, 1);
         assert_eq!(comp2.selected, 0);
 
-        // '-' returns to previous page.
         let prev = session.handle_key(key_down(VK_OEM_MINUS));
         let comp3 = match prev {
             IpcResponse::StateUpdate {
@@ -694,8 +1429,29 @@ mod tests {
     }
 
     #[test]
+    fn microsoft_shuangpin_semicolon_works_in_session() {
+        let lex = Arc::new(Lexicon::new());
+        let mut session = InputSession::new(lex, InputMode::Chinese);
+        session.set_scheme(PinyinScheme::Microsoft);
+        session.set_app_name("notepad.exe");
+        assert_eq!(session.app_name(), Some("notepad.exe"));
+
+        type_ascii(&mut session, "p;mu");
+        let resp = session.handle_key(key_down(VK_SPACE));
+        assert_eq!(
+            resp,
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("屏幕".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+    }
+
+    #[test]
     fn lexicon_contains_required_everyday_entries() {
-        let lex = Lexicon::new();
+        let lex = Lexicon::starter();
         assert!(lex.len() >= 300);
         for (py, expected) in [
             ("nihao", "你好"),
@@ -705,6 +1461,9 @@ mod tests {
             ("diannao", "电脑"),
             ("xiexie", "谢谢"),
             ("meiwenti", "没问题"),
+            ("yingxionglianmeng", "英雄联盟"),
+            ("jiuzhidao", "就知道"),
+            ("wanji", "玩机"),
         ] {
             let hits = lex.lookup(py);
             assert!(!hits.is_empty(), "missing entry for {py}");

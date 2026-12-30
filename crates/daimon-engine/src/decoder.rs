@@ -1,0 +1,1352 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Unified Syllable Lattice + Viterbi / Beam Search decoder.
+//!
+//! Jointly scores full pinyin, Shuangpin (Xiaohe/Ziranma/Microsoft), initialisms,
+//! mixed full+abbreviated input (`nh`, `nhao`, `jiuzd`, `yxlm`, `zhonjy`),
+//! typo corrections (QWERTY neighbor replacement, adjacent transposition,
+//! duplicate-letter collapse), configurable fuzzy pinyin, missing trailing `g`,
+//! and `HabitStore` unigram/bigram/learned-word signals in a single lattice.
+
+use crate::dict_format::DictView;
+use crate::habits::HabitStore;
+use crate::scheme::{
+    decode_shuangpin_pair, is_valid_syllable, lookup_valid_syllable, shuangpin_initial_candidates,
+    PinyinScheme,
+};
+use std::collections::HashMap;
+
+const MAX_WORD_SYLLABLES: usize = 6;
+const BEAM_WIDTH: usize = 16;
+const MAX_TOKENS_PER_POS: usize = 18;
+const MAX_ENTRIES_PER_EDGE: usize = 8;
+
+// Unified lattice negative log-cost constants (higher / less-negative is better).
+// Every emitted syllable carries a strictly negative base cost so the decoder never
+// splits a valid syllable into spurious shorter fragments.
+const SYLLABLE_BASE_COST: i32 = 700;
+const WORD_BOUNDARY_COST: i32 = 350;
+const PENALTY_DIGRAPH_ABBREV: i32 = -30;
+const PENALTY_SINGLE_ABBREV: i32 = -50;
+const PENALTY_FUZZY: i32 = -45;
+const PENALTY_MISSING_G_INVALID_STEM: i32 = -60;
+const PENALTY_MISSING_G_VALID_STEM: i32 = -110;
+const PENALTY_TRANSPOSE: i32 = -130;
+const PENALTY_TRANSPOSE_MISSING_G: i32 = -160;
+const PENALTY_QWERTY: i32 = -300;
+const PENALTY_DUPLICATE_COLLAPSE: i32 = -50;
+const PENALTY_CROSS_BOUNDARY_SWAP: i32 = -140;
+
+/// Configurable fuzzy-pinyin and missing-`g` options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FuzzyConfig {
+    pub z_zh: bool,
+    pub c_ch: bool,
+    pub s_sh: bool,
+    pub l_n: bool,
+    pub in_ing: bool,
+    pub en_eng: bool,
+    pub an_ang: bool,
+    pub missing_trailing_g: bool,
+}
+
+impl FuzzyConfig {
+    /// Enables all fuzzy pinyin pairs and missing trailing `g` tolerance.
+    pub fn all() -> Self {
+        Self {
+            z_zh: true,
+            c_ch: true,
+            s_sh: true,
+            l_n: true,
+            in_ing: true,
+            en_eng: true,
+            an_ang: true,
+            missing_trailing_g: true,
+        }
+    }
+
+    /// Disables all fuzzy pinyin pairs.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Builds a `FuzzyConfig` from `EngineConfig` flags.
+    pub fn from_flags(fuzzy_pinyin: bool, enable_typo_correction: bool) -> Self {
+        if fuzzy_pinyin {
+            Self::all()
+        } else {
+            Self {
+                missing_trailing_g: enable_typo_correction,
+                ..Self::none()
+            }
+        }
+    }
+}
+
+/// Decoder configuration combining scheme, fuzzy rules, typo tolerance, and candidate limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecoderConfig {
+    pub scheme: PinyinScheme,
+    pub fuzzy: FuzzyConfig,
+    pub enable_typo_correction: bool,
+    pub max_candidates: usize,
+}
+
+impl Default for DecoderConfig {
+    fn default() -> Self {
+        Self {
+            scheme: PinyinScheme::FullPinyin,
+            fuzzy: FuzzyConfig::from_flags(false, true),
+            enable_typo_correction: true,
+            max_candidates: 7,
+        }
+    }
+}
+
+/// A single decoded candidate produced by `LatticeDecoder`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedCandidate {
+    pub text: String,
+    pub matched_len: usize,
+    pub syllables: String,
+    pub compact_key: String,
+    pub score: i32,
+    pub comment: Option<String>,
+}
+
+/// Output of `LatticeDecoder::decode`, including ranked candidates and segmented preedit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeResult {
+    pub candidates: Vec<DecodedCandidate>,
+    pub formatted_preedit: String,
+}
+
+#[derive(Debug, Clone)]
+struct SyllableToken {
+    start: usize,
+    end: usize,
+    syllable: &'static str,
+    is_abbrev: bool,
+    penalty: i32,
+}
+
+#[derive(Debug, Clone)]
+struct WordEdge {
+    end: usize,
+    word: String,
+    syllables: String,
+    compact_key: String,
+    raw_spans: Vec<(usize, usize)>,
+    edge_score: i32,
+}
+
+#[derive(Debug, Clone)]
+struct BeamState {
+    score: i32,
+    text: String,
+    syllables: Vec<String>,
+    compact_key: String,
+    raw_spans: Vec<(usize, usize)>,
+    last_word: String,
+}
+
+/// Stateless lattice decoder operating over a zero-copy `DictView` and optional `HabitStore`.
+#[derive(Debug, Default)]
+pub struct LatticeDecoder;
+
+impl LatticeDecoder {
+    /// Decodes `raw_input` using `dict`, optional `habits`, optional preceding context word,
+    /// deterministic timestamp `now_secs`, and `config`.
+    pub fn decode(
+        dict: &DictView<'_>,
+        habits: Option<&HabitStore>,
+        prev_word: Option<&str>,
+        raw_input: &str,
+        now_secs: u64,
+        config: &DecoderConfig,
+    ) -> DecodeResult {
+        let input = raw_input.trim().to_ascii_lowercase();
+        if input.is_empty() {
+            return DecodeResult {
+                candidates: Vec::new(),
+                formatted_preedit: String::new(),
+            };
+        }
+
+        let mut merged: HashMap<(String, usize), DecodedCandidate> = HashMap::new();
+        let mut best_full_score = i32::MIN;
+        let mut best_preedit = input.clone();
+
+        // 1. Primary lattice pass on original input.
+        let primary = run_single_lattice(
+            dict,
+            habits,
+            prev_word,
+            &input,
+            0,
+            input.len(),
+            config.scheme.is_shuangpin(),
+            now_secs,
+            config,
+        );
+        if let Some(top) = primary.candidates.first() {
+            if top.matched_len == input.len() {
+                best_full_score = top.score;
+                best_preedit = primary.formatted_preedit;
+            }
+        }
+        merge_candidates(&mut merged, primary.candidates);
+
+        // 2. FullPinyin whole-string typo normalization passes (duplicate collapse + cross-boundary swap).
+        if config.scheme == PinyinScheme::FullPinyin && config.enable_typo_correction {
+            // 2a. Repeated letter collapse (e.g. `nihhaoo` -> `nihao`).
+            if let Some(collapsed) = collapse_repeated_ascii(&input) {
+                if collapsed != input {
+                    let res = run_single_lattice(
+                        dict,
+                        habits,
+                        prev_word,
+                        &collapsed,
+                        PENALTY_DUPLICATE_COLLAPSE,
+                        input.len(),
+                        true,
+                        now_secs,
+                        config,
+                    );
+                    if let Some(top) = res.candidates.first() {
+                        if top.matched_len == input.len() && top.score > best_full_score {
+                            best_full_score = top.score;
+                            best_preedit = res.formatted_preedit;
+                        }
+                    }
+                    merge_candidates(&mut merged, res.candidates);
+                }
+            }
+
+            // 2b. Single adjacent transposition across the full string (handles cross-boundary swaps like `nhiao` -> `nihao`).
+            let bytes = input.as_bytes();
+            if bytes.len() >= 2 && bytes.len() <= 16 {
+                for i in 0..bytes.len() - 1 {
+                    if bytes[i] == bytes[i + 1] {
+                        continue;
+                    }
+                    let mut swapped = bytes.to_vec();
+                    swapped.swap(i, i + 1);
+                    if let Ok(swapped_str) = std::str::from_utf8(&swapped) {
+                        // Fast pre-check: only run full lattice if swapped string starts a valid syllable or dictionary key.
+                        if starts_with_plausible_syllable(swapped_str) {
+                            let res = run_single_lattice(
+                                dict,
+                                habits,
+                                prev_word,
+                                swapped_str,
+                                PENALTY_CROSS_BOUNDARY_SWAP,
+                                input.len(),
+                                true,
+                                now_secs,
+                                config,
+                            );
+                            if let Some(top) = res.candidates.first() {
+                                if top.matched_len == input.len() && top.score > best_full_score {
+                                    best_full_score = top.score;
+                                    best_preedit = res.formatted_preedit;
+                                }
+                            }
+                            merge_candidates(&mut merged, res.candidates);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut candidates: Vec<DecodedCandidate> = merged.into_values().collect();
+        candidates.sort_by(|a, b| {
+            let a_full = a.matched_len == input.len();
+            let b_full = b.matched_len == input.len();
+            b_full
+                .cmp(&a_full)
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| b.matched_len.cmp(&a.matched_len))
+                .then_with(|| a.text.cmp(&b.text))
+        });
+
+        let limit = config.max_candidates.max(1).max(32);
+        candidates.truncate(limit);
+
+        DecodeResult {
+            candidates,
+            formatted_preedit: best_preedit,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_lattice(
+    dict: &DictView<'_>,
+    habits: Option<&HabitStore>,
+    prev_word: Option<&str>,
+    input: &str,
+    global_penalty: i32,
+    mapped_full_len: usize,
+    use_canonical_preedit: bool,
+    now_secs: u64,
+    config: &DecoderConfig,
+) -> DecodeResult {
+    let n = input.len();
+    let tokens_by_pos = build_syllable_lattice(input, config);
+    let edges_by_pos = build_word_lattice(dict, habits, &tokens_by_pos, n, now_secs);
+
+    // Beam search Viterbi over nodes 0..=n.
+    let mut beams: Vec<Vec<BeamState>> = vec![Vec::new(); n + 1];
+    beams[0].push(BeamState {
+        score: global_penalty,
+        text: String::new(),
+        syllables: Vec::new(),
+        compact_key: String::new(),
+        raw_spans: Vec::new(),
+        last_word: prev_word.unwrap_or("").to_owned(),
+    });
+
+    for pos in 0..n {
+        if beams[pos].is_empty() || edges_by_pos[pos].is_empty() {
+            continue;
+        }
+        let current_beam = beams[pos].clone();
+        for state in &current_beam {
+            for edge in &edges_by_pos[pos] {
+                let bigram = habits
+                    .filter(|_| !state.last_word.is_empty())
+                    .map(|h| h.bigram_boost(&state.last_word, &edge.word, now_secs))
+                    .unwrap_or(0);
+                let next_score = state.score + edge.edge_score + bigram;
+                let mut next_text = state.text.clone();
+                next_text.push_str(&edge.word);
+                let mut next_syls = state.syllables.clone();
+                for s in edge.syllables.split_whitespace() {
+                    next_syls.push(s.to_owned());
+                }
+                let mut next_compact = state.compact_key.clone();
+                next_compact.push_str(&edge.compact_key);
+                let mut next_spans = state.raw_spans.clone();
+                next_spans.extend_from_slice(&edge.raw_spans);
+
+                beams[edge.end].push(BeamState {
+                    score: next_score,
+                    text: next_text,
+                    syllables: next_syls,
+                    compact_key: next_compact,
+                    raw_spans: next_spans,
+                    last_word: edge.word.clone(),
+                });
+            }
+        }
+
+        // Prune beams at subsequent nodes touched by edges starting here.
+        for edge in &edges_by_pos[pos] {
+            prune_beam(&mut beams[edge.end], BEAM_WIDTH);
+        }
+    }
+
+    let mut candidates: Vec<DecodedCandidate> = Vec::new();
+    let mut formatted_preedit = input.to_owned();
+
+    // 1. Collect full-span decoded sentences/words from beams[n], filtering out suppressed phrases
+    //    even if they were re-synthesized by concatenating single-character edges.
+    prune_beam(&mut beams[n], BEAM_WIDTH * 2);
+    beams[n].retain(|st| !habits.is_some_and(|h| h.is_suppressed(&st.compact_key, &st.text)));
+
+    if let Some(best) = beams[n].first() {
+        formatted_preedit = if use_canonical_preedit {
+            best.syllables.join("'")
+        } else {
+            format_raw_spans(input, &best.raw_spans, &best.syllables)
+        };
+    }
+
+    for st in &beams[n] {
+        candidates.push(DecodedCandidate {
+            text: st.text.clone(),
+            matched_len: mapped_full_len,
+            syllables: st.syllables.join(" "),
+            compact_key: st.compact_key.clone(),
+            score: st.score,
+            comment: None,
+        });
+    }
+
+    // 2. Include partial prefix words (matched_len < n) only on primary un-transformed pass
+    //    to support incremental prefix selection (e.g. picking first word of a long phrase).
+    if global_penalty == 0 && mapped_full_len == n {
+        let mut prefix_edges: Vec<&WordEdge> = edges_by_pos[0]
+            .iter()
+            .filter(|e| e.end < n)
+            .collect();
+        prefix_edges.sort_by(|a, b| {
+            b.end
+                .cmp(&a.end)
+                .then_with(|| b.edge_score.cmp(&a.edge_score))
+        });
+        for edge in prefix_edges.into_iter().take(12) {
+            candidates.push(DecodedCandidate {
+                text: edge.word.clone(),
+                matched_len: edge.end,
+                syllables: edge.syllables.clone(),
+                compact_key: edge.compact_key.clone(),
+                score: edge.edge_score,
+                comment: None,
+            });
+        }
+
+        // 3. Prefix completion fallback if nothing reached `n` (e.g. user is mid-syllable like `zhon` without missing-g or `shur`).
+        if beams[n].is_empty() && !config.scheme.is_shuangpin() {
+            for (_, entry) in dict.lookup_prefix(input, 8) {
+                let compact: String = entry.syllables.split_whitespace().collect();
+                if habits.is_some_and(|h| h.is_suppressed(&compact, entry.word)) {
+                    continue;
+                }
+                let habit_boost = habits
+                    .map(|h| h.unigram_boost(&compact, entry.word, now_secs))
+                    .unwrap_or(0);
+                candidates.push(DecodedCandidate {
+                    text: entry.word.to_owned(),
+                    matched_len: mapped_full_len,
+                    syllables: entry.syllables.to_owned(),
+                    compact_key: compact,
+                    score: (entry.freq / 2) + habit_boost - 300,
+                    comment: None,
+                });
+            }
+        }
+    }
+
+    DecodeResult {
+        candidates,
+        formatted_preedit,
+    }
+}
+
+fn build_syllable_lattice(input: &str, config: &DecoderConfig) -> Vec<Vec<SyllableToken>> {
+    let n = input.len();
+    let mut by_pos: Vec<Vec<SyllableToken>> = vec![Vec::new(); n];
+
+    if config.scheme.is_shuangpin() {
+        let bytes = input.as_bytes();
+        let mut pos = 0;
+        while pos < n {
+            if pos + 2 <= n {
+                let c1 = bytes[pos] as char;
+                let c2 = bytes[pos + 1] as char;
+                let decoded = decode_shuangpin_pair(config.scheme, c1, c2);
+                for syl in decoded {
+                    insert_best_token(
+                        &mut by_pos[pos],
+                        SyllableToken {
+                            start: pos,
+                            end: pos + 2,
+                            syllable: syl,
+                            is_abbrev: false,
+                            penalty: 0,
+                        },
+                    );
+                    for fuzzy_syl in expand_fuzzy_syllable(syl, config.fuzzy) {
+                        insert_best_token(
+                            &mut by_pos[pos],
+                            SyllableToken {
+                                start: pos,
+                                end: pos + 2,
+                                syllable: fuzzy_syl,
+                                is_abbrev: false,
+                                penalty: PENALTY_FUZZY,
+                            },
+                        );
+                    }
+                }
+                pos += 2;
+            } else {
+                let c1 = bytes[pos] as char;
+                for &init in shuangpin_initial_candidates(config.scheme, c1) {
+                    insert_best_token(
+                        &mut by_pos[pos],
+                        SyllableToken {
+                            start: pos,
+                            end: pos + 1,
+                            syllable: init,
+                            is_abbrev: true,
+                            penalty: PENALTY_SINGLE_ABBREV,
+                        },
+                    );
+                }
+                pos += 1;
+            }
+        }
+        return by_pos;
+    }
+
+    // FullPinyin unified lattice: exact syllables + initials + fuzzy + missing-g + transposition + QWERTY.
+    let bytes = input.as_bytes();
+    for pos in 0..n {
+        let max_len = (n - pos).min(6);
+
+        // 1. Exact valid syllables & fuzzy/missing-g expansions.
+        for len in 1..=max_len {
+            let slice = &input[pos..pos + len];
+            if let Some(valid) = lookup_valid_syllable(slice) {
+                insert_best_token(
+                    &mut by_pos[pos],
+                    SyllableToken {
+                        start: pos,
+                        end: pos + len,
+                        syllable: valid,
+                        is_abbrev: false,
+                        penalty: 0,
+                    },
+                );
+
+                // Configurable fuzzy variants.
+                for fuzzy_syl in expand_fuzzy_syllable(valid, config.fuzzy) {
+                    insert_best_token(
+                        &mut by_pos[pos],
+                        SyllableToken {
+                            start: pos,
+                            end: pos + len,
+                            syllable: fuzzy_syl,
+                            is_abbrev: false,
+                            penalty: PENALTY_FUZZY,
+                        },
+                    );
+                }
+
+                // Missing trailing 'g' on a valid -n stem (e.g. `wan` -> `wang`, `jin` -> `jing`).
+                if config.fuzzy.missing_trailing_g && valid.ends_with('n') {
+                    let mut with_g = String::with_capacity(valid.len() + 1);
+                    with_g.push_str(valid);
+                    with_g.push('g');
+                    if let Some(g_syl) = lookup_valid_syllable(&with_g) {
+                        insert_best_token(
+                            &mut by_pos[pos],
+                            SyllableToken {
+                                start: pos,
+                                end: pos + len,
+                                syllable: g_syl,
+                                is_abbrev: false,
+                                penalty: PENALTY_MISSING_G_VALID_STEM,
+                            },
+                        );
+                    }
+                }
+            } else if config.fuzzy.missing_trailing_g && len >= 3 && slice.ends_with('n') {
+                // Missing trailing 'g' on an invalid stem like `zhon` -> `zhong`, `gon` -> `gong`.
+                let mut with_g = String::with_capacity(len + 1);
+                with_g.push_str(slice);
+                with_g.push('g');
+                if let Some(g_syl) = lookup_valid_syllable(&with_g) {
+                    insert_best_token(
+                        &mut by_pos[pos],
+                        SyllableToken {
+                            start: pos,
+                            end: pos + len,
+                            syllable: g_syl,
+                            is_abbrev: false,
+                            penalty: PENALTY_MISSING_G_INVALID_STEM,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 2. Initial / abbreviated edges (unified in the same lattice for mixed & initialism decoding).
+        if let Some(init_1) = valid_single_initial(bytes[pos]) {
+            insert_best_token(
+                &mut by_pos[pos],
+                SyllableToken {
+                    start: pos,
+                    end: pos + 1,
+                    syllable: init_1,
+                    is_abbrev: true,
+                    penalty: PENALTY_SINGLE_ABBREV,
+                },
+            );
+            if config.fuzzy.l_n {
+                if init_1 == "l" {
+                    insert_best_token(
+                        &mut by_pos[pos],
+                        SyllableToken {
+                            start: pos,
+                            end: pos + 1,
+                            syllable: "n",
+                            is_abbrev: true,
+                            penalty: PENALTY_SINGLE_ABBREV + PENALTY_FUZZY,
+                        },
+                    );
+                } else if init_1 == "n" {
+                    insert_best_token(
+                        &mut by_pos[pos],
+                        SyllableToken {
+                            start: pos,
+                            end: pos + 1,
+                            syllable: "l",
+                            is_abbrev: true,
+                            penalty: PENALTY_SINGLE_ABBREV + PENALTY_FUZZY,
+                        },
+                    );
+                }
+            }
+        }
+        if pos + 2 <= n {
+            if let Some(init_2) = valid_digraph_initial(&input[pos..pos + 2]) {
+                insert_best_token(
+                    &mut by_pos[pos],
+                    SyllableToken {
+                        start: pos,
+                        end: pos + 2,
+                        syllable: init_2,
+                        is_abbrev: true,
+                        penalty: PENALTY_DIGRAPH_ABBREV,
+                    },
+                );
+                // Fuzzy digraph <-> flat initial (`zh` -> `z`, `ch` -> `c`, `sh` -> `s`).
+                if (init_2 == "zh" && config.fuzzy.z_zh)
+                    || (init_2 == "ch" && config.fuzzy.c_ch)
+                    || (init_2 == "sh" && config.fuzzy.s_sh)
+                {
+                    let flat = match init_2 {
+                        "zh" => "z",
+                        "ch" => "c",
+                        _ => "s",
+                    };
+                    insert_best_token(
+                        &mut by_pos[pos],
+                        SyllableToken {
+                            start: pos,
+                            end: pos + 2,
+                            syllable: flat,
+                            is_abbrev: true,
+                            penalty: PENALTY_DIGRAPH_ABBREV + PENALTY_FUZZY,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 3. In-syllable typo correction edges (adjacent transposition & QWERTY neighbor substitution).
+        if config.enable_typo_correction {
+            for len in 2..=max_len {
+                let slice = &input[pos..pos + len];
+                let sb = slice.as_bytes();
+
+                // 3a. Adjacent transposition inside syllable (e.g. `hoa` -> `hao`, `gno` -> `gon` -> `gong`).
+                for k in 0..len - 1 {
+                    if sb[k] == sb[k + 1] {
+                        continue;
+                    }
+                    let mut buf = sb.to_vec();
+                    buf.swap(k, k + 1);
+                    if let Ok(swapped) = std::str::from_utf8(&buf) {
+                        if let Some(valid) = lookup_valid_syllable(swapped) {
+                            insert_best_token(
+                                &mut by_pos[pos],
+                                SyllableToken {
+                                    start: pos,
+                                    end: pos + len,
+                                    syllable: valid,
+                                    is_abbrev: false,
+                                    penalty: PENALTY_TRANSPOSE,
+                                },
+                            );
+                        } else if config.fuzzy.missing_trailing_g && swapped.ends_with('n') {
+                            let mut with_g = String::with_capacity(len + 1);
+                            with_g.push_str(swapped);
+                            with_g.push('g');
+                            if let Some(g_syl) = lookup_valid_syllable(&with_g) {
+                                insert_best_token(
+                                    &mut by_pos[pos],
+                                    SyllableToken {
+                                        start: pos,
+                                        end: pos + len,
+                                        syllable: g_syl,
+                                        is_abbrev: false,
+                                        penalty: PENALTY_TRANSPOSE_MISSING_G,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // 3b. Single-character QWERTY adjacent-key replacement (e.g. `hap` -> `hao`, `no` -> `ni`, `mi` -> `ni`).
+                for k in 0..len {
+                    let orig = sb[k];
+                    for &neighbor in qwerty_neighbors(orig) {
+                        let mut buf = sb.to_vec();
+                        buf[k] = neighbor;
+                        if let Ok(cand) = std::str::from_utf8(&buf) {
+                            if let Some(valid) = lookup_valid_syllable(cand) {
+                                insert_best_token(
+                                    &mut by_pos[pos],
+                                    SyllableToken {
+                                        start: pos,
+                                        end: pos + len,
+                                        syllable: valid,
+                                        is_abbrev: false,
+                                        penalty: PENALTY_QWERTY,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Keep the top-ranked tokens per position to bound branching factor.
+        by_pos[pos].sort_by(|a, b| {
+            b.penalty
+                .cmp(&a.penalty)
+                .then_with(|| (b.end - b.start).cmp(&(a.end - a.start)))
+                .then_with(|| a.syllable.cmp(b.syllable))
+        });
+        if by_pos[pos].len() > MAX_TOKENS_PER_POS {
+            by_pos[pos].truncate(MAX_TOKENS_PER_POS);
+        }
+    }
+
+    by_pos
+}
+
+fn build_word_lattice(
+    dict: &DictView<'_>,
+    habits: Option<&HabitStore>,
+    tokens_by_pos: &[Vec<SyllableToken>],
+    n: usize,
+    now_secs: u64,
+) -> Vec<Vec<WordEdge>> {
+    let mut edges_by_pos: Vec<Vec<WordEdge>> = vec![Vec::new(); n];
+    let mut chain: Vec<&SyllableToken> = Vec::with_capacity(MAX_WORD_SYLLABLES);
+    let mut initials = String::with_capacity(MAX_WORD_SYLLABLES);
+
+    for start in 0..n {
+        let mut best_for_span: HashMap<(usize, String), WordEdge> = HashMap::new();
+        expand_word_chains(
+            dict,
+            habits,
+            tokens_by_pos,
+            start,
+            &mut chain,
+            &mut initials,
+            now_secs,
+            &mut best_for_span,
+        );
+        let mut list: Vec<WordEdge> = best_for_span.into_values().collect();
+        list.sort_by(|a, b| b.edge_score.cmp(&a.edge_score));
+        edges_by_pos[start] = list;
+    }
+
+    edges_by_pos
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_word_chains<'a>(
+    dict: &DictView<'_>,
+    habits: Option<&HabitStore>,
+    tokens_by_pos: &'a [Vec<SyllableToken>],
+    cur_pos: usize,
+    chain: &mut Vec<&'a SyllableToken>,
+    initials: &mut String,
+    now_secs: u64,
+    best_for_span: &mut HashMap<(usize, String), WordEdge>,
+) {
+    if cur_pos >= tokens_by_pos.len() || chain.len() >= MAX_WORD_SYLLABLES {
+        return;
+    }
+
+    for tok in &tokens_by_pos[cur_pos] {
+        let Some(first_ch) = tok.syllable.chars().next() else {
+            continue;
+        };
+        initials.push(first_ch);
+
+        // Prune early using O(log I) binary search on the `.ddict` initials index (and learned words).
+        let has_dict_prefix = dict.has_initials_prefix(initials);
+        let has_habit_prefix = habits.is_some_and(|h| h.has_learned_initials_prefix(initials));
+        if !has_dict_prefix && !has_habit_prefix {
+            initials.pop();
+            continue;
+        }
+
+        chain.push(tok);
+        emit_matching_words(
+            dict,
+            habits,
+            tok.end,
+            chain,
+            initials,
+            now_secs,
+            best_for_span,
+        );
+
+        if chain.len() < MAX_WORD_SYLLABLES && tok.end < tokens_by_pos.len() {
+            expand_word_chains(
+                dict,
+                habits,
+                tokens_by_pos,
+                tok.end,
+                chain,
+                initials,
+                now_secs,
+                best_for_span,
+            );
+        }
+
+        chain.pop();
+        initials.pop();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_matching_words(
+    dict: &DictView<'_>,
+    habits: Option<&HabitStore>,
+    end: usize,
+    chain: &[&SyllableToken],
+    initials: &str,
+    now_secs: u64,
+    best_for_span: &mut HashMap<(usize, String), WordEdge>,
+) {
+    let k = chain.len();
+    let all_full = chain.iter().all(|t| !t.is_abbrev);
+    let token_penalty: i32 = chain.iter().map(|t| t.penalty).sum();
+    let raw_spans: Vec<(usize, usize)> = chain.iter().map(|t| (t.start, t.end)).collect();
+
+    let mut score_and_insert = |word: &str, syllables: &str, freq: i32| {
+        let compact_key: String = syllables.split_whitespace().collect();
+        if habits.is_some_and(|h| h.is_suppressed(&compact_key, word)) {
+            return;
+        }
+        let habit_boost = habits
+            .map(|h| h.unigram_boost(&compact_key, word, now_secs))
+            .unwrap_or(0);
+
+        let freq_unit = (freq.clamp(1, 1200)) / 2;
+        let edge_score = (freq_unit - SYLLABLE_BASE_COST) * (k as i32)
+            - WORD_BOUNDARY_COST
+            + token_penalty
+            + habit_boost;
+
+        let key = (end, word.to_owned());
+        let replace = match best_for_span.get(&key) {
+            Some(existing) => edge_score > existing.edge_score,
+            None => true,
+        };
+        if replace {
+            best_for_span.insert(
+                key,
+                WordEdge {
+                    end,
+                    word: word.to_owned(),
+                    syllables: syllables.to_owned(),
+                    compact_key,
+                    raw_spans: raw_spans.clone(),
+                    edge_score,
+                },
+            );
+        }
+    };
+
+    if all_full {
+        let compact: String = chain.iter().map(|t| t.syllable).collect();
+        let entries = dict.lookup_exact(&compact);
+        for e in entries.into_iter().take(MAX_ENTRIES_PER_EDGE) {
+            if syllables_match_chain(e.syllables, chain) {
+                score_and_insert(e.word, e.syllables, e.freq);
+            }
+        }
+        if let Some(h) = habits {
+            for lw in h.lookup_learned_exact(&compact) {
+                if syllables_match_chain(&lw.syllables, chain) {
+                    score_and_insert(&lw.word, &lw.syllables, lw.freq);
+                }
+            }
+        }
+    } else {
+        let entries = dict.lookup_initials(initials);
+        let mut matched = 0usize;
+        for e in entries {
+            if syllables_match_chain(e.syllables, chain) {
+                score_and_insert(e.word, e.syllables, e.freq);
+                matched += 1;
+                if matched >= MAX_ENTRIES_PER_EDGE {
+                    break;
+                }
+            }
+        }
+        if let Some(h) = habits {
+            for lw in h.lookup_learned_initials(initials) {
+                if syllables_match_chain(&lw.syllables, chain) {
+                    score_and_insert(&lw.word, &lw.syllables, lw.freq);
+                }
+            }
+        }
+    }
+}
+
+fn syllables_match_chain(syllables: &str, chain: &[&SyllableToken]) -> bool {
+    let mut iter = syllables.split_whitespace();
+    for tok in chain {
+        let Some(syl) = iter.next() else {
+            return false;
+        };
+        if tok.is_abbrev {
+            if !syl.starts_with(tok.syllable) {
+                return false;
+            }
+        } else if syl != tok.syllable {
+            return false;
+        }
+    }
+    iter.next().is_none()
+}
+
+fn prune_beam(beam: &mut Vec<BeamState>, width: usize) {
+    if beam.len() <= 1 {
+        return;
+    }
+    beam.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.text.cmp(&b.text)));
+    let mut deduped: Vec<BeamState> = Vec::with_capacity(beam.len().min(width));
+    for state in beam.drain(..) {
+        if !deduped.iter().any(|existing| existing.text == state.text) {
+            deduped.push(state);
+            if deduped.len() >= width {
+                break;
+            }
+        }
+    }
+    *beam = deduped;
+}
+
+fn merge_candidates(
+    target: &mut HashMap<(String, usize), DecodedCandidate>,
+    incoming: Vec<DecodedCandidate>,
+) {
+    for cand in incoming {
+        let key = (cand.text.clone(), cand.matched_len);
+        let replace = match target.get(&key) {
+            Some(existing) => cand.score > existing.score,
+            None => true,
+        };
+        if replace {
+            target.insert(key, cand);
+        }
+    }
+}
+
+fn insert_best_token(list: &mut Vec<SyllableToken>, tok: SyllableToken) {
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|t| t.end == tok.end && t.syllable == tok.syllable && t.is_abbrev == tok.is_abbrev)
+    {
+        if tok.penalty > existing.penalty {
+            existing.penalty = tok.penalty;
+        }
+    } else {
+        list.push(tok);
+    }
+}
+
+fn format_raw_spans(input: &str, spans: &[(usize, usize)], canonical: &[String]) -> String {
+    if spans.is_empty() {
+        return canonical.join("'");
+    }
+    let mut parts = Vec::with_capacity(spans.len());
+    for &(s, e) in spans {
+        if s < e && e <= input.len() {
+            parts.push(&input[s..e]);
+        }
+    }
+    if parts.is_empty() {
+        canonical.join("'")
+    } else {
+        parts.join("'")
+    }
+}
+
+fn collapse_repeated_ascii(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(input.len());
+    let mut prev: Option<u8> = None;
+    let mut changed = false;
+    for b in input.bytes() {
+        if prev == Some(b) {
+            changed = true;
+            continue;
+        }
+        out.push(b as char);
+        prev = Some(b);
+    }
+    if changed {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn starts_with_plausible_syllable(s: &str) -> bool {
+    let max_len = s.len().min(6);
+    for len in (1..=max_len).rev() {
+        if is_valid_syllable(&s[..len]) {
+            return true;
+        }
+    }
+    if s.len() >= 3 && s.as_bytes()[2] == b'n' {
+        let mut with_g = String::from(&s[..3]);
+        with_g.push('g');
+        if is_valid_syllable(&with_g) {
+            return true;
+        }
+    }
+    false
+}
+
+fn valid_single_initial(b: u8) -> Option<&'static str> {
+    match b {
+        b'b' => Some("b"),
+        b'p' => Some("p"),
+        b'm' => Some("m"),
+        b'f' => Some("f"),
+        b'd' => Some("d"),
+        b't' => Some("t"),
+        b'n' => Some("n"),
+        b'l' => Some("l"),
+        b'g' => Some("g"),
+        b'k' => Some("k"),
+        b'h' => Some("h"),
+        b'j' => Some("j"),
+        b'q' => Some("q"),
+        b'x' => Some("x"),
+        b'r' => Some("r"),
+        b'z' => Some("z"),
+        b'c' => Some("c"),
+        b's' => Some("s"),
+        b'y' => Some("y"),
+        b'w' => Some("w"),
+        _ => None,
+    }
+}
+
+fn valid_digraph_initial(s: &str) -> Option<&'static str> {
+    match s {
+        "zh" => Some("zh"),
+        "ch" => Some("ch"),
+        "sh" => Some("sh"),
+        _ => None,
+    }
+}
+
+/// Expands a valid syllable into all enabled fuzzy-pinyin equivalents (excluding itself).
+fn expand_fuzzy_syllable(syl: &'static str, fuzzy: FuzzyConfig) -> Vec<&'static str> {
+    let mut stage1 = vec![syl.to_owned()];
+
+    // Initial fuzzy rules: z/zh, c/ch, s/sh, l/n.
+    if fuzzy.z_zh {
+        if let Some(rest) = syl.strip_prefix("zh") {
+            stage1.push(format!("z{rest}"));
+        } else if let Some(rest) = syl.strip_prefix('z') {
+            stage1.push(format!("zh{rest}"));
+        }
+    }
+    if fuzzy.c_ch {
+        if let Some(rest) = syl.strip_prefix("ch") {
+            stage1.push(format!("c{rest}"));
+        } else if let Some(rest) = syl.strip_prefix('c') {
+            stage1.push(format!("ch{rest}"));
+        }
+    }
+    if fuzzy.s_sh {
+        if let Some(rest) = syl.strip_prefix("sh") {
+            stage1.push(format!("s{rest}"));
+        } else if let Some(rest) = syl.strip_prefix('s') {
+            stage1.push(format!("sh{rest}"));
+        }
+    }
+    if fuzzy.l_n {
+        if let Some(rest) = syl.strip_prefix('l') {
+            stage1.push(format!("n{rest}"));
+        } else if let Some(rest) = syl.strip_prefix('n') {
+            stage1.push(format!("l{rest}"));
+        }
+    }
+
+    // Final fuzzy rules: in/ing, en/eng, an/ang (applied over stage1 so initial+final fuzzy compose).
+    let mut stage2 = stage1.clone();
+    for s in &stage1 {
+        if fuzzy.in_ing {
+            if let Some(stem) = s.strip_suffix("ing") {
+                stage2.push(format!("{stem}in"));
+            } else if let Some(stem) = s.strip_suffix("in") {
+                stage2.push(format!("{stem}ing"));
+            }
+        }
+        if fuzzy.en_eng {
+            if let Some(stem) = s.strip_suffix("eng") {
+                stage2.push(format!("{stem}en"));
+            } else if let Some(stem) = s.strip_suffix("en") {
+                stage2.push(format!("{stem}eng"));
+            }
+        }
+        if fuzzy.an_ang {
+            if let Some(stem) = s.strip_suffix("ang") {
+                stage2.push(format!("{stem}an"));
+            } else if let Some(stem) = s.strip_suffix("an") {
+                stage2.push(format!("{stem}ang"));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for cand in stage2 {
+        if cand == syl {
+            continue;
+        }
+        if let Some(valid) = lookup_valid_syllable(&cand) {
+            if !out.contains(&valid) {
+                out.push(valid);
+            }
+        }
+    }
+    out
+}
+
+/// Standard US QWERTY keyboard adjacency map for soft typo correction.
+fn qwerty_neighbors(b: u8) -> &'static [u8] {
+    match b {
+        b'q' => b"wa",
+        b'w' => b"qeas",
+        b'e' => b"wrsd",
+        b'r' => b"etdf",
+        b't' => b"ryfg",
+        b'y' => b"tugh",
+        b'u' => b"yihj",
+        b'i' => b"uojk",
+        b'o' => b"ipkl",
+        b'p' => b"ol",
+        b'a' => b"qwsz",
+        b's' => b"qweadzx",
+        b'd' => b"wersfxc",
+        b'f' => b"ertdgcv",
+        b'g' => b"rtyfhvb",
+        b'h' => b"tyugjbn",
+        b'j' => b"yuihknm",
+        b'k' => b"uiojlm",
+        b'l' => b"iopk",
+        b'z' => b"asx",
+        b'x' => b"zsdc",
+        b'c' => b"xdfv",
+        b'v' => b"cfgb",
+        b'b' => b"vghn",
+        b'n' => b"bhjm",
+        b'm' => b"njk",
+        _ => b"",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dict_format::CompiledDict;
+
+    fn starter_dict() -> CompiledDict {
+        CompiledDict::from_starter()
+    }
+
+    #[test]
+    fn full_and_mixed_initialism_decode_in_unified_lattice() {
+        let dict = starter_dict();
+        let view = dict.view();
+        let cfg = DecoderConfig::default();
+
+        let nihao = LatticeDecoder::decode(&view, None, None, "nihao", 1_000, &cfg);
+        assert_eq!(nihao.candidates[0].text, "你好");
+        assert_eq!(nihao.formatted_preedit, "ni'hao");
+
+        let nh = LatticeDecoder::decode(&view, None, None, "nh", 1_000, &cfg);
+        assert_eq!(nh.candidates[0].text, "你好");
+
+        let nhao = LatticeDecoder::decode(&view, None, None, "nhao", 1_000, &cfg);
+        assert_eq!(nhao.candidates[0].text, "你好");
+
+        let jiuzd = LatticeDecoder::decode(&view, None, None, "jiuzd", 1_000, &cfg);
+        assert_eq!(jiuzd.candidates[0].text, "就知道");
+
+        let yxlm = LatticeDecoder::decode(&view, None, None, "yxlm", 1_000, &cfg);
+        assert_eq!(yxlm.candidates[0].text, "英雄联盟");
+
+        // Mixed missing-g + initials: `zhonjy` -> `zhong` + `j*` + `y*`
+        let zhonjy = LatticeDecoder::decode(&view, None, None, "zhonjy", 1_000, &cfg);
+        assert!(
+            zhonjy
+                .candidates
+                .iter()
+                .take(3)
+                .any(|c| c.text == "中间页" || c.text == "中教育"),
+            "unexpected zhonjy candidates: {:?}",
+            zhonjy.candidates
+        );
+    }
+
+    #[test]
+    fn typo_correction_handles_transposition_qwerty_and_duplicate_collapse() {
+        let dict = starter_dict();
+        let view = dict.view();
+        let cfg = DecoderConfig::default();
+
+        // Adjacent transposition: `nihoa` -> `你好`, `gno` -> `工`/`公`
+        let nihoa = LatticeDecoder::decode(&view, None, None, "nihoa", 1_000, &cfg);
+        assert_eq!(nihoa.candidates[0].text, "你好");
+
+        let gno = LatticeDecoder::decode(&view, None, None, "gno", 1_000, &cfg);
+        assert!(
+            gno.candidates.iter().take(3).any(|c| c.text == "工" || c.text == "公"),
+            "unexpected gno candidates: {:?}",
+            gno.candidates
+        );
+
+        // Duplicate letter collapse: `nihhaoo` -> `你好`
+        let dup = LatticeDecoder::decode(&view, None, None, "nihhaoo", 1_000, &cfg);
+        assert_eq!(dup.candidates[0].text, "你好");
+
+        // QWERTY adjacent-key substitution: `nihap` (`p`->`o`), `nohao` (`o`->`i`) -> `你好`
+        let qwerty1 = LatticeDecoder::decode(&view, None, None, "nihap", 1_000, &cfg);
+        assert_eq!(qwerty1.candidates[0].text, "你好");
+        let qwerty2 = LatticeDecoder::decode(&view, None, None, "nohao", 1_000, &cfg);
+        assert_eq!(qwerty2.candidates[0].text, "你好");
+    }
+
+    #[test]
+    fn fuzzy_pinyin_and_missing_trailing_g_work() {
+        let dict = starter_dict();
+        let view = dict.view();
+
+        let fuzzy_cfg = DecoderConfig {
+            scheme: PinyinScheme::FullPinyin,
+            fuzzy: FuzzyConfig::all(),
+            enable_typo_correction: true,
+            max_candidates: 7,
+        };
+
+        // z/zh, c/ch, s/sh, l/n, in/ing, en/eng, an/ang
+        assert_eq!(
+            LatticeDecoder::decode(&view, None, None, "zongwen", 1_000, &fuzzy_cfg).candidates[0]
+                .text,
+            "中文"
+        );
+        assert_eq!(
+            LatticeDecoder::decode(&view, None, None, "cengxu", 1_000, &fuzzy_cfg).candidates[0]
+                .text,
+            "程序"
+        );
+        assert_eq!(
+            LatticeDecoder::decode(&view, None, None, "surufa", 1_000, &fuzzy_cfg).candidates[0]
+                .text,
+            "输入法"
+        );
+        assert_eq!(
+            LatticeDecoder::decode(&view, None, None, "lihao", 1_000, &fuzzy_cfg).candidates[0]
+                .text,
+            "你好"
+        );
+        assert_eq!(
+            LatticeDecoder::decode(&view, None, None, "yinwen", 1_000, &fuzzy_cfg).candidates[0]
+                .text,
+            "英文"
+        );
+        assert_eq!(
+            LatticeDecoder::decode(&view, None, None, "penyou", 1_000, &fuzzy_cfg).candidates[0]
+                .text,
+            "朋友"
+        );
+        assert_eq!(
+            LatticeDecoder::decode(&view, None, None, "fanan", 1_000, &fuzzy_cfg).candidates[0]
+                .text,
+            "方案"
+        );
+
+        // Missing trailing 'g': `zhon` -> `中`, `wanji` -> both `玩机` and `忘记`
+        let default_cfg = DecoderConfig::default();
+        let zhon = LatticeDecoder::decode(&view, None, None, "zhon", 1_000, &default_cfg);
+        assert_eq!(zhon.candidates[0].text, "中");
+
+        let wanji = LatticeDecoder::decode(&view, None, None, "wanji", 1_000, &default_cfg);
+        assert!(wanji.candidates.iter().take(4).any(|c| c.text == "玩机"));
+        assert!(wanji.candidates.iter().take(4).any(|c| c.text == "忘记"));
+    }
+
+    #[test]
+    fn three_shuangpin_schemes_decode_words_through_unified_lattice() {
+        let dict = starter_dict();
+        let view = dict.view();
+
+        let xh = DecoderConfig {
+            scheme: PinyinScheme::Xiaohe,
+            ..DecoderConfig::default()
+        };
+        assert_eq!(
+            LatticeDecoder::decode(&view, None, None, "nihc", 1_000, &xh).candidates[0].text,
+            "你好"
+        );
+        assert_eq!(
+            LatticeDecoder::decode(&view, None, None, "ulpb", 1_000, &xh).candidates[0].text,
+            "双拼"
+        );
+
+        let zrm = DecoderConfig {
+            scheme: PinyinScheme::Ziranma,
+            ..DecoderConfig::default()
+        };
+        assert_eq!(
+            LatticeDecoder::decode(&view, None, None, "nihk", 1_000, &zrm).candidates[0].text,
+            "你好"
+        );
+        assert_eq!(
+            LatticeDecoder::decode(&view, None, None, "udpn", 1_000, &zrm).candidates[0].text,
+            "双拼"
+        );
+
+        let ms = DecoderConfig {
+            scheme: PinyinScheme::Microsoft,
+            ..DecoderConfig::default()
+        };
+        assert_eq!(
+            LatticeDecoder::decode(&view, None, None, "p;mu", 1_000, &ms).candidates[0].text,
+            "屏幕"
+        );
+        assert_eq!(
+            LatticeDecoder::decode(&view, None, None, "wzrr", 1_000, &ms).candidates[0].text,
+            "微软"
+        );
+    }
+
+    #[test]
+    fn habit_store_boost_suppression_and_bigram_influence_decoder_ranking() {
+        let dict = starter_dict();
+        let view = dict.view();
+        let cfg = DecoderConfig::default();
+        let mut habits = HabitStore::in_memory();
+
+        // Repeatedly selecting `拟好` promotes it above `你好`.
+        for t in 0..4 {
+            habits.record_commit_at("nihao", "ni hao", "拟好", None, 1_000 + t);
+        }
+        let boosted = LatticeDecoder::decode(&view, Some(&habits), None, "nihao", 1_010, &cfg);
+        assert_eq!(boosted.candidates[0].text, "拟好");
+
+        // `demote_or_delete` suppresses `拟好` so `你好` immediately returns to #1.
+        habits.demote_or_delete("nihao", "拟好");
+        let after_del = LatticeDecoder::decode(&view, Some(&habits), None, "nihao", 1_020, &cfg);
+        assert_eq!(after_del.candidates[0].text, "你好");
+        assert!(!after_del.candidates.iter().any(|c| c.text == "拟好"));
+
+        // Bigram context promotes `视角` over `世界` when preceded by `游戏`.
+        for t in 0..4 {
+            habits.record_commit_at("shijie", "shi jie", "视角", Some("游戏"), 2_000 + t);
+        }
+        let with_ctx = LatticeDecoder::decode(&view, Some(&habits), Some("游戏"), "shijie", 2_010, &cfg);
+        assert_eq!(with_ctx.candidates[0].text, "视角");
+    }
+}
