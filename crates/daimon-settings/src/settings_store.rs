@@ -7,7 +7,7 @@
 //! lowercase hexadecimal ciphertext in `api_key_dpapi_hex`; plaintext keys are
 //! zeroized immediately after encryption and are never echoed to UI or stdout.
 
-use daimon_engine::PinyinScheme;
+use daimon_engine::{PinyinScheme, SpecialFontStyle};
 use daimon_ipc::protocol::{DaemonStats, InputMode};
 use std::ffi::c_void;
 use std::fmt;
@@ -38,6 +38,8 @@ pub struct SettingsConfig {
     pub fuzzy_pinyin: bool,
     pub enable_typo_correction: bool,
     pub mixed_english: bool,
+    pub chinese_punctuation: bool,
+    pub special_font: SpecialFontStyle,
     pub default_mode: InputMode,
     pub theme: String,
     pub candidate_layout: String,
@@ -66,6 +68,8 @@ impl Default for SettingsConfig {
             fuzzy_pinyin: false,
             enable_typo_correction: true,
             mixed_english: true,
+            chinese_punctuation: true,
+            special_font: SpecialFontStyle::Normal,
             default_mode: InputMode::Chinese,
             theme: "crimson_obsidian".to_owned(),
             candidate_layout: "horizontal".to_owned(),
@@ -167,6 +171,14 @@ impl SettingsConfig {
                     if let Some(b) = parse_bool(&val) {
                         cfg.mixed_english = b;
                     }
+                }
+                "chinese_punctuation" => {
+                    if let Some(b) = parse_bool(&val) {
+                        cfg.chinese_punctuation = b;
+                    }
+                }
+                "special_font" => {
+                    cfg.special_font = SpecialFontStyle::from_id(&val);
                 }
                 "default_mode" => {
                     if let Some(mode) = parse_input_mode(&val) {
@@ -283,6 +295,8 @@ impl SettingsConfig {
              fuzzy_pinyin = {}\n\
              enable_typo_correction = {}\n\
              mixed_english = {}\n\
+             chinese_punctuation = {}\n\
+             special_font = \"{}\"\n\
              default_mode = \"{}\"\n\
              theme = \"{}\"\n\
              candidate_layout = \"{}\"\n\
@@ -306,6 +320,8 @@ impl SettingsConfig {
             self.fuzzy_pinyin,
             self.enable_typo_correction,
             self.mixed_english,
+            self.chinese_punctuation,
+            self.special_font.id(),
             format_input_mode(self.default_mode),
             escape_toml_string(&self.theme),
             escape_toml_string(&self.candidate_layout),
@@ -827,6 +843,8 @@ mod tests {
             fuzzy_pinyin: true,
             enable_typo_correction: false,
             mixed_english: false,
+            chinese_punctuation: false,
+            special_font: SpecialFontStyle::Script,
             default_mode: InputMode::English,
             theme: "aurelia_gold".to_owned(),
             candidate_layout: "vertical".to_owned(),
@@ -918,6 +936,8 @@ mod tests {
             fuzzy_pinyin: true,
             enable_typo_correction: true,
             mixed_english: true,
+            chinese_punctuation: true,
+            special_font: SpecialFontStyle::Normal,
             default_mode: InputMode::Chinese,
             theme: "crimson_obsidian".to_owned(),
             candidate_layout: "horizontal".to_owned(),

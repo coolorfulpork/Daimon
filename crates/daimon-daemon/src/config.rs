@@ -2,7 +2,7 @@
 //! Zero-dependency `config.toml` persistence, data directory resolution, atomic
 //! file replacement, and sanitized diagnostic logging for `daimon-daemon`.
 
-use daimon_engine::{EngineConfig, PinyinScheme};
+use daimon_engine::{EngineConfig, PinyinScheme, SpecialFontStyle};
 use daimon_ipc::protocol::InputMode;
 use std::fs::{self, File};
 use std::io::Write;
@@ -28,6 +28,8 @@ pub struct DaemonConfig {
     pub fuzzy_pinyin: bool,
     pub enable_typo_correction: bool,
     pub mixed_english: bool,
+    pub chinese_punctuation: bool,
+    pub special_font: SpecialFontStyle,
     pub default_mode: InputMode,
     pub game_shield: bool,
     pub theme: String,
@@ -56,6 +58,8 @@ impl Default for DaemonConfig {
             fuzzy_pinyin: false,
             enable_typo_correction: true,
             mixed_english: true,
+            chinese_punctuation: true,
+            special_font: SpecialFontStyle::Normal,
             default_mode: InputMode::Chinese,
             game_shield: true,
             theme: "crimson_obsidian".to_owned(),
@@ -127,6 +131,14 @@ impl DaemonConfig {
                     if let Some(b) = parse_bool(&val) {
                         cfg.mixed_english = b;
                     }
+                }
+                "chinese_punctuation" => {
+                    if let Some(b) = parse_bool(&val) {
+                        cfg.chinese_punctuation = b;
+                    }
+                }
+                "special_font" => {
+                    cfg.special_font = SpecialFontStyle::from_id(&val);
                 }
                 "default_mode" => {
                     if let Some(mode) = parse_input_mode(&val) {
@@ -243,6 +255,8 @@ impl DaemonConfig {
              fuzzy_pinyin = {}\n\
              enable_typo_correction = {}\n\
              mixed_english = {}\n\
+             chinese_punctuation = {}\n\
+             special_font = \"{}\"\n\
              default_mode = \"{}\"\n\
              game_shield = {}\n\
              theme = \"{}\"\n\
@@ -266,6 +280,8 @@ impl DaemonConfig {
             self.fuzzy_pinyin,
             self.enable_typo_correction,
             self.mixed_english,
+            self.chinese_punctuation,
+            self.special_font.id(),
             format_input_mode(self.default_mode),
             self.game_shield,
             escape_toml_string(&self.theme),
@@ -302,6 +318,8 @@ impl DaemonConfig {
         engine_cfg.fuzzy_pinyin = self.fuzzy_pinyin;
         engine_cfg.enable_typo_correction = self.enable_typo_correction;
         engine_cfg.mixed_english = self.mixed_english;
+        engine_cfg.chinese_punctuation = self.chinese_punctuation;
+        engine_cfg.special_font = self.special_font;
         engine_cfg.max_candidates = self.page_size.clamp(5, 9) as usize;
         engine_cfg
     }
@@ -550,6 +568,8 @@ mod tests {
             fuzzy_pinyin: true,
             enable_typo_correction: false,
             mixed_english: false,
+            chinese_punctuation: false,
+            special_font: SpecialFontStyle::Gothic,
             default_mode: InputMode::English,
             game_shield: false,
             theme: "aurelia_gold".to_owned(),
@@ -636,6 +656,8 @@ mod tests {
             fuzzy_pinyin: true,
             enable_typo_correction: true,
             mixed_english: true,
+            chinese_punctuation: true,
+            special_font: SpecialFontStyle::Normal,
             default_mode: InputMode::Chinese,
             game_shield: true,
             theme: "lunar_frost".to_owned(),

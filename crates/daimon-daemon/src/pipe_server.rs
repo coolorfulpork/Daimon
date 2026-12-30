@@ -452,6 +452,8 @@ fn handle_client(
                     ));
                     session.set_typo_correction(ecfg.enable_typo_correction);
                     session.set_mixed_english(ecfg.mixed_english);
+                    session.set_chinese_punctuation(ecfg.chinese_punctuation);
+                    session.set_special_font(ecfg.special_font);
                     session.set_page_size(ecfg.max_candidates);
                     synced_config_gen = cur_cfg_gen;
                 }
@@ -482,6 +484,8 @@ fn handle_client(
                     ));
                     session.set_typo_correction(ecfg.enable_typo_correction);
                     session.set_mixed_english(ecfg.mixed_english);
+                    session.set_chinese_punctuation(ecfg.chinese_punctuation);
+                    session.set_special_font(ecfg.special_font);
                     session.set_page_size(ecfg.max_candidates);
                     synced_config_gen = cur_cfg_gen;
                 }

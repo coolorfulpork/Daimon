@@ -260,6 +260,25 @@ impl InputSession {
         }
     }
 
+    pub fn chinese_punctuation(&self) -> bool {
+        self.decoder_config.chinese_punctuation
+    }
+
+    pub fn set_chinese_punctuation(&mut self, enabled: bool) {
+        self.decoder_config.chinese_punctuation = enabled;
+    }
+
+    pub fn special_font(&self) -> crate::symbols_fonts::SpecialFontStyle {
+        self.decoder_config.special_font
+    }
+
+    pub fn set_special_font(&mut self, style: crate::symbols_fonts::SpecialFontStyle) {
+        self.decoder_config.special_font = style;
+        if !self.preedit.is_empty() {
+            self.refresh_candidates(true, HabitStore::now_secs());
+        }
+    }
+
     pub fn set_page_size(&mut self, page_size: usize) {
         let clamped = page_size.clamp(5, 9);
         self.page_size = clamped;
@@ -387,6 +406,9 @@ impl InputSession {
         if !self.preedit.is_empty() && event.virtual_key == VK_DELETE && ctrl_held && !alt_held {
             return true;
         }
+        if event.virtual_key == VK_OEM_PERIOD && ctrl_held && !alt_held && !shift_held {
+            return true;
+        }
         if ctrl_held || alt_held {
             return false;
         }
@@ -401,19 +423,43 @@ impl InputSession {
             if !shift_held && (0x30..=0x39).contains(&event.virtual_key) {
                 return false;
             }
-            if self.last_committed_digit
+            if self.decoder_config.chinese_punctuation
+                && self.last_committed_digit
                 && ((!shift_held && event.virtual_key == VK_OEM_PERIOD)
                     || (shift_held && event.virtual_key == VK_OEM_1))
             {
                 return true;
             }
-            if is_chinese_punctuation_vk(event.virtual_key, shift_held) {
+            if self.decoder_config.chinese_punctuation
+                && is_chinese_punctuation_vk(event.virtual_key, shift_held)
+            {
+                return true;
+            }
+            if !shift_held && event.virtual_key == VK_OEM_2 {
                 return true;
             }
             if shift_held {
                 return false;
             }
             return (0x41..=0x5A).contains(&event.virtual_key);
+        }
+
+        // Active `/` symbol & special-font palette
+        if self.preedit.starts_with('/') {
+            if shift_held && event.virtual_key == VK_OEM_MINUS && self.is_slash_font_mode() {
+                return true;
+            }
+            if !shift_held && event.virtual_key == VK_OEM_7 && self.is_slash_font_mode() {
+                return true;
+            }
+            return match event.virtual_key {
+                0x41..=0x5A | VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_BACK | VK_DELETE
+                | VK_ESCAPE | VK_RETURN | VK_SPACE | VK_UP | VK_DOWN | VK_OEM_MINUS | VK_PRIOR
+                | VK_OEM_PLUS | VK_NEXT => true,
+                0x31..=0x39 if !shift_held => true,
+                0x30..=0x39 if !shift_held && self.is_slash_font_mode() => true,
+                _ => false,
+            };
         }
 
         // Active composition
@@ -562,6 +608,12 @@ impl InputSession {
             return self.consumed(None);
         }
 
+        // Ctrl+. toggles full-width Chinese punctuation <-> half-width English punctuation.
+        if event.virtual_key == VK_OEM_PERIOD && ctrl_held && !alt_held && !shift_held {
+            self.decoder_config.chinese_punctuation = !self.decoder_config.chinese_punctuation;
+            return self.consumed(None);
+        }
+
         // Other Ctrl/Alt chords always pass through (e.g. Ctrl+C, Ctrl+V, Alt+Tab).
         if ctrl_held || alt_held {
             self.last_committed_digit = false;
@@ -611,7 +663,7 @@ impl InputSession {
         }
 
         // Smart half-width '.' or ':' immediately following a digit (e.g. `1.5`, `12:30`).
-        if self.last_committed_digit {
+        if self.decoder_config.chinese_punctuation && self.last_committed_digit {
             if !shift_held && event.virtual_key == VK_OEM_PERIOD {
                 self.last_committed_digit = false;
                 return self.consumed(Some(".".to_owned()));
@@ -623,14 +675,27 @@ impl InputSession {
         }
 
         // Chinese punctuation mapping (including Shift+[ -> 「 and Shift+] -> 」).
-        if let Some(punct) = self.map_chinese_punctuation(event.virtual_key, shift_held) {
+        if self.decoder_config.chinese_punctuation {
+            if let Some(punct) = self.map_chinese_punctuation(event.virtual_key, shift_held) {
+                self.last_committed_digit = false;
+                self.last_committed_word = None;
+                if let Ok(mut h) = self.habits.lock() {
+                    h.break_composition_chain();
+                    h.clear_retraction_window();
+                }
+                return self.consumed(Some(punct.to_owned()));
+            }
+        }
+
+        // Unshifted `/` opens the inline symbols & special fonts palette.
+        if !shift_held && event.virtual_key == VK_OEM_2 {
             self.last_committed_digit = false;
-            self.last_committed_word = None;
             if let Ok(mut h) = self.habits.lock() {
-                h.break_composition_chain();
                 h.clear_retraction_window();
             }
-            return self.consumed(Some(punct.to_owned()));
+            self.insert_preedit_char('/');
+            self.refresh_candidates(true, now_secs);
+            return self.consumed(None);
         }
 
         // Shift + A..Z passes through when preedit is empty (preserves normal Shift+A chord behavior
@@ -656,12 +721,148 @@ impl InputSession {
         self.passthrough()
     }
 
+    fn is_slash_font_mode(&self) -> bool {
+        let Some(rest) = self.preedit.strip_prefix('/') else {
+            return false;
+        };
+        if rest.is_empty() {
+            return false;
+        }
+        let first = rest.as_bytes()[0].to_ascii_lowercase();
+        (first == b'f' || first == b'z')
+            && !rest.eq_ignore_ascii_case("fh")
+            && !rest.eq_ignore_ascii_case("fuhao")
+    }
+
+    fn handle_slash_key(&mut self, event: KeyEvent, shift_held: bool, now_secs: u64) -> IpcResponse {
+        if shift_held && event.virtual_key == VK_OEM_MINUS && self.is_slash_font_mode() {
+            self.insert_preedit_char('_');
+            self.refresh_candidates(true, now_secs);
+            return self.consumed(None);
+        }
+        if !shift_held && event.virtual_key == VK_OEM_7 && self.is_slash_font_mode() {
+            self.insert_preedit_char('\'');
+            self.refresh_candidates(true, now_secs);
+            return self.consumed(None);
+        }
+        match event.virtual_key {
+            0x41..=0x5A => {
+                let ch = if shift_held {
+                    event.virtual_key as u8 as char
+                } else {
+                    (event.virtual_key as u8 + 32) as char
+                };
+                self.insert_preedit_char(ch);
+                self.refresh_candidates(true, now_secs);
+                self.consumed(None)
+            }
+            VK_LEFT => {
+                if self.caret_pos > 1 {
+                    self.caret_pos -= 1;
+                }
+                self.consumed(None)
+            }
+            VK_RIGHT => {
+                let max_pos = self.preedit.chars().count();
+                if self.caret_pos < max_pos {
+                    self.caret_pos += 1;
+                }
+                self.consumed(None)
+            }
+            VK_HOME => {
+                self.caret_pos = 1.min(self.preedit.chars().count());
+                self.consumed(None)
+            }
+            VK_END => {
+                self.caret_pos = self.preedit.chars().count();
+                self.consumed(None)
+            }
+            VK_BACK => {
+                self.remove_char_before_caret();
+                if self.preedit.is_empty() {
+                    self.clear_composition();
+                } else {
+                    self.refresh_candidates(true, now_secs);
+                }
+                self.consumed(None)
+            }
+            VK_DELETE => {
+                self.remove_char_at_caret();
+                if self.preedit.is_empty() {
+                    self.clear_composition();
+                } else {
+                    self.refresh_candidates(true, now_secs);
+                }
+                self.consumed(None)
+            }
+            VK_ESCAPE => {
+                self.clear_composition();
+                self.consumed(None)
+            }
+            VK_RETURN => {
+                let raw = std::mem::take(&mut self.preedit);
+                self.clear_composition();
+                self.last_committed_word = None;
+                let text = if raw == "/" {
+                    raw
+                } else {
+                    let body = raw.strip_prefix('/').unwrap_or(&raw);
+                    crate::symbols_fonts::transform_special_font(body, self.decoder_config.special_font)
+                };
+                self.consumed(Some(text))
+            }
+            VK_SPACE => {
+                let commit = self.commit_candidate_at(self.selected_on_page, now_secs);
+                self.consumed(commit)
+            }
+            0x31..=0x39 if !shift_held => {
+                let idx = (event.virtual_key - 0x31) as usize;
+                let has_item = self.page_index * self.page_size + idx < self.candidates.len();
+                if idx < self.page_size && has_item {
+                    let commit = self.commit_candidate_at(idx, now_secs);
+                    self.consumed(commit)
+                } else if self.is_slash_font_mode() {
+                    self.insert_preedit_char(event.virtual_key as u8 as char);
+                    self.refresh_candidates(true, now_secs);
+                    self.consumed(None)
+                } else {
+                    self.consumed(None)
+                }
+            }
+            0x30 if !shift_held && self.is_slash_font_mode() => {
+                self.insert_preedit_char('0');
+                self.refresh_candidates(true, now_secs);
+                self.consumed(None)
+            }
+            VK_UP => {
+                self.move_selection(-1);
+                self.consumed(None)
+            }
+            VK_DOWN => {
+                self.move_selection(1);
+                self.consumed(None)
+            }
+            VK_OEM_MINUS | VK_PRIOR => {
+                self.change_page(-1);
+                self.consumed(None)
+            }
+            VK_OEM_PLUS | VK_NEXT => {
+                self.change_page(1);
+                self.consumed(None)
+            }
+            _ => self.passthrough(),
+        }
+    }
+
     fn handle_composing_key(
         &mut self,
         event: KeyEvent,
         shift_held: bool,
         now_secs: u64,
     ) -> IpcResponse {
+        if self.preedit.starts_with('/') {
+            return self.handle_slash_key(event, shift_held, now_secs);
+        }
         let url_mode = is_url_or_email(&self.preedit);
 
         // When preedit resembles a URL or email, Space/Enter commits raw ASCII verbatim
@@ -815,7 +1016,17 @@ impl InputSession {
                 }
                 self.clear_composition();
                 self.last_committed_word = None;
-                self.consumed(Some(raw))
+                let committed = if self.decoder_config.special_font
+                    != crate::symbols_fonts::SpecialFontStyle::Normal
+                {
+                    crate::symbols_fonts::transform_special_font(
+                        &raw,
+                        self.decoder_config.special_font,
+                    )
+                } else {
+                    raw
+                };
+                self.consumed(Some(committed))
             }
             VK_SPACE => {
                 let commit = self.commit_candidate_at(self.selected_on_page, now_secs);
@@ -1038,6 +1249,26 @@ impl InputSession {
             return;
         }
 
+        if self.preedit.starts_with('/') {
+            let result = crate::symbols_fonts::decode_slash_command(&self.preedit);
+            self.formatted_preedit = result.formatted_preedit;
+            self.candidates = result.candidates;
+            if reset_selection {
+                self.page_index = 0;
+                self.selected_on_page = 0;
+            } else {
+                let max_page = self.total_pages().saturating_sub(1);
+                self.page_index = self.page_index.min(max_page);
+                let page_len = self.current_page_len();
+                self.selected_on_page = if page_len == 0 {
+                    0
+                } else {
+                    self.selected_on_page.min(page_len - 1)
+                };
+            }
+            return;
+        }
+
         if is_url_or_email(&self.preedit) {
             self.formatted_preedit = self.preedit.clone();
             self.candidates = vec![DecodedCandidate {
@@ -1116,9 +1347,10 @@ impl InputSession {
     fn commit_candidate_at(&mut self, index_on_page: usize, now_secs: u64) -> Option<String> {
         let global_idx = self.page_index * self.page_size + index_on_page;
         if let Some(m) = self.candidates.get(global_idx).cloned() {
+            let is_slash = self.preedit.starts_with('/');
             let consume_len = m.matched_len.min(self.preedit.len());
             let is_recommendation = m.comment.as_deref() == Some("荐");
-            if !self.is_password {
+            if !self.is_password && !is_slash {
                 if is_recommendation {
                     if !m.syllables.is_empty() && !m.compact_key.is_empty() {
                         if let Ok(mut h) = self.habits.lock() {
@@ -2634,5 +2866,76 @@ mod tests {
         );
         desktop.reset();
         assert_eq!(desktop.mode(), InputMode::Chinese);
+    }
+
+    #[test]
+    fn slash_symbols_special_fonts_and_ctrl_dot_punctuation_toggle() {
+        let lex = Arc::new(Lexicon::starter());
+        let mut session = InputSession::new(lex, InputMode::Chinese);
+
+        // Unshifted '/' starts symbol palette and Space commits literal '/'.
+        let slash_ev = key_down(VK_OEM_2);
+        assert!(session.would_consume_key(slash_ev));
+        let _ = session.handle_key(slash_ev);
+        assert_eq!(
+            session.handle_key(key_down(VK_SPACE)),
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("/".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+
+        // `/bd` lists Chinese punctuation and '1' commits '，'.
+        let _ = session.handle_key(key_down(VK_OEM_2));
+        for ch in [b'B', b'D'] {
+            let ev = key_down(ch as u16);
+            assert!(session.would_consume_key(ev));
+            let _ = session.handle_key(ev);
+        }
+        assert_eq!(
+            session.handle_key(key_down(0x31)),
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("，".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+
+        // `/fdaimon` lists Gothic Daimon #1.
+        let _ = session.handle_key(key_down(VK_OEM_2));
+        let _ = session.handle_key(key_down(b'F' as u16));
+        let _ = session.handle_key(key_down_mod(b'D' as u16, modifiers::SHIFT));
+        for ch in [b'A', b'I', b'M', b'O', b'N'] {
+            let ev = key_down(ch as u16);
+            assert!(session.would_consume_key(ev));
+            let _ = session.handle_key(ev);
+        }
+        assert_eq!(
+            session.handle_key(key_down(0x31)),
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("𝕯𝖆𝖎𝖒𝖔𝖓".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+
+        // Ctrl+. toggles Chinese punctuation off -> comma/period pass through.
+        let ctrl_dot = key_down_mod(VK_OEM_PERIOD, modifiers::CTRL);
+        assert!(session.would_consume_key(ctrl_dot));
+        assert!(session.chinese_punctuation());
+        let resp = session.handle_key(ctrl_dot);
+        match resp {
+            IpcResponse::StateUpdate { consume, .. } => assert!(consume),
+            _ => panic!("expected StateUpdate"),
+        }
+        assert!(!session.chinese_punctuation());
+        assert!(!session.would_consume_key(key_down(VK_OEM_COMMA)));
+        let _ = session.handle_key(ctrl_dot);
+        assert!(session.chinese_punctuation());
+        assert!(session.would_consume_key(key_down(VK_OEM_COMMA)));
     }
 }

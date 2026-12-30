@@ -18,21 +18,24 @@ use crate::ipc_client::{fetch_daemon_stats, send_reload_config, send_test_ai_con
 use crate::panel_gfx::{apply_window_shape, PanelGfx};
 use crate::panel_icons::{draw_icon, IconId};
 use crate::panel_math::{
-    approach, ease_rise, ease_spring, pixel_bounds, saturate, PanelProjection, RectF,
-    RoundedBounds, SliderTransition, WindowShape, DEFAULT_BLUR_RADIUS, DESIGN_HEIGHT, DESIGN_WIDTH,
-    SECTION_COUNT,
+    approach, ease_rise, ease_spring, pixel_bounds, rubber_band, saturate, step_spring,
+    PanelProjection, RectF, RoundedBounds, SliderTransition, Spring1D, WindowShape,
+    DEFAULT_BLUR_RADIUS, DESIGN_HEIGHT, DESIGN_WIDTH, SECTION_COUNT,
 };
 use crate::panel_theme::{fade, with_alpha, PanelTheme, UiSkin};
 use crate::panel_widgets::{
     draw_candidate_preview, draw_crimson_glass_vial, draw_crystal_border, draw_glass_button,
-    draw_glass_sheen, draw_glass_slider, draw_kbd, draw_pill_button, draw_ripple,
-    draw_spring_switch, draw_text, draw_text_centered, draw_text_spaced, fill_round_rect,
-    fill_round_rect_vgrad, kbd_size, stroke_round_rect, top_inner_highlight, D2dField,
+    draw_glass_sheen, draw_glass_slider, draw_kbd, draw_liquid_glass_button, draw_pill_button,
+    draw_ripple, draw_spring_switch, draw_text, draw_text_centered, draw_text_spaced,
+    fill_round_rect, fill_round_rect_vgrad, kbd_size, stroke_round_rect, top_inner_highlight,
+    D2dField,
 };
 use crate::settings_store::{atomic_write, zeroize_string, SettingsConfig};
+use crate::upgrade_modal::{open_https_release_url, UpdateNotice, UpgradeModalState};
 use crate::window_blur::WindowBlur;
-use daimon_engine::PinyinScheme;
+use daimon_engine::{PinyinScheme, SpecialFontStyle};
 use daimon_ipc::protocol::{DaemonStats, InputMode};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -348,17 +351,30 @@ impl Default for ToggleAnim {
 
 #[derive(Clone, Copy)]
 struct SliderAnim {
-    tr: SliderTransition,
+    val: Spring1D,
+    press: Spring1D,
+    stretch: f32,
     pop: f32,
 }
 
 impl Default for SliderAnim {
     fn default() -> Self {
         Self {
-            tr: SliderTransition::new(0.0),
+            val: Spring1D::new(0.0),
+            press: Spring1D::new(0.0),
+            stretch: 0.0,
             pop: 0.0,
         }
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ButtonAnim {
+    hover_x: Spring1D,
+    hover_y: Spring1D,
+    press: Spring1D,
+    pull_x: Spring1D,
+    pull_y: Spring1D,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -368,6 +384,7 @@ enum ToggleKey {
     MixedEnglish,
     FuzzyPinyin,
     TypoCorrection,
+    ChinesePunctuation,
     BlurEnabled,
     TopHighlight,
     ColorRefract,
@@ -397,12 +414,13 @@ enum SliderKey {
 }
 
 impl ToggleKey {
-    const ALL: [ToggleKey; 17] = [
+    const ALL: [ToggleKey; 18] = [
         ToggleKey::OfflineOnly,
         ToggleKey::DefaultChinese,
         ToggleKey::MixedEnglish,
         ToggleKey::FuzzyPinyin,
         ToggleKey::TypoCorrection,
+        ToggleKey::ChinesePunctuation,
         ToggleKey::BlurEnabled,
         ToggleKey::TopHighlight,
         ToggleKey::ColorRefract,
@@ -457,6 +475,7 @@ enum HitAction {
     Toggle(ToggleKey),
     Slider(SliderKey, f32, f32, f32, f32, f32), // (key, vmin, vmax, step, x0, x1)
     SetScheme(PinyinScheme),
+    SetSpecialFont(SpecialFontStyle),
     SetLayout(&'static str),
     SetSmoothness(u8),
     SetSkin(UiSkin),
@@ -467,6 +486,8 @@ enum HitAction {
     TestAi,
     SaveAi,
     ClearApiKey,
+    OpenUpgradeModal,
+    LiquidBtn(u64, Box<HitAction>),
     ScrollThumb(f32, f32, f32), // (track_top, travel, limit)
 }
 
@@ -541,6 +562,7 @@ struct PanelApp {
 
     dev_confirm_open: bool,
     dev_confirm_anim: f32,
+    upgrade_modal: UpgradeModalState,
 
     light_pos: (f32, f32),
     light_alpha: f32,
@@ -548,8 +570,10 @@ struct PanelApp {
     scroll: [f32; SECTION_COUNT],
     scroll_target: [f32; SECTION_COUNT],
 
-    toggle_anims: [ToggleAnim; 17],
+    toggle_anims: [ToggleAnim; 18],
     slider_anims: [SliderAnim; 10],
+    btn_anims: HashMap<u64, ButtonAnim>,
+    pressed_btn: Option<(u64, (f32, f32), HitAction, RectF)>,
     row_hover: [f32; 16],
     ripples: [Ripple; 8],
     dict_sources: Vec<DictSourceEntry>,
@@ -618,6 +642,7 @@ impl PanelApp {
             ToggleKey::MixedEnglish => self.config.mixed_english,
             ToggleKey::FuzzyPinyin => self.config.fuzzy_pinyin,
             ToggleKey::TypoCorrection => self.config.enable_typo_correction,
+            ToggleKey::ChinesePunctuation => self.config.chinese_punctuation,
             ToggleKey::BlurEnabled => self.prefs.blur_enabled,
             ToggleKey::TopHighlight => self.prefs.top_highlight,
             ToggleKey::ColorRefract => self.prefs.color_refract,
@@ -645,6 +670,7 @@ impl PanelApp {
             ToggleKey::MixedEnglish => { self.config.mixed_english = val; save_cfg = true; }
             ToggleKey::FuzzyPinyin => { self.config.fuzzy_pinyin = val; save_cfg = true; }
             ToggleKey::TypoCorrection => { self.config.enable_typo_correction = val; save_cfg = true; }
+            ToggleKey::ChinesePunctuation => { self.config.chinese_punctuation = val; save_cfg = true; }
             ToggleKey::BlurEnabled => { self.prefs.blur_enabled = val; save_prefs = true; }
             ToggleKey::TopHighlight => { self.prefs.top_highlight = val; save_prefs = true; }
             ToggleKey::ColorRefract => { self.prefs.color_refract = val; save_prefs = true; }
@@ -748,7 +774,9 @@ impl PanelApp {
             self.toggle_anims[i].anim = if on { 1.0 } else { 0.0 };
         }
         for (i, &key) in SliderKey::ALL.iter().enumerate() {
-            self.slider_anims[i].tr.snap(self.get_slider(key));
+            self.slider_anims[i].val.snap(self.get_slider(key));
+            self.slider_anims[i].press.snap(0.0);
+            self.slider_anims[i].stretch = 0.0;
         }
     }
 
@@ -1141,6 +1169,17 @@ impl PanelApp {
             return;
         }
 
+        if self.upgrade_modal.open {
+            if vk == 0x1B {
+                self.upgrade_modal.notice.dismiss(&self.data_dir);
+                self.upgrade_modal.close();
+            } else if vk == 0x0D {
+                let url = self.upgrade_modal.notice.download_url.clone();
+                let _ = open_https_release_url(&url);
+            }
+            return;
+        }
+
         if self.dev_confirm_open {
             match vk {
                 0x1B => {
@@ -1192,6 +1231,17 @@ impl PanelApp {
         } else {
             (x, y)
         };
+        if self.upgrade_modal.open {
+            if self.upgrade_modal.hits.primary_btn.contains(mapped.0, mapped.1) {
+                self.upgrade_modal.primary_pressed = true;
+            } else if self.upgrade_modal.hits.secondary_btn.contains(mapped.0, mapped.1)
+                || !self.upgrade_modal.hits.card.contains(mapped.0, mapped.1)
+            {
+                self.upgrade_modal.notice.dismiss(&self.data_dir);
+                self.upgrade_modal.close();
+            }
+            return;
+        }
         let panel_hit = self
             .hits
             .iter()
@@ -1205,6 +1255,13 @@ impl PanelApp {
                         self.execute_action(hit.action, hit.rect, mapped);
                     }
                     _ => {}
+                }
+                return;
+            }
+            if let HitAction::LiquidBtn(id, inner) = hit.action {
+                self.pressed_btn = Some((id, mapped, *inner, hit.rect));
+                unsafe {
+                    SetCapture(self.hwnd);
                 }
                 return;
             }
@@ -1304,6 +1361,18 @@ impl PanelApp {
             HitAction::SetScheme(sc) => {
                 self.config.scheme = sc;
                 self.save_config_and_reload(&format!("已切换输入方案：{}", scheme_display_name(sc)));
+            }
+            HitAction::SetSpecialFont(sf) => {
+                self.config.special_font = sf;
+                self.save_config_and_reload(&format!("已切换特殊字体：{}", sf.display_name_for(false)));
+            }
+            HitAction::OpenUpgradeModal => {
+                let notice = UpdateNotice::load_pending(&self.data_dir)
+                    .unwrap_or_else(UpdateNotice::reserved_preview);
+                self.upgrade_modal.open_with(notice);
+            }
+            HitAction::LiquidBtn(_, inner) => {
+                self.execute_action(*inner, rect, pt);
             }
             HitAction::SetLayout(lay) => {
                 self.config.candidate_layout = lay.to_owned();
@@ -1420,6 +1489,39 @@ impl PanelApp {
 
     fn handle_mouse_up(&mut self) {
         self.mouse_down = false;
+        if self.upgrade_modal.open && self.upgrade_modal.primary_pressed {
+            self.upgrade_modal.primary_pressed = false;
+            let mapped = if self.shape.tilted() {
+                self.shape.map(self.mouse_pos, true)
+            } else {
+                self.mouse_pos
+            };
+            if self.upgrade_modal.hits.primary_btn.contains(mapped.0, mapped.1) {
+                let url = self.upgrade_modal.notice.download_url.clone();
+                let _ = open_https_release_url(&url);
+            }
+        }
+        if let Some((_, _, action, rect)) = self.pressed_btn.take() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            let mapped = if self.shape.tilted() {
+                self.shape.map(self.mouse_pos, true)
+            } else {
+                self.mouse_pos
+            };
+            let expand = 24.0;
+            let hit_r = RectF::new(
+                rect.x - expand,
+                rect.y - expand,
+                rect.w + expand * 2.0,
+                rect.h + expand * 2.0,
+            );
+            if hit_r.contains(mapped.0, mapped.1) {
+                self.execute_action(action, rect, mapped);
+            }
+            return;
+        }
         if self.active_drag.is_some() || self.scroll_drag.is_some() {
             self.active_drag = None;
             self.scroll_drag = None;
@@ -1568,7 +1670,8 @@ impl PanelApp {
         let can_tilt = self.prefs.tilt_enabled
             && !self.prefs.reduce_motion
             && self.prefs.tilt_strength > 0.0
-            && !self.dev_confirm_open;
+            && !self.dev_confirm_open
+            && !self.upgrade_modal.open;
         let half_w = (shape.panel.right - shape.panel.left) as f32 * 0.5;
         let half_h = (shape.panel.bottom - shape.panel.top) as f32 * 0.5;
         if !can_tilt || half_w < 1.0 || half_h < 1.0 {
@@ -1655,6 +1758,16 @@ impl PanelApp {
         } else {
             modal_target
         };
+
+        let mapped_for_modal = if shape.tilted() {
+            shape.map(self.mouse_pos, true)
+        } else {
+            self.mouse_pos
+        };
+        if self.upgrade_modal.is_visible() {
+            self.upgrade_modal.update_hover(mapped_for_modal);
+            self.upgrade_modal.step(dt, mapped_for_modal, animate);
+        }
 
         let noise_bmp = if self.prefs.film_grain {
             self.gfx.noise_bitmap()
@@ -2095,6 +2208,113 @@ impl PanelApp {
         if self.dev_confirm_anim > 0.01 {
             self.draw_dev_confirm_modal(p_rect, radius, s, ga * self.dev_confirm_anim, mapped_mouse);
         }
+
+        // Reserved Leibox glass-badge upgrade modal overlay
+        if self.upgrade_modal.is_visible() {
+            let fmt_ut = self.gfx.font(0, 18.5 * s, true, false).unwrap();
+            let fmt_ub = self.gfx.font(0, 12.2 * s, false, false).unwrap();
+            let fmt_ubtn = self.gfx.font(0, 12.8 * s, true, false).unwrap();
+            self.upgrade_modal.draw(
+                &self.gfx.d2d_factory,
+                &self.gfx.d2d_ctx,
+                &self.gfx.dwrite,
+                &fmt_ut,
+                &fmt_ub,
+                &fmt_ubtn,
+                p_rect,
+                radius,
+                s,
+                ga,
+                &self.theme,
+                self.prefs.ui_lang.is_en(),
+                mapped_mouse,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_liquid_button(
+        &mut self,
+        id: u64,
+        r: RectF,
+        label: &str,
+        primary: bool,
+        action: HitAction,
+        s: f32,
+        ga: f32,
+        dt: f32,
+        mouse: (f32, f32),
+    ) {
+        let fmt_sm = self.gfx.font(0, 11.2 * s, primary, false).unwrap();
+        let animate = self.animations_enabled();
+        let hovered = r.contains(mouse.0, mouse.1);
+        let pressed_info = self
+            .pressed_btn
+            .as_ref()
+            .filter(|(pid, _, _, _)| *pid == id)
+            .map(|(_, start, _, _)| *start);
+        let pressed = pressed_info.is_some();
+
+        let (target_px, target_py) = if let Some(start) = pressed_info {
+            (
+                rubber_band(mouse.0 - start.0, 6.0 * s),
+                rubber_band(mouse.1 - start.1, 6.0 * s),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let target_hx = if pressed { 1.04 } else if hovered { 1.032 } else { 1.0 };
+        let target_hy = if pressed { 0.96 } else if hovered { 1.038 } else { 1.0 };
+        let target_p = if pressed { 1.0 } else { 0.0 };
+
+        let anim = self.btn_anims.entry(id).or_insert(ButtonAnim {
+            hover_x: Spring1D::new(1.0),
+            hover_y: Spring1D::new(1.0),
+            press: Spring1D::new(0.0),
+            pull_x: Spring1D::new(0.0),
+            pull_y: Spring1D::new(0.0),
+        });
+        if animate {
+            step_spring(&mut anim.hover_x, target_hx, 17.0, 0.42, dt);
+            step_spring(&mut anim.hover_y, target_hy, 12.0, 0.34, dt);
+            step_spring(&mut anim.press, target_p, 16.0, 0.60, dt);
+            step_spring(&mut anim.pull_x, target_px, 28.0, 0.68, dt);
+            step_spring(&mut anim.pull_y, target_py, 28.0, 0.68, dt);
+        } else {
+            anim.hover_x.snap(target_hx);
+            anim.hover_y.snap(target_hy);
+            anim.press.snap(target_p);
+            anim.pull_x.snap(target_px);
+            anim.pull_y.snap(target_py);
+        }
+
+        let pull_stretch_x = (anim.pull_x.x.abs() / (r.w.max(24.0))) * 0.24;
+        let pull_stretch_y = (anim.pull_y.x.abs() / (r.h.max(18.0))) * 0.20;
+        let sx = anim.hover_x.x + pull_stretch_x - pull_stretch_y * 0.35;
+        let sy = anim.hover_y.x + pull_stretch_y - pull_stretch_x * 0.35;
+        let pull_xy = (anim.pull_x.x, anim.pull_y.x);
+
+        draw_liquid_glass_button(
+            &self.gfx.d2d_factory,
+            &self.gfx.d2d_ctx,
+            &self.gfx.dwrite,
+            &fmt_sm,
+            r,
+            label,
+            primary,
+            hovered,
+            pressed,
+            (sx, sy),
+            pull_xy,
+            mouse,
+            &self.theme,
+            ga,
+        );
+        self.hits.push(HitItem {
+            rect: r,
+            action: HitAction::LiquidBtn(id, Box::new(action)),
+            hand: true,
+        });
     }
 
     fn draw_top_nav_bar(&mut self, bar: RectF, s: f32, ga: f32, dt: f32, mouse: (f32, f32)) {
@@ -2507,15 +2727,39 @@ impl PanelApp {
         draw_text_centered(ctx, &self.gfx.dwrite, &fmt_mono_sm, &clock, cr, fade(self.theme.ink, ga));
         right -= cw + 8.0 * s;
 
-        // Version chip
+        // Version chip (clickable -> opens reserved Leibox glass-badge upgrade modal)
         let ver = concat!("v", env!("CARGO_PKG_VERSION"));
         let (vw, vh) = self.gfx.measure_text(&fmt_mono_sm, ver);
         let cw = vw + 16.0 * s;
         let ch = vh + 8.0 * s;
         let cr = RectF::new(right - cw, meta_cy - ch * 0.5, cw, ch);
-        fill_round_rect(ctx, cr, 7.0 * s, fade(self.theme.chip_bg, ga));
-        stroke_round_rect(ctx, cr, 7.0 * s, fade(self.theme.hair, ga), 1.0);
-        draw_text_centered(ctx, &self.gfx.dwrite, &fmt_mono_sm, ver, cr, fade(self.theme.ink2, ga));
+        let ver_hov = cr.contains(mapped_mouse.0, mapped_mouse.1);
+        fill_round_rect(
+            ctx,
+            cr,
+            7.0 * s,
+            fade(if ver_hov { self.theme.accent_soft } else { self.theme.chip_bg }, ga),
+        );
+        stroke_round_rect(
+            ctx,
+            cr,
+            7.0 * s,
+            fade(if ver_hov { self.theme.accent_rim } else { self.theme.hair }, ga),
+            1.0,
+        );
+        draw_text_centered(
+            ctx,
+            &self.gfx.dwrite,
+            &fmt_mono_sm,
+            ver,
+            cr,
+            fade(if ver_hov { self.theme.accent_ink } else { self.theme.ink2 }, ga),
+        );
+        self.hits.push(HitItem {
+            rect: cr,
+            action: HitAction::OpenUpgradeModal,
+            hand: true,
+        });
 
         // Divider hairline omitted here; drawn neatly beneath integrated top nav bar.
         let _ = right;
@@ -2599,7 +2843,7 @@ impl PanelApp {
         let row_h = 56.0 * s;
         match self.section {
             0 => 228.0 * s + 4.0 * row_h + 18.0 * s,
-            1 => 10.0 * row_h + 32.0 * s,
+            1 => 13.0 * row_h + 44.0 * s,
             2 => 126.0 * s + 8.0 * row_h + 28.0 * s,
             3 => 9.0 * row_h + 24.0 * s,
             4 => {
@@ -2608,7 +2852,7 @@ impl PanelApp {
                 108.0 * s + 52.0 * s + src_h + cust_h + 44.0 * s
             }
             5 => 590.0 * s,
-            _ => 7.0 * row_h + 24.0 * s,
+            _ => 9.0 * row_h + 28.0 * s,
         }
     }
 
@@ -2794,21 +3038,33 @@ impl PanelApp {
     ) {
         let (r, ra) = self.draw_row_shell(x, y, w, h, ri, name, desc, s, ga, dt, now, mouse);
         let ctrl_w = (300.0 * s).min((w - 190.0 * s).max(150.0 * s));
-        let ctrl_r = RectF::new(x + w - ctrl_w, r.y + (h - 26.0 * s) * 0.5, ctrl_w, 26.0 * s);
+        let ctrl_r = RectF::new(x + w - ctrl_w, r.y + (h - 32.0 * s) * 0.5, ctrl_w, 32.0 * s);
         let val = self.get_slider(key);
         let animate = self.animations_enabled();
+        let act = self.active_drag.map(|d| d.key == key).unwrap_or(false);
         let sa = &mut self.slider_anims[slider_idx(key)];
         if sa.pop > 0.0 {
             sa.pop = (sa.pop - dt / 0.38).max(0.0);
         }
-        let shown = sa.tr.sample(val, now, animate);
+        let range = (vmax - vmin).max(1e-5);
+        if animate {
+            step_spring(&mut sa.val, val, 30.0, 1.0, dt);
+            let target_st = ((sa.val.v / range) * 0.022).clamp(-0.06, 0.06);
+            sa.stretch += (target_st - sa.stretch) * (1.0 - (-18.0 * dt).exp());
+            step_spring(&mut sa.press, if act { 1.0 } else { 0.0 }, 16.0, 0.60, dt);
+        } else {
+            sa.val.snap(val);
+            sa.press.snap(if act { 1.0 } else { 0.0 });
+            sa.stretch = 0.0;
+        }
+        let shown = sa.val.x;
         let hv = ctrl_r.contains(mouse.0, mouse.1);
-        let act = self.active_drag.map(|d| d.key == key).unwrap_or(false);
         if hv {
             self.hover_slider = Some(key);
         }
         let fmt_mono = self.gfx.font(2, 11.2 * s, false, false).unwrap();
         draw_glass_slider(
+            &self.gfx.d2d_factory,
             &self.gfx.d2d_ctx,
             &self.gfx.dwrite,
             &fmt_mono,
@@ -2818,6 +3074,8 @@ impl PanelApp {
             vmin,
             vmax,
             shown,
+            sa.press.x,
+            sa.stretch,
             label,
             sa.pop,
             hv,
@@ -2825,7 +3083,7 @@ impl PanelApp {
             ga * ra,
         );
         let x0 = ctrl_r.x;
-        let x1 = (ctrl_r.x + ctrl_r.w - 66.0 * s - 14.0 * s).max(x0 + 40.0 * s);
+        let x1 = (ctrl_r.x + ctrl_r.w - 68.0 * s - 14.0 * s).max(x0 + 48.0 * s);
         self.hits.push(HitItem {
             rect: ctrl_r,
             action: HitAction::Slider(key, vmin, vmax, step, x0, x1),
@@ -2878,6 +3136,8 @@ impl PanelApp {
         draw_crimson_glass_vial(
             &self.gfx.d2d_factory,
             ctx,
+            &self.gfx.dwrite,
+            &fmt_xs,
             vial_r,
             fill_ratio,
             self.vial_start.elapsed().as_secs_f32(),
@@ -2886,14 +3146,15 @@ impl PanelApp {
             ga,
         );
 
-        let info_x = vial_r.x + vial_r.w + 20.0 * s;
+        let info_x = vial_r.x + vial_r.w + 22.0 * s;
+        let info_w = (hero_l.x + hero_l.w - info_x - 18.0 * s).max(120.0 * s);
 
-        draw_text(ctx, &self.gfx.dwrite, &fmt_sec, tr(en, "常驻内存", "Resident RAM"), (info_x, hero_l.y + 26.0 * s), 180.0 * s, 18.0 * s, fade(self.theme.ink2, ga));
+        draw_text(ctx, &self.gfx.dwrite, &fmt_sec, tr(en, "常驻内存", "Resident RAM"), (info_x, hero_l.y + 22.0 * s), info_w, 18.0 * s, fade(self.theme.ink2, ga));
         let num = if online { format!("{mem_mb:.1} MB") } else { "-- MB".to_owned() };
-        draw_text(ctx, &self.gfx.dwrite, &fmt_hero, &num, (info_x, hero_l.y + 48.0 * s), 220.0 * s, 42.0 * s, fade(self.theme.ink, ga));
+        draw_text(ctx, &self.gfx.dwrite, &fmt_hero, &num, (info_x, hero_l.y + 44.0 * s), info_w, 42.0 * s, fade(self.theme.ink, ga));
 
         let mem_ok = !online || mem_mb <= 35.0;
-        let br = RectF::new(info_x, hero_l.y + 98.0 * s, if en { 142.0 } else { 126.0 } * s, 22.0 * s);
+        let br = RectF::new(info_x, hero_l.y + 92.0 * s, if en { 142.0 } else { 126.0 } * s, 22.0 * s);
         fill_round_rect(ctx, br, 11.0 * s, fade(if online && mem_ok { self.theme.success_bg } else { self.theme.danger_bg }, ga));
         draw_text_centered(
             ctx,
@@ -2909,13 +3170,49 @@ impl PanelApp {
             br,
             fade(if online && mem_ok { self.theme.success } else { self.theme.danger }, ga),
         );
+
+        // Graduated live memory budget gauge bar (0..50 MB with 35 MB gold pin at 70%)
+        let bar_y = hero_l.y + 124.0 * s;
+        let bar_h = 7.0 * s;
+        let gauge_r = RectF::new(info_x, bar_y, info_w, bar_h);
+        fill_round_rect(ctx, gauge_r, bar_h * 0.5, fade(self.theme.track, ga * 1.15));
+        if online {
+            let pct = (mem_mb as f32 / 50.0).clamp(0.04, 1.0);
+            let fw = (gauge_r.w * pct).max(bar_h);
+            let fill_g = RectF::new(gauge_r.x, gauge_r.y, fw, bar_h);
+            fill_round_rect_vgrad(
+                ctx,
+                fill_g,
+                bar_h * 0.5,
+                fade(if mem_ok { self.theme.success } else { self.theme.accent_a }, ga),
+                fade(if mem_ok { self.theme.accent_a } else { self.theme.accent_b }, ga * 0.90),
+            );
+        }
+        let pin_x = gauge_r.x + gauge_r.w * 0.70;
+        let pin_col = if self.theme.night {
+            fade(self.theme.gold, ga * 0.95)
+        } else {
+            windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { r: 0.541, g: 0.361, b: 0.078, a: 0.95 * ga }
+        };
+        if let Ok(pbr) = unsafe { ctx.CreateSolidColorBrush(&pin_col, None) } {
+            unsafe {
+                ctx.DrawLine(
+                    D2D_POINT_2F { x: pin_x, y: gauge_r.y - 2.5 * s },
+                    D2D_POINT_2F { x: pin_x, y: gauge_r.y + gauge_r.h + 2.5 * s },
+                    &pbr,
+                    1.5,
+                    None,
+                );
+            }
+        }
+
         draw_text(
             ctx,
             &self.gfx.dwrite,
             &fmt_sm,
             &format!("{}  {lat_us} us", tr(en, "击键延迟", "Key Latency")),
-            (info_x, hero_l.y + 134.0 * s),
-            200.0 * s,
+            (info_x, hero_l.y + 144.0 * s),
+            info_w,
             18.0 * s,
             fade(self.theme.ink2, ga),
         );
@@ -2924,8 +3221,8 @@ impl PanelApp {
             &self.gfx.dwrite,
             &fmt_xs,
             tr(en, "OS mmap 零拷贝 · 仅开面板监测", "OS mmap zero-copy · Polled while open"),
-            (info_x, hero_l.y + 158.0 * s),
-            220.0 * s,
+            (info_x, hero_l.y + 168.0 * s),
+            info_w,
             16.0 * s,
             fade(self.theme.ink3, ga),
         );
@@ -3007,11 +3304,8 @@ impl PanelApp {
             mouse,
         );
         let sb = RectF::new(x + w - 114.0 * s, r0.y + (row_h - 30.0 * s) * 0.5, 114.0 * s, 30.0 * s);
-        draw_glass_button(
-            &self.gfx.d2d_factory,
-            &self.gfx.d2d_ctx,
-            &self.gfx.dwrite,
-            &fmt_sm,
+        self.paint_liquid_button(
+            101,
             sb,
             if self.sync_running {
                 tr(en, "同步中...", "Syncing...")
@@ -3019,11 +3313,12 @@ impl PanelApp {
                 tr(en, "同步词库", "Sync Now")
             },
             false,
-            sb.contains(mouse.0, mouse.1),
-            &self.theme,
+            HitAction::SyncDict,
+            s,
             ga * ra0,
+            dt,
+            mouse,
         );
-        self.hits.push(HitItem { rect: sb, action: HitAction::SyncDict, hand: true });
         ry += row_h;
 
         let preset = find_preset(&self.config.ai_provider);
@@ -3212,6 +3507,73 @@ impl PanelApp {
         self.draw_toggle_row(x, y, w, row_h, 8, tr(en, "模糊音", "Fuzzy Pinyin"), "z/zh · c/ch · s/sh · l/n", ToggleKey::FuzzyPinyin, s, ga, dt, now, mouse);
         y += row_h;
         self.draw_toggle_row(x, y, w, row_h, 9, tr(en, "拼音纠错", "Typo Correction"), tr(en, "邻键容错 · 换位 · 漏 g", "Adjacent-key tolerance · swap · missing g"), ToggleKey::TypoCorrection, s, ga, dt, now, mouse);
+        y += row_h;
+        self.draw_toggle_row(
+            x,
+            y,
+            w,
+            row_h,
+            10,
+            tr(en, "中文标点", "Chinese Punctuation"),
+            tr(en, "中文模式下输出全角标点 · Ctrl+. 快捷切换 · /bd 符号", "Full-width CN punctuation · Ctrl+. toggle · /bd symbols"),
+            ToggleKey::ChinesePunctuation,
+            s,
+            ga,
+            dt,
+            now,
+            mouse,
+        );
+        y += row_h;
+
+        let (rsf, rasf) = self.draw_row_shell(
+            x,
+            y,
+            w,
+            row_h * 1.48,
+            11,
+            tr(en, "特殊字体", "Special Font Style"),
+            tr(en, "切换英文输出字体风格 · /f+词 临时输入花体", "Transform ASCII output style · /f<text> inline picker"),
+            s,
+            ga,
+            dt,
+            now,
+            mouse,
+        );
+        let f_cols = 5usize;
+        let f_pw = 72.0 * s;
+        let f_gap = 6.0 * s;
+        let fx0 = x + w - f_cols as f32 * f_pw - (f_cols - 1) as f32 * f_gap;
+        for (i, st) in SpecialFontStyle::ALL.into_iter().enumerate() {
+            let row = i / f_cols;
+            let col = i % f_cols;
+            let pr = RectF::new(
+                fx0 + col as f32 * (f_pw + f_gap),
+                rsf.y + 12.0 * s + row as f32 * 30.0 * s,
+                f_pw,
+                25.0 * s,
+            );
+            let lbl = if st == SpecialFontStyle::Normal {
+                st.display_name_for(en).to_owned()
+            } else {
+                format!("{} {}", st.display_name_for(en), st.sample_glyph())
+            };
+            draw_pill_button(
+                &self.gfx.d2d_ctx,
+                &self.gfx.dwrite,
+                &fmt_sm,
+                pr,
+                &lbl,
+                self.config.special_font == st,
+                pr.contains(mouse.0, mouse.1),
+                &self.theme,
+                ga * rasf,
+            );
+            self.hits.push(HitItem {
+                rect: pr,
+                action: HitAction::SetSpecialFont(st),
+                hand: true,
+            });
+        }
     }
 
     // ------------------------------------------------------------------ 2 外观 / Appearance
@@ -3378,11 +3740,8 @@ impl PanelApp {
 
         let sb = RectF::new(x, y, 168.0 * s, 34.0 * s);
         let ib = RectF::new(x + 180.0 * s, y, 160.0 * s, 34.0 * s);
-        draw_glass_button(
-            &self.gfx.d2d_factory,
-            &self.gfx.d2d_ctx,
-            &self.gfx.dwrite,
-            &fmt_sm,
+        self.paint_liquid_button(
+            201,
             sb,
             if self.sync_running {
                 tr(en, "正在同步...", "Syncing...")
@@ -3390,24 +3749,23 @@ impl PanelApp {
                 tr(en, "立即同步大词库", "Sync Preset Dicts")
             },
             true,
-            sb.contains(mouse.0, mouse.1),
-            &self.theme,
+            HitAction::SyncDict,
+            s,
             ga,
+            1.0 / 60.0,
+            mouse,
         );
-        draw_glass_button(
-            &self.gfx.d2d_factory,
-            &self.gfx.d2d_ctx,
-            &self.gfx.dwrite,
-            &fmt_sm,
+        self.paint_liquid_button(
+            202,
             ib,
             tr(en, "导入自定义词库", "Import Custom Dict"),
             false,
-            ib.contains(mouse.0, mouse.1),
-            &self.theme,
+            HitAction::ImportCustomDict,
+            s,
             ga,
+            1.0 / 60.0,
+            mouse,
         );
-        self.hits.push(HitItem { rect: sb, action: HitAction::SyncDict, hand: true });
-        self.hits.push(HitItem { rect: ib, action: HitAction::ImportCustomDict, hand: true });
 
         if self.sync_running {
             let track = RectF::new(ib.x + ib.w + 16.0 * s, y + 14.0 * s, (w - (ib.x + ib.w - x) - 16.0 * s).max(48.0 * s), 6.0 * s);
@@ -3509,7 +3867,8 @@ impl PanelApp {
         let fmt_sm = self.gfx.font(0, 11.2 * s, false, false).unwrap();
         let fmt_xs = self.gfx.font(0, 10.2 * s, false, false).unwrap();
         let fmt_in = self.gfx.font(0, 12.0 * s, false, false).unwrap();
-        let ctx = &self.gfx.d2d_ctx;
+        let ctx_owned = self.gfx.d2d_ctx.clone();
+        let ctx = &ctx_owned;
 
         let cols = 6usize;
         let gap = 7.0 * s;
@@ -3529,11 +3888,8 @@ impl PanelApp {
         draw_text(ctx, &self.gfx.dwrite, &fmt_sm, preset.note_for(en), (x, y + 8.0 * s), w - 236.0 * s, 18.0 * s, fade(self.theme.ink2, ga));
         let btn_t = RectF::new(x + w - 222.0 * s, y, 102.0 * s, 32.0 * s);
         let btn_s = RectF::new(x + w - 112.0 * s, y, 112.0 * s, 32.0 * s);
-        draw_glass_button(
-            &self.gfx.d2d_factory,
-            ctx,
-            &self.gfx.dwrite,
-            &fmt_sm,
+        self.paint_liquid_button(
+            301,
             btn_t,
             if matches!(self.ai_test_status, TestStatus::Testing) {
                 tr(en, "测试中...", "Testing...")
@@ -3541,24 +3897,23 @@ impl PanelApp {
                 tr(en, "测试连接", "Test API")
             },
             false,
-            btn_t.contains(mouse.0, mouse.1),
-            &self.theme,
+            HitAction::TestAi,
+            s,
             ga,
+            dt,
+            mouse,
         );
-        draw_glass_button(
-            &self.gfx.d2d_factory,
-            ctx,
-            &self.gfx.dwrite,
-            &fmt_sm,
+        self.paint_liquid_button(
+            302,
             btn_s,
             tr(en, "保存并生效", "Save & Apply"),
             true,
-            btn_s.contains(mouse.0, mouse.1),
-            &self.theme,
+            HitAction::SaveAi,
+            s,
             ga,
+            dt,
+            mouse,
         );
-        self.hits.push(HitItem { rect: btn_t, action: HitAction::TestAi, hand: true });
-        self.hits.push(HitItem { rect: btn_s, action: HitAction::SaveAi, hand: true });
         y += 46.0 * s;
 
         let field_specs = [
@@ -3610,8 +3965,17 @@ impl PanelApp {
             self.hits.push(HitItem { rect: r, action: HitAction::FocusField(idx), hand: false });
         }
         let clr = RectF::new(x + w - 92.0 * s, y + 138.0 * s, 92.0 * s, 34.0 * s);
-        draw_glass_button(&self.gfx.d2d_factory, ctx, &self.gfx.dwrite, &fmt_sm, clr, tr(en, "清除 Key", "Clear Key"), false, clr.contains(mouse.0, mouse.1), &self.theme, ga);
-        self.hits.push(HitItem { rect: clr, action: HitAction::ClearApiKey, hand: true });
+        self.paint_liquid_button(
+            303,
+            clr,
+            tr(en, "清除 Key", "Clear Key"),
+            false,
+            HitAction::ClearApiKey,
+            s,
+            ga,
+            dt,
+            mouse,
+        );
         y += 182.0 * s;
 
         let res_r = RectF::new(x, y, w, 32.0 * s);
@@ -3680,8 +4044,10 @@ impl PanelApp {
     fn paint_keys(&mut self, x: f32, mut y: f32, w: f32, s: f32, ga: f32, now: f64) {
         let en = self.prefs.ui_lang.is_en();
         let fmt_mono = self.gfx.font(2, 11.2 * s, false, false).unwrap();
-        let rows: [(&str, &str, &[&str]); 7] = [
+        let rows: [(&str, &str, &[&str]); 9] = [
             (tr(en, "中英切换", "Toggle Zh / En"), tr(en, "打字时快速切换中文 / 英文模式", "Quickly switch Chinese / English while typing"), &["Shift"]),
+            (tr(en, "符号与花体面板", "Symbols & Fancy Fonts"), tr(en, "输入 /bd 标点 · /fh 符号 · /jt 箭头 · /f+词 花体", "Type /bd punct · /fh sym · /jt arrows · /f<word> fonts"), &["/"]),
+            (tr(en, "中英标点切换", "Toggle Punctuation"), tr(en, "快速切换全角中文标点与半角英文标点", "Toggle full-width Chinese and half-width ASCII punctuation"), &["Ctrl", "."]),
             (tr(en, "候选翻译", "Translate Candidate"), tr(en, "翻译当前选中候选词，再按上屏", "Translate active candidate; press again to commit"), &["Tab"]),
             (tr(en, "智能续写", "Smart Continuation"), tr(en, "依据上下文预测后续句子", "Predict follow-up text from context"), &["Shift", "Tab"]),
             (tr(en, "切换分组", "Cycle Tabs"), tr(en, "在控制中心顶部分组之间循环", "Cycle between control center tabs"), &["Tab"]),
@@ -4486,7 +4852,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 }
 
 /// Runs the PanelUI-powered pure-Rust Daimon IME Control Center.
-pub fn run_window(data_dir: PathBuf, explicit_data_dir: bool, pipe_name: String) -> Result<(), String> {
+pub fn run_window(
+    data_dir: PathBuf,
+    explicit_data_dir: bool,
+    pipe_name: String,
+    preview_upgrade: bool,
+) -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -4609,6 +4980,14 @@ pub fn run_window(data_dir: PathBuf, explicit_data_dir: bool, pipe_name: String)
     let blur_init = if prefs.blur_enabled { prefs.blur_radius } else { 0.0 };
     let dict_sources = load_dict_sources(&data_dir);
     let custom_dicts = scan_custom_dicts(&data_dir);
+    let pending_notice = UpdateNotice::load_pending(&data_dir);
+    let mut upgrade_modal = UpgradeModalState::new(
+        pending_notice.clone().unwrap_or_else(UpdateNotice::reserved_preview),
+    );
+    if preview_upgrade || pending_notice.is_some() {
+        upgrade_modal.open = true;
+    }
+
     let mut app = Box::new(PanelApp {
         hwnd,
         gfx,
@@ -4642,13 +5021,16 @@ pub fn run_window(data_dir: PathBuf, explicit_data_dir: bool, pipe_name: String)
         tab_sweep_t: -10.0,
         dev_confirm_open: false,
         dev_confirm_anim: 0.0,
+        upgrade_modal,
         light_pos: (0.0, 0.0),
         light_alpha: 0.0,
         tilt: (0.0, 0.0),
         scroll: [0.0; SECTION_COUNT],
         scroll_target: [0.0; SECTION_COUNT],
-        toggle_anims: [ToggleAnim::default(); 17],
+        toggle_anims: [ToggleAnim::default(); 18],
         slider_anims: [SliderAnim::default(); 10],
+        btn_anims: HashMap::new(),
+        pressed_btn: None,
         row_hover: [0.0; 16],
         ripples: [Ripple::default(); 8],
         dict_sources,

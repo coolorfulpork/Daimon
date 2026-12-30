@@ -10,6 +10,7 @@ pub mod habits;
 pub mod lexicon;
 pub mod scheme;
 pub mod session;
+pub mod symbols_fonts;
 
 pub use alt_schemes::{compose_korean_2set, load_optional_wubi_table, romaji_to_hiragana};
 pub use decoder::{DecodeResult, DecodedCandidate, DecoderConfig, FuzzyConfig, LatticeDecoder};
@@ -22,6 +23,7 @@ pub use habits::{HabitError, HabitLoadReport, HabitStore, LastCommit, LearnedWor
 pub use lexicon::{Lexicon, LexiconMatch};
 pub use scheme::PinyinScheme;
 pub use session::{is_url_or_email, InputSession, DEFAULT_PAGE_SIZE};
+pub use symbols_fonts::{decode_slash_command, transform_special_font, SpecialFontStyle};
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -39,6 +41,8 @@ pub struct EngineConfig {
     pub fuzzy_pinyin: bool,
     pub enable_typo_correction: bool,
     pub mixed_english: bool,
+    pub chinese_punctuation: bool,
+    pub special_font: SpecialFontStyle,
     pub max_candidates: usize,
 }
 
@@ -49,6 +53,8 @@ impl Default for EngineConfig {
             fuzzy_pinyin: false,
             enable_typo_correction: true,
             mixed_english: true,
+            chinese_punctuation: true,
+            special_font: SpecialFontStyle::Normal,
             max_candidates: 7,
         }
     }
@@ -161,6 +167,8 @@ impl Engine {
             fuzzy,
             enable_typo_correction: cfg.enable_typo_correction,
             mixed_english: cfg.mixed_english,
+            chinese_punctuation: cfg.chinese_punctuation,
+            special_font: cfg.special_font,
             max_candidates: cfg.max_candidates,
         }
     }

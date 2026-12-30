@@ -209,41 +209,41 @@ struct DaimonPalette {
 
 fn palette_for(theme: DaimonTheme) -> DaimonPalette {
     match theme {
-        // 绯黑 · 血月 (Crimson Obsidian — subtle frosted obsidian glass)
+        // 绯黑 · 血月 (Crimson Obsidian — deep pitch obsidian + arterial blood-crimson)
         DaimonTheme::CrimsonObsidian => DaimonPalette {
-            bg: color_rgba(0x0D, 0x0A, 0x10, 0.82),
-            bg_top: color_rgba(0x16, 0x0D, 0x14, 0.80),
-            bg_bot: color_rgba(0x0A, 0x08, 0x0E, 0.86),
-            border: color_rgba(0xE8, 0x4A, 0x68, 0.42),
-            inner_glow: color_rgba(0xFF, 0xDC, 0xE6, 0.14),
-            crest_edge: color_rgba(0xE6, 0x3E, 0x56, 0.0),
-            crest_mid: color_rgba(0xFF, 0x64, 0x86, 0.86),
-            filigree: color_rgba(0xFF, 0xB8, 0xC8, 0.56),
-            divider: color_rgba(0xFF, 0xB8, 0xC8, 0.14),
-            preedit: color_rgb(0xFA, 0xF0, 0xF3),
-            caret: color_rgb(0xFF, 0x48, 0x68),
-            caret_core: color_rgb(0xFF, 0xFA, 0xFB),
-            caret_halo: color_rgba(0xFF, 0x48, 0x68, 0.36),
-            mode_zh_bg: color_rgba(0x36, 0x12, 0x1F, 0.90),
-            mode_zh_fg: color_rgb(0xFF, 0x7A, 0x96),
-            mode_en_bg: color_rgba(0x18, 0x22, 0x36, 0.90),
+            bg: color_rgba(0x07, 0x05, 0x07, 0.88),
+            bg_top: color_rgba(0x0D, 0x06, 0x09, 0.86),
+            bg_bot: color_rgba(0x04, 0x02, 0x04, 0.92),
+            border: color_rgba(0xC6, 0x16, 0x2C, 0.54),
+            inner_glow: color_rgba(0xFF, 0xC8, 0xD0, 0.11),
+            crest_edge: color_rgba(0xA6, 0x0A, 0x1C, 0.0),
+            crest_mid: color_rgba(0xE0, 0x1B, 0x32, 0.90),
+            filigree: color_rgba(0xE8, 0x52, 0x66, 0.56),
+            divider: color_rgba(0xFF, 0xB2, 0xBE, 0.13),
+            preedit: color_rgb(0xF8, 0xEF, 0xF0),
+            caret: color_rgb(0xE2, 0x18, 0x30),
+            caret_core: color_rgb(0xFF, 0xF4, 0xF5),
+            caret_halo: color_rgba(0xE2, 0x18, 0x30, 0.42),
+            mode_zh_bg: color_rgba(0x2B, 0x07, 0x0F, 0.92),
+            mode_zh_fg: color_rgb(0xF4, 0x4C, 0x60),
+            mode_en_bg: color_rgba(0x14, 0x1E, 0x32, 0.92),
             mode_en_fg: color_rgb(0x9C, 0xC8, 0xFF),
-            index: color_rgb(0x96, 0x84, 0x8D),
-            index_sel: color_rgb(0xFF, 0x8A, 0xA2),
-            text: color_rgb(0xF2, 0xE9, 0xEC),
+            index: color_rgb(0x8E, 0x7A, 0x80),
+            index_sel: color_rgb(0xFF, 0x5C, 0x70),
+            text: color_rgb(0xF2, 0xE8, 0xEA),
             text_sel: color_rgb(0xFF, 0xFF, 0xFF),
-            pill_bg: color_rgba(0x3E, 0x16, 0x24, 0.92),
-            pill_bg_top: color_rgba(0x52, 0x1A, 0x2E, 0.92),
-            pill_bg_bot: color_rgba(0x2B, 0x0E, 0x19, 0.94),
-            pill_top_rim: color_rgba(0xFF, 0xD2, 0xDC, 0.36),
-            pill_border: color_rgba(0xFF, 0x56, 0x78, 0.80),
-            pill_accent_bar: color_rgb(0xFF, 0x48, 0x68),
-            aux_text: color_rgb(0xF2, 0xE2, 0xE6),
-            aux_label: color_rgb(0xFF, 0x8A, 0xA2),
-            aux_shimmer: color_rgb(0xFF, 0x68, 0x88),
-            game_bg: color_rgb(0x0C, 0x0B, 0x10),
-            game_border: color_rgb(0xFF, 0x48, 0x68),
-            game_pill_bg: color_rgb(0x46, 0x16, 0x26),
+            pill_bg: color_rgba(0x2D, 0x08, 0x10, 0.94),
+            pill_bg_top: color_rgba(0x3C, 0x0A, 0x14, 0.94),
+            pill_bg_bot: color_rgba(0x1A, 0x04, 0x08, 0.96),
+            pill_top_rim: color_rgba(0xFF, 0xB8, 0xC4, 0.34),
+            pill_border: color_rgba(0xD8, 0x1A, 0x32, 0.84),
+            pill_accent_bar: color_rgb(0xE2, 0x18, 0x30),
+            aux_text: color_rgb(0xF0, 0xDE, 0xE2),
+            aux_label: color_rgb(0xF2, 0x4A, 0x5E),
+            aux_shimmer: color_rgb(0xE8, 0x26, 0x3E),
+            game_bg: color_rgb(0x06, 0x04, 0x06),
+            game_border: color_rgb(0xE0, 0x1B, 0x32),
+            game_pill_bg: color_rgb(0x38, 0x09, 0x12),
         },
         // 紫黑 · 幽月 (Amethyst Night — subtle frosted plum glass)
         DaimonTheme::AmethystNight => DaimonPalette {
@@ -1253,6 +1253,14 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
         let tag_extra = match item.comment.as_deref() {
             Some("荐") => 19.0,
             Some("EN") => 22.0,
+            Some(lbl) if !lbl.is_empty() => {
+                let lw = ws
+                    .resources
+                    .create_layout(lbl, &ws.resources.mode_format, 64.0)
+                    .map(|(_, m)| m.widthIncludingTrailingWhitespace)
+                    .unwrap_or(24.0);
+                lw + 6.0
+            }
             _ => 0.0,
         };
         let item_w = ITEM_PAD_X * 2.0 + idx_w + 3.0 + txt_w + tag_extra;
@@ -2059,13 +2067,19 @@ fn paint_window(
                     .map(|(_, m)| m.widthIncludingTrailingWhitespace)
                     .unwrap_or(28.0);
                 let tag_kind = match item.comment.as_deref() {
-                    Some("荐") => Some(0u8),
-                    Some("EN") => Some(1u8),
+                    Some("荐") => Some((0u8, "")),
+                    Some("EN") => Some((1u8, "EN")),
+                    Some(lbl) if !lbl.is_empty() => Some((2u8, lbl)),
                     _ => None,
                 };
                 let tag_w = match tag_kind {
-                    Some(0) => 16.0,
-                    Some(1) => 18.0,
+                    Some((0, _)) => 16.0,
+                    Some((1, _)) => 18.0,
+                    Some((2, lbl)) => ws
+                        .resources
+                        .create_layout(lbl, &ws.resources.mode_format, 64.0)
+                        .map(|(_, m)| m.widthIncludingTrailingWhitespace + 2.0)
+                        .unwrap_or(24.0),
                     _ => 0.0,
                 };
                 let item_w = ITEM_PAD_X * 2.0 + idx_w + 3.0 + cand_w + if tag_kind.is_some() { tag_w + 4.0 } else { 0.0 };
@@ -2098,7 +2112,7 @@ fn paint_window(
                     );
                 }
 
-                if let Some(kind) = tag_kind {
+                if let Some((kind, tag_lbl)) = tag_kind {
                     let bx = if is_vertical {
                         dip_w - PAD_X - ITEM_PAD_X - tag_w
                     } else {
@@ -2137,7 +2151,7 @@ fn paint_window(
                             0.9,
                             &badge_accent_brush,
                         );
-                    } else {
+                    } else if kind == 1 {
                         // Crisp borderless EN micro-label (strictly content_alpha, never an empty box).
                         let by = ty + 3.0;
                         let bh = 15.0;
@@ -2149,6 +2163,21 @@ fn paint_window(
                                 },
                                 &tl,
                                 &en_tag_fg_brush,
+                                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            );
+                        }
+                    } else {
+                        // Crisp borderless category / font-style micro-label (strictly content_alpha).
+                        let by = ty + 3.0;
+                        let bh = 15.0;
+                        if let Some((tl, tm)) = ws.resources.create_layout(tag_lbl, &ws.resources.mode_format, tag_w + 4.0) {
+                            rt.DrawTextLayout(
+                                D2D_POINT_2F {
+                                    x: bx + (tag_w - tm.widthIncludingTrailingWhitespace) * 0.5,
+                                    y: by + (bh - tm.height) * 0.5 - 0.5,
+                                },
+                                &tl,
+                                &idx_brush,
                                 D2D1_DRAW_TEXT_OPTIONS_NONE,
                             );
                         }

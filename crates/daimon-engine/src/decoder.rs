@@ -160,6 +160,8 @@ pub struct DecoderConfig {
     pub fuzzy: FuzzyConfig,
     pub enable_typo_correction: bool,
     pub mixed_english: bool,
+    pub chinese_punctuation: bool,
+    pub special_font: crate::symbols_fonts::SpecialFontStyle,
     pub max_candidates: usize,
 }
 
@@ -170,6 +172,8 @@ impl Default for DecoderConfig {
             fuzzy: FuzzyConfig::from_flags(false, true),
             enable_typo_correction: true,
             mixed_english: true,
+            chinese_punctuation: true,
+            special_font: crate::symbols_fonts::SpecialFontStyle::Normal,
             max_candidates: 7,
         }
     }
@@ -550,6 +554,22 @@ impl LatticeDecoder {
 
         let limit = config.max_candidates.max(1).max(168);
         candidates.truncate(limit);
+
+        if config.special_font != crate::symbols_fonts::SpecialFontStyle::Normal {
+            let style = config.special_font;
+            let mut transformed = Vec::with_capacity(candidates.len());
+            for (idx, mut c) in candidates.into_iter().enumerate() {
+                if style == crate::symbols_fonts::SpecialFontStyle::OrnamentLuna {
+                    if idx < 5 && !c.text.is_empty() {
+                        c.text = crate::symbols_fonts::transform_special_font(&c.text, style);
+                    }
+                } else if c.text.is_ascii() {
+                    c.text = crate::symbols_fonts::transform_special_font(&c.text, style);
+                }
+                transformed.push(c);
+            }
+            candidates = transformed;
+        }
 
         DecodeResult {
             candidates,
@@ -1755,6 +1775,7 @@ fn qwerty_neighbors(b: u8) -> &'static [u8] {
 mod tests {
     use super::*;
     use crate::dict_format::CompiledDict;
+    use crate::SpecialFontStyle;
 
     fn starter_dict() -> CompiledDict {
         CompiledDict::from_starter()
@@ -1833,6 +1854,8 @@ mod tests {
             fuzzy: FuzzyConfig::all(),
             enable_typo_correction: true,
             mixed_english: true,
+            chinese_punctuation: true,
+            special_font: SpecialFontStyle::Normal,
             max_candidates: 7,
         };
 
@@ -2142,6 +2165,8 @@ mod tests {
                 fuzzy: FuzzyConfig::from_flags(fuzzy, true),
                 enable_typo_correction: true,
                 mixed_english: true,
+                chinese_punctuation: true,
+                special_font: SpecialFontStyle::Normal,
                 max_candidates: 7,
             };
             let res = LatticeDecoder::decode(&view, None, None, "shi", 1_000, &cfg);
@@ -2171,6 +2196,8 @@ mod tests {
             fuzzy: FuzzyConfig::all(),
             enable_typo_correction: true,
             mixed_english: true,
+            chinese_punctuation: true,
+            special_font: SpecialFontStyle::Normal,
             max_candidates: 7,
         };
         let t0 = std::time::Instant::now();

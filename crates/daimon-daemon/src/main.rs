@@ -38,6 +38,7 @@ struct CliOptions {
     show_game_check: bool,
     headless: bool,
     demo_ui: bool,
+    demo_tray_menu: bool,
     offline_only: bool,
     no_game_shield: bool,
     data_dir: Option<PathBuf>,
@@ -52,6 +53,7 @@ fn parse_args() -> CliOptions {
         show_game_check: false,
         headless: false,
         demo_ui: false,
+        demo_tray_menu: false,
         offline_only: false,
         no_game_shield: false,
         data_dir: None,
@@ -66,6 +68,7 @@ fn parse_args() -> CliOptions {
             "--game-check" => opts.show_game_check = true,
             "--headless" => opts.headless = true,
             "--demo-ui" => opts.demo_ui = true,
+            "--demo-tray-menu" => opts.demo_tray_menu = true,
             "--offline-only" => opts.offline_only = true,
             "--no-game-shield" => opts.no_game_shield = true,
             "--pipe-name" => {
@@ -118,6 +121,10 @@ fn main() {
     }
 
     let data_dir = resolve_data_dir(opts.data_dir.as_deref());
+    if opts.demo_tray_menu {
+        tray::run_demo_tray_menu(data_dir);
+        return;
+    }
     let mut daemon_cfg = DaemonConfig::load_or_default(&data_dir);
     if opts.offline_only {
         daemon_cfg.offline_only = true;

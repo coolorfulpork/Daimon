@@ -261,11 +261,68 @@ impl SliderTransition {
         position
     }
 
+    #[allow(dead_code)]
     pub fn snap(&mut self, value: f32) {
         self.from = value;
         self.target = value;
         self.started = 0.0;
     }
+}
+
+/// One-dimensional damped harmonic spring ported from Leibox `physics.ts`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Spring1D {
+    pub x: f32,
+    pub v: f32,
+}
+
+impl Spring1D {
+    pub const fn new(initial: f32) -> Self {
+        Self { x: initial, v: 0.0 }
+    }
+
+    #[allow(dead_code)]
+    pub fn snap(&mut self, value: f32) {
+        self.x = value;
+        self.v = 0.0;
+    }
+}
+
+/// Analytical damped spring step (`omega` = rad/s, `zeta` = damping ratio; 1.0 = critical).
+/// Returns `true` while the spring is still moving.
+pub fn step_spring(s: &mut Spring1D, target: f32, omega: f32, zeta: f32, dt: f32) -> bool {
+    let dt = dt.clamp(0.0, 0.05);
+    let d = s.x - target;
+    if zeta > 0.9995 {
+        let b = s.v + omega * d;
+        let e = (-omega * dt).exp();
+        s.x = target + (d + b * dt) * e;
+        s.v = (s.v - omega * b * dt) * e;
+    } else {
+        let wd = omega * (1.0 - zeta * zeta).max(1e-6).sqrt();
+        let b = (s.v + zeta * omega * d) / wd;
+        let e = (-zeta * omega * dt).exp();
+        let (sin, cos) = (wd * dt).sin_cos();
+        let x = (d * cos + b * sin) * e;
+        s.x = target + x;
+        s.v = e * wd * (b * cos - d * sin) - zeta * omega * x;
+    }
+    let scale = 1.0_f32.max(target.abs());
+    let settled = (s.x - target).abs() < 5e-4 * scale && s.v.abs() < 0.005 * scale;
+    if settled {
+        s.x = target;
+        s.v = 0.0;
+    }
+    !settled
+}
+
+/// Rubber-band displacement: follows near 1:1 for short pulls and asymptotically approaches `limit`.
+#[inline]
+pub fn rubber_band(d: f32, limit: f32) -> f32 {
+    if limit <= 1e-4 {
+        return 0.0;
+    }
+    d.signum() * limit * (1.0 - 1.0 / (1.0 + d.abs() / limit))
 }
 
 #[cfg(test)]
@@ -317,5 +374,29 @@ mod tests {
         let redirected = tr.sample(0.0, 1.05, true);
         assert!((redirected - mid).abs() < 0.05);
         assert_eq!(tr.sample(0.0, 1.20, true), 0.0);
+    }
+
+    #[test]
+    fn spring1d_press_overshoots_and_critical_converges() {
+        let mut s = Spring1D::new(0.0);
+        let mut max_x = 0.0_f32;
+        for _ in 0..80 {
+            step_spring(&mut s, 1.0, 16.0, 0.6, 1.0 / 60.0);
+            max_x = max_x.max(s.x);
+        }
+        assert!(max_x > 1.04, "underdamped press spring should overshoot: max_x={max_x}");
+        assert!((s.x - 1.0).abs() < 1e-2);
+
+        let mut sc = Spring1D::new(0.0);
+        let mut max_c = 0.0_f32;
+        for _ in 0..80 {
+            step_spring(&mut sc, 1.0, 30.0, 1.0, 1.0 / 60.0);
+            max_c = max_c.max(sc.x);
+        }
+        assert!(max_c <= 1.002, "critically damped spring must not overshoot: max_c={max_c}");
+        assert!((sc.x - 1.0).abs() < 1e-3);
+
+        assert!(rubber_band(1000.0, 6.0) < 6.0);
+        assert!(rubber_band(-1000.0, 6.0) > -6.0);
     }
 }
