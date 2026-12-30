@@ -78,6 +78,19 @@ pub struct CompositionState {
     pub total_candidates: u16,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DaemonStats {
+    pub uptime_secs: u64,
+    pub working_set_kb: u64,
+    pub avg_key_latency_us: u32,
+    pub dict_entries: u32,
+    pub learned_words: u32,
+    pub game_profiles: u16,
+    pub offline_only: bool,
+    pub game_shield_enabled: bool,
+    pub custom_snapshot_loaded: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyAction {
     PassThrough,
@@ -93,6 +106,7 @@ pub enum IpcRequest {
     Reset,
     UiLessVisibility { host_renders_ui: bool },
     ReloadSnapshot { path: String },
+    GetStats,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +120,7 @@ pub enum IpcResponse {
         mode: InputMode,
     },
     Ok,
+    Stats(DaemonStats),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,12 +140,14 @@ const TAG_REQ_CARET: u8 = 0x04;
 const TAG_REQ_RESET: u8 = 0x05;
 const TAG_REQ_UILESS_VISIBILITY: u8 = 0x06;
 const TAG_REQ_RELOAD_SNAPSHOT: u8 = 0x07;
+const TAG_REQ_GET_STATS: u8 = 0x08;
 
 const TAG_RESP_ACK: u8 = 0x81;
 const TAG_RESP_ACTION_PASS: u8 = 0x82;
 const TAG_RESP_ACTION_CONSUME: u8 = 0x83;
 const TAG_RESP_OK: u8 = 0x84;
 const TAG_RESP_STATE_UPDATE: u8 = 0x85;
+const TAG_RESP_STATS: u8 = 0x86;
 
 pub fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, DecodeError> {
     if payload.len() > MAX_FRAME_LEN {
@@ -215,6 +232,7 @@ impl IpcRequest {
                 buf.push(TAG_REQ_RELOAD_SNAPSHOT);
                 write_str(&mut buf, path);
             }
+            Self::GetStats => buf.push(TAG_REQ_GET_STATS),
         }
         buf
     }
@@ -252,6 +270,7 @@ impl IpcRequest {
             TAG_REQ_RELOAD_SNAPSHOT => Self::ReloadSnapshot {
                 path: cursor.read_string()?,
             },
+            TAG_REQ_GET_STATS => Self::GetStats,
             _ => return Err(DecodeError::InvalidTag(tag)),
         };
         cursor.finish()?;
@@ -307,6 +326,18 @@ impl IpcResponse {
                 }
             }
             Self::Ok => buf.push(TAG_RESP_OK),
+            Self::Stats(st) => {
+                buf.push(TAG_RESP_STATS);
+                buf.extend_from_slice(&st.uptime_secs.to_le_bytes());
+                buf.extend_from_slice(&st.working_set_kb.to_le_bytes());
+                buf.extend_from_slice(&st.avg_key_latency_us.to_le_bytes());
+                buf.extend_from_slice(&st.dict_entries.to_le_bytes());
+                buf.extend_from_slice(&st.learned_words.to_le_bytes());
+                buf.extend_from_slice(&st.game_profiles.to_le_bytes());
+                buf.push(u8::from(st.offline_only));
+                buf.push(u8::from(st.game_shield_enabled));
+                buf.push(u8::from(st.custom_snapshot_loaded));
+            }
         }
         buf
     }
@@ -360,6 +391,17 @@ impl IpcResponse {
                 }
             }
             TAG_RESP_OK => Self::Ok,
+            TAG_RESP_STATS => Self::Stats(DaemonStats {
+                uptime_secs: cursor.read_u64()?,
+                working_set_kb: cursor.read_u64()?,
+                avg_key_latency_us: cursor.read_u32()?,
+                dict_entries: cursor.read_u32()?,
+                learned_words: cursor.read_u32()?,
+                game_profiles: cursor.read_u16()?,
+                offline_only: cursor.read_bool()?,
+                game_shield_enabled: cursor.read_bool()?,
+                custom_snapshot_loaded: cursor.read_bool()?,
+            }),
             _ => return Err(DecodeError::InvalidTag(tag)),
         };
         cursor.finish()?;
@@ -422,6 +464,13 @@ impl<'a> Cursor<'a> {
     fn read_u32(&mut self) -> Result<u32, DecodeError> {
         let b = self.read_slice(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, DecodeError> {
+        let b = self.read_slice(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
     }
 
     fn read_i32(&mut self) -> Result<i32, DecodeError> {
@@ -522,6 +571,29 @@ mod tests {
         let (payload, consumed) = decode_frame(&framed).unwrap();
         assert_eq!(consumed, framed.len());
         assert_eq!(IpcRequest::decode(payload).unwrap(), reload);
+    }
+
+    #[test]
+    fn get_stats_and_stats_response_roundtrip() {
+        assert_eq!(
+            IpcRequest::decode(&IpcRequest::GetStats.encode()).unwrap(),
+            IpcRequest::GetStats
+        );
+        let resp = IpcResponse::Stats(DaemonStats {
+            uptime_secs: 3605,
+            working_set_kb: 12_840,
+            avg_key_latency_us: 420,
+            dict_entries: 12_345,
+            learned_words: 88,
+            game_profiles: 16,
+            offline_only: true,
+            game_shield_enabled: true,
+            custom_snapshot_loaded: true,
+        });
+        let framed = resp.encode_framed().unwrap();
+        let (payload, consumed) = decode_frame(&framed).unwrap();
+        assert_eq!(consumed, framed.len());
+        assert_eq!(IpcResponse::decode(payload).unwrap(), resp);
     }
 
     #[test]
