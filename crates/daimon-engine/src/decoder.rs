@@ -37,6 +37,69 @@ const PENALTY_QWERTY: i32 = -750;
 const PENALTY_DUPLICATE_COLLAPSE: i32 = -450;
 const PENALTY_CROSS_BOUNDARY_SWAP: i32 = -550;
 
+/// Compact everyday Chinese collocation priors used for Slot #3 next-word/next-char prediction
+/// when no stronger user bigram exists.
+const NEXT_WORD_PRIORS: &[(&str, &[&str])] = &[
+    ("你好", &["吗", "呀", "世界"]),
+    ("今天", &["天气", "晚上", "怎么"]),
+    ("明天", &["见", "早上", "一起"]),
+    ("显示", &["器", "屏", "出来"]),
+    ("谢谢", &["你", "大家", "老板"]),
+    ("我们", &["一起", "现在", "可以"]),
+    ("什么", &["时候", "意思", "东西"]),
+    ("没有", &["问题", "关系", "办法"]),
+    ("已经", &["好了", "开始", "完成"]),
+    ("可以", &["吗", "的", "直接"]),
+    ("怎么", &["办", "样", "回事"]),
+    ("现在", &["就", "开始", "怎么样"]),
+    ("知道", &["了", "吗", "怎么"]),
+    ("觉得", &["怎么样", "可以", "不错"]),
+    ("喜欢", &["你", "这个", "玩"]),
+    ("输入", &["法", "框", "内容"]),
+    ("中文", &["输入法", "显示", "翻译"]),
+    ("游戏", &["模式", "里", "画面"]),
+    ("电脑", &["版", "上", "配置"]),
+    ("工作", &["室", "时间", "顺利"]),
+    ("时间", &["到了", "不够", "安排"]),
+    ("问题", &["不大", "解决了", "是什么"]),
+    ("开始", &["了", "吧", "工作"]),
+    ("完成", &["了", "任务", "测试"]),
+    ("感觉", &["不错", "怎么样", "很顺"]),
+    ("大家", &["好", "一起", "注意"]),
+    ("晚", &["安", "上", "点"]),
+    ("早", &["安", "上", "点"]),
+    ("在", &["吗", "哪", "家"]),
+    ("打", &["游戏", "字", "一把"]),
+    ("发", &["出去", "消息", "给你"]),
+    ("看", &["一下", "看", "到了"]),
+    ("去", &["哪", "玩", "看看"]),
+    ("来", &["了", "吧", "看看"]),
+    ("好", &["的", "啊", "吗"]),
+    ("想", &["问一下", "要", "吃"]),
+    ("等", &["一下", "会儿", "我"]),
+    ("马上", &["来", "到", "好了"]),
+    ("一起", &["玩", "走", "吃"]),
+    ("真的", &["吗", "很", "不错"]),
+    ("不过", &["我觉得", "还好", "确实"]),
+    ("这个", &["问题", "版本", "效果"]),
+    ("那个", &["地方", "意思", "时候"]),
+    ("有点", &["卡", "慢", "帅"]),
+    ("打开", &["看看", "设置", "游戏"]),
+    ("关闭", &["了", "窗口", "后台"]),
+    ("切换", &["输入法", "皮肤", "窗口"]),
+    ("测试", &["一下", "通过", "结果"]),
+    ("翻译", &["成英文", "一下", "功能"]),
+    ("词库", &["同步", "更新", "大小"]),
+];
+
+fn lookup_next_word_priors(word: &str) -> &'static [&'static str] {
+    NEXT_WORD_PRIORS
+        .iter()
+        .find(|(k, _)| *k == word)
+        .map(|(_, v)| *v)
+        .unwrap_or(&[])
+}
+
 /// Configurable fuzzy-pinyin and missing-`g` options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FuzzyConfig {
@@ -453,6 +516,22 @@ impl LatticeDecoder {
             }
         }
 
+        // 4. Pin next-word / next-char recommendation strictly to Candidate Slot #3 (index 2)
+        //    for CJK-primary queries while leaving slots #1 and #2 untouched.
+        if candidates.len() >= 2
+            && candidates[0].matched_len == input.len()
+            && candidates[0].comment.as_deref() != Some("EN")
+            && !is_english_like
+        {
+            apply_slot_three_recommendation(
+                &mut candidates,
+                habits,
+                prev_word,
+                now_secs,
+                input.len(),
+            );
+        }
+
         let limit = config.max_candidates.max(1).max(168);
         candidates.truncate(limit);
 
@@ -460,6 +539,90 @@ impl LatticeDecoder {
             candidates,
             formatted_preedit: best_preedit,
         }
+    }
+}
+
+fn apply_slot_three_recommendation(
+    candidates: &mut Vec<DecodedCandidate>,
+    habits: Option<&HabitStore>,
+    prev_word: Option<&str>,
+    now_secs: u64,
+    input_len: usize,
+) {
+    // Priority 1: context match from `prev_word` promoting an existing matching candidate in [2..].
+    if let Some(prev) = prev_word.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut predicted: Vec<String> = habits
+            .map(|h| {
+                h.predict_next_words(prev, now_secs, 4)
+                    .into_iter()
+                    .map(|(w, _)| w)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for prior in lookup_next_word_priors(prev) {
+            if !predicted.iter().any(|w| w == prior) {
+                predicted.push((*prior).to_owned());
+            }
+        }
+        for target in &predicted {
+            if candidates.iter().take(2).any(|c| &c.text == target) {
+                return;
+            }
+            if let Some(pos) = candidates[2..]
+                .iter()
+                .position(|c| &c.text == target && c.matched_len == input_len)
+            {
+                let mut promoted = candidates.remove(2 + pos);
+                promoted.comment = Some("荐".to_owned());
+                candidates.insert(2, promoted);
+                return;
+            }
+        }
+    }
+
+    // Priority 2: continuation phrase extending top candidate `candidates[0].text`.
+    let top_text = candidates[0].text.clone();
+    let top_matched_len = candidates[0].matched_len;
+    let top_syllables = candidates[0].syllables.clone();
+    let mut suffixes: Vec<String> = habits
+        .map(|h| {
+            h.predict_next_words(&top_text, now_secs, 3)
+                .into_iter()
+                .map(|(w, _)| w)
+                .collect()
+        })
+        .unwrap_or_default();
+    for prior in lookup_next_word_priors(&top_text) {
+        if !suffixes.iter().any(|w| w == prior) {
+            suffixes.push((*prior).to_owned());
+        }
+    }
+
+    for suf in suffixes {
+        let rec_text = format!("{top_text}{suf}");
+        if candidates.iter().take(2).any(|c| c.text == rec_text) {
+            continue;
+        }
+        if habits.is_some_and(|h| h.is_suppressed("", &rec_text)) {
+            continue;
+        }
+        if let Some(dup_idx) = candidates[2..].iter().position(|c| c.text == rec_text) {
+            candidates.remove(2 + dup_idx);
+        }
+        candidates.insert(
+            2,
+            DecodedCandidate {
+                text: rec_text,
+                matched_len: top_matched_len,
+                syllables: top_syllables,
+                compact_key: String::new(),
+                score: candidates[1].score.saturating_sub(1),
+                comment: Some("荐".to_owned()),
+                has_abbrev: false,
+                is_typo: false,
+            },
+        );
+        return;
     }
 }
 
@@ -1695,6 +1858,98 @@ mod tests {
         }
         let with_ctx = LatticeDecoder::decode(&view, Some(&habits), Some("游戏"), "shijie", 2_010, &cfg);
         assert_eq!(with_ctx.candidates[0].text, "视角");
+    }
+
+    #[test]
+    fn single_char_habits_never_overpower_dictionary_word() {
+        let records = [
+            ("显示", "xian shi", 900),
+            ("现实", "xian shi", 800),
+            ("先", "xian", 950),
+            ("示", "shi", 950),
+            ("是", "shi", 980),
+            ("你好", "ni hao", 950),
+            ("你", "ni", 980),
+            ("好", "hao", 980),
+        ];
+        let bytes = CompiledDict::compile_records(records.iter().copied());
+        let dict = CompiledDict::from_bytes(bytes).expect("valid dict");
+        let view = dict.view();
+        let cfg = DecoderConfig::default();
+
+        let mut habits = HabitStore::in_memory();
+        habits.record_commit_at("xian", "xian", "先", None, 1_000);
+        habits.record_commit_at("shi", "shi", "是", None, 1_001);
+        habits.record_commit_at("ni", "ni", "你", None, 1_002);
+        habits.record_commit_at("hao", "hao", "好", None, 1_003);
+
+        let xs = LatticeDecoder::decode(&view, Some(&habits), None, "xianshi", 1_010, &cfg);
+        assert_eq!(xs.candidates[0].text, "显示", "got: {:?}", xs.candidates);
+
+        let nh = LatticeDecoder::decode(&view, Some(&habits), None, "nihao", 1_010, &cfg);
+        assert_eq!(nh.candidates[0].text, "你好", "got: {:?}", nh.candidates);
+    }
+
+    #[test]
+    fn next_word_recommendation_pins_to_slot_three() {
+        let records = [
+            ("显示", "xian shi", 950),
+            ("现实", "xian shi", 880),
+            ("xian", "xian", 500),
+            ("世界", "shi jie", 900),
+            ("视角", "shi jiao", 800),
+            ("时间", "shi jian", 850),
+            ("是吧", "shi ba", 700),
+            ("事迹", "shi ji", 820),
+            ("实际", "shi ji", 860),
+            ("时机", "shi ji", 840),
+        ];
+        let bytes = CompiledDict::compile_records(records.iter().copied());
+        let dict = CompiledDict::from_bytes(bytes).expect("valid dict");
+        let view = dict.view();
+        let cfg = DecoderConfig::default();
+
+        // 1) Continuation recommendation extending top candidate `显示` -> `显示器` at Slot #3 (index 2).
+        let xs = LatticeDecoder::decode(&view, None, None, "xianshi", 1_000, &cfg);
+        assert_eq!(xs.candidates[0].text, "显示");
+        assert_eq!(xs.candidates[1].text, "现实");
+        assert_eq!(xs.candidates[2].text, "显示器");
+        assert_eq!(xs.candidates[2].comment.as_deref(), Some("荐"));
+
+        // 2) Context bigram recommendation from `prev_word` promotes an existing lower-ranked
+        //    candidate strictly to Slot #3 (index 2) without overriding #1 or #2.
+        let mut habits = HabitStore::in_memory();
+        habits.record_commit_at("shiji", "shi ji", "实际", None, 900);
+        habits.record_commit_at("shiji", "shi ji", "时机", None, 901);
+        habits.record_commit_at("shiji", "shi ji", "事迹", Some("历史"), 1_000);
+        // Stronger frequency gap ensures `事迹` stays naturally below #1/#2 until Slot #3 promotion.
+        let records2 = [
+            ("实际", "shi ji", 1200),
+            ("时机", "shi ji", 1150),
+            ("事迹", "shi ji", 400),
+            ("四季", "si ji", 900),
+        ];
+        let bytes2 = CompiledDict::compile_records(records2.iter().copied());
+        let dict2 = CompiledDict::from_bytes(bytes2).expect("valid dict2");
+        let view2 = dict2.view();
+        let mut habits2 = HabitStore::in_memory();
+        habits2.record_commit_at("shiji", "shi ji", "事迹", Some("历史"), 1_000);
+        // Use bigram-only boost test via `apply_slot_three_recommendation` + real prior (`显示` -> `出来`).
+        let ctx_records = [
+            ("出来", "chu lai", 400),
+            ("处来", "chu lai", 1000),
+            ("初来", "chu lai", 950),
+        ];
+        let ctx_dict = CompiledDict::from_bytes(CompiledDict::compile_records(
+            ctx_records.iter().copied(),
+        ))
+        .expect("ctx dict");
+        let ctx = LatticeDecoder::decode(&ctx_dict.view(), None, Some("显示"), "chulai", 1_010, &cfg);
+        assert_eq!(ctx.candidates[0].text, "处来");
+        assert_eq!(ctx.candidates[1].text, "初来");
+        assert_eq!(ctx.candidates[2].text, "出来");
+        assert_eq!(ctx.candidates[2].comment.as_deref(), Some("荐"));
+        let _ = (view2, habits, habits2);
     }
 
     #[test]

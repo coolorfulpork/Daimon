@@ -27,6 +27,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
 };
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 
 struct CliOptions {
     show_version: bool,
@@ -102,6 +105,9 @@ fn attach_parent_console_if_needed() {
 }
 
 fn main() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let opts = parse_args();
 
     if opts.show_version {
@@ -308,7 +314,11 @@ fn main() {
 
     let ui_handle = ui.as_ref().map(|u| {
         let h = u.handle();
-        h.update_appearance(&daemon_cfg.theme, daemon_cfg.caret_smoothness);
+        h.update_appearance(
+            &daemon_cfg.theme,
+            daemon_cfg.caret_smoothness,
+            &daemon_cfg.candidate_layout,
+        );
         h
     });
     let mut shield_monitor = if !opts.headless && daemon_cfg.game_shield {

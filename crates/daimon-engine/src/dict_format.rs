@@ -553,7 +553,15 @@ impl MmapBacking {
             }
             return Err(DictFormatError::Truncated);
         }
-        let len = usize::try_from(size_i64).map_err(|_| DictFormatError::InvalidTableBounds)?;
+        let len = match usize::try_from(size_i64) {
+            Ok(v) => v,
+            Err(_) => {
+                unsafe {
+                    let _ = CloseHandle(file);
+                }
+                return Err(DictFormatError::InvalidTableBounds);
+            }
+        };
 
         let mapping = match unsafe { CreateFileMappingW(file, None, PAGE_READONLY, 0, 0, None) } {
             Ok(h) if !h.is_invalid() && !h.0.is_null() => h,

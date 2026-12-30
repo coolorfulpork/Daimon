@@ -7,7 +7,31 @@
 //! endpoints when `offline_only = false`, or read from an explicit local file
 //! via `--source-file`.
 
-use crate::splash::SplashMode;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplashMode {
+    FirstLaunch,
+    EveryBoot,
+    Silent,
+}
+
+impl SplashMode {
+    pub fn from_config_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "every_boot" => Self::EveryBoot,
+            "silent" => Self::Silent,
+            _ => Self::FirstLaunch,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FirstLaunch => "first_launch",
+            Self::EveryBoot => "every_boot",
+            Self::Silent => "silent",
+        }
+    }
+}
+
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fmt;

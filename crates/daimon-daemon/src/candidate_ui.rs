@@ -31,7 +31,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
     D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
@@ -41,26 +42,28 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
     PAINTSTRUCT,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS};
 use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA,
     HWND_TOPMOST, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE, WM_PAINT, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_APP, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE, WM_PAINT,
+    WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 
 const WM_APP_UPDATE: u32 = WM_APP + 1;
@@ -102,11 +105,13 @@ const ITEM_PAD_Y: f32 = 3.0;
 const CORNER_RADIUS: f32 = 12.0;
 const GAME_CORNER_RADIUS: f32 = 6.0;
 const ITEM_RADIUS: f32 = 7.0;
-const MIN_WIDTH: f32 = 210.0;
-const MAX_WIDTH: f32 = 780.0;
+const MIN_WIDTH: f32 = 216.0;
+const MAX_WIDTH: f32 = 820.0;
+const VERTICAL_ROW_HEIGHT: f32 = 28.0;
+const VERTICAL_ROW_GAP: f32 = 2.0;
 const MONITOR_MARGIN: i32 = 8;
 const CARET_OFFSET_Y: i32 = 6;
-const CARET_BAR_WIDTH: f32 = 2.0;
+const CARET_BAR_WIDTH: f32 = 1.5;
 const CARET_BAR_HEIGHT: f32 = 15.0;
 
 const fn color_rgb(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
@@ -131,16 +136,36 @@ const fn color_rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
 pub enum DaimonTheme {
     #[default]
     CrimsonObsidian,
-    AureliaGold,
-    LunarFrost,
+    AmethystNight,
+    IvoryGold,
 }
 
 impl DaimonTheme {
     pub fn from_name(name: &str) -> Self {
         match name.trim() {
-            "aurelia_gold" => Self::AureliaGold,
-            "lunar_frost" => Self::LunarFrost,
+            "amethyst_night" | "lunar_frost" => Self::AmethystNight,
+            "ivory_gold" | "aurelia_gold" => Self::IvoryGold,
             _ => Self::CrimsonObsidian,
+        }
+    }
+
+    pub fn is_light(self) -> bool {
+        matches!(self, Self::IvoryGold)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CandidateLayout {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+impl CandidateLayout {
+    pub fn from_name(name: &str) -> Self {
+        match name.trim() {
+            "vertical" => Self::Vertical,
+            _ => Self::Horizontal,
         }
     }
 }
@@ -184,113 +209,113 @@ struct DaimonPalette {
 
 fn palette_for(theme: DaimonTheme) -> DaimonPalette {
     match theme {
-        // 绯月魔尊 (Crimson Obsidian)
+        // 绯黑 · 血月 (Crimson Obsidian — subtle frosted obsidian glass)
         DaimonTheme::CrimsonObsidian => DaimonPalette {
-            bg: color_rgb(0x11, 0x0B, 0x11),
-            bg_top: color_rgb(0x1B, 0x0D, 0x15),
-            bg_bot: color_rgb(0x0B, 0x09, 0x0E),
-            border: color_rgba(0x8A, 0x30, 0x48, 0.95),
-            inner_glow: color_rgba(0xF0, 0xBD, 0x68, 0.14),
+            bg: color_rgba(0x0D, 0x0A, 0x10, 0.82),
+            bg_top: color_rgba(0x16, 0x0D, 0x14, 0.80),
+            bg_bot: color_rgba(0x0A, 0x08, 0x0E, 0.86),
+            border: color_rgba(0xE8, 0x4A, 0x68, 0.42),
+            inner_glow: color_rgba(0xFF, 0xDC, 0xE6, 0.14),
             crest_edge: color_rgba(0xE6, 0x3E, 0x56, 0.0),
-            crest_mid: color_rgba(0xF2, 0xC1, 0x66, 0.90),
-            filigree: color_rgba(0xE8, 0xB5, 0x5E, 0.72),
-            divider: color_rgba(0x52, 0x24, 0x32, 0.85),
-            preedit: color_rgb(0xF7, 0xE6, 0xE9),
-            caret: color_rgb(0xFF, 0x4D, 0x6A),
-            caret_core: color_rgb(0xFF, 0xF3, 0xD6),
-            caret_halo: color_rgba(0xFF, 0x4D, 0x6A, 0.30),
-            mode_zh_bg: color_rgba(0x36, 0x13, 0x1F, 0.96),
-            mode_zh_fg: color_rgb(0xF5, 0xCD, 0x7A),
-            mode_en_bg: color_rgba(0x16, 0x22, 0x38, 0.96),
-            mode_en_fg: color_rgb(0x9C, 0xC4, 0xFF),
-            index: color_rgb(0x92, 0x7D, 0x86),
-            index_sel: color_rgb(0xF5, 0xCD, 0x7A),
-            text: color_rgb(0xF0, 0xE7, 0xEA),
-            text_sel: color_rgb(0xFF, 0xF8, 0xF2),
-            pill_bg: color_rgb(0x3B, 0x17, 0x22),
-            pill_bg_top: color_rgb(0x4D, 0x1A, 0x2B),
-            pill_bg_bot: color_rgb(0x2A, 0x0E, 0x18),
-            pill_top_rim: color_rgba(0xFF, 0xC6, 0x99, 0.34),
-            pill_border: color_rgba(0xE8, 0x4A, 0x66, 0.85),
-            pill_accent_bar: color_rgb(0xFF, 0x4D, 0x6A),
-            aux_text: color_rgb(0xF2, 0xE2, 0xE5),
-            aux_label: color_rgb(0xF2, 0xC1, 0x66),
-            aux_shimmer: color_rgb(0xF2, 0xC1, 0x66),
-            game_bg: color_rgb(0x0C, 0x0B, 0x10),
-            game_border: color_rgb(0xFF, 0x4D, 0x6A),
-            game_pill_bg: color_rgb(0x4A, 0x18, 0x26),
-        },
-        // 圣殿神谕 (Aurelia Gold)
-        DaimonTheme::AureliaGold => DaimonPalette {
-            bg: color_rgb(0x13, 0x10, 0x0B),
-            bg_top: color_rgb(0x1C, 0x16, 0x0C),
-            bg_bot: color_rgb(0x0C, 0x0A, 0x08),
-            border: color_rgba(0x8F, 0x6D, 0x34, 0.95),
-            inner_glow: color_rgba(0xFF, 0xE6, 0xA8, 0.16),
-            crest_edge: color_rgba(0xD4, 0x9B, 0x42, 0.0),
-            crest_mid: color_rgba(0xFF, 0xE6, 0xA8, 0.92),
-            filigree: color_rgba(0xF5, 0xCC, 0x7A, 0.72),
-            divider: color_rgba(0x4E, 0x3E, 0x24, 0.85),
-            preedit: color_rgb(0xF7, 0xEC, 0xD6),
-            caret: color_rgb(0xF0, 0xBD, 0x68),
-            caret_core: color_rgb(0xFF, 0xFD, 0xF5),
-            caret_halo: color_rgba(0xF0, 0xBD, 0x68, 0.30),
-            mode_zh_bg: color_rgba(0x36, 0x28, 0x12, 0.96),
-            mode_zh_fg: color_rgb(0xFF, 0xE3, 0xA3),
-            mode_en_bg: color_rgba(0x1B, 0x24, 0x36, 0.96),
-            mode_en_fg: color_rgb(0xA6, 0xCA, 0xFA),
-            index: color_rgb(0x96, 0x89, 0x73),
-            index_sel: color_rgb(0xFF, 0xE3, 0xA3),
-            text: color_rgb(0xF2, 0xEC, 0xDF),
-            text_sel: color_rgb(0xFF, 0xFC, 0xF2),
-            pill_bg: color_rgb(0x36, 0x2A, 0x16),
-            pill_bg_top: color_rgb(0x46, 0x34, 0x18),
-            pill_bg_bot: color_rgb(0x27, 0x1D, 0x0D),
-            pill_top_rim: color_rgba(0xFF, 0xEC, 0xB8, 0.36),
-            pill_border: color_rgba(0xE6, 0xB0, 0x55, 0.86),
-            pill_accent_bar: color_rgb(0xF5, 0xCC, 0x7A),
-            aux_text: color_rgb(0xF0, 0xE6, 0xD2),
-            aux_label: color_rgb(0xF5, 0xCC, 0x7A),
-            aux_shimmer: color_rgb(0xFF, 0xE6, 0xA8),
-            game_bg: color_rgb(0x0D, 0x0C, 0x0A),
-            game_border: color_rgb(0xF0, 0xBD, 0x68),
-            game_pill_bg: color_rgb(0x42, 0x32, 0x18),
-        },
-        // 幽冥苍月 (Lunar Frost)
-        DaimonTheme::LunarFrost => DaimonPalette {
-            bg: color_rgb(0x0B, 0x10, 0x1C),
-            bg_top: color_rgb(0x0F, 0x15, 0x26),
-            bg_bot: color_rgb(0x08, 0x0B, 0x13),
-            border: color_rgba(0x3E, 0x64, 0x99, 0.95),
-            inner_glow: color_rgba(0x9B, 0xC7, 0xFF, 0.16),
-            crest_edge: color_rgba(0x63, 0x9B, 0xF5, 0.0),
-            crest_mid: color_rgba(0xC4, 0xE0, 0xFF, 0.92),
-            filigree: color_rgba(0x9B, 0xC7, 0xFF, 0.72),
-            divider: color_rgba(0x2B, 0x3D, 0x5A, 0.85),
-            preedit: color_rgb(0xDF, 0xEB, 0xFA),
-            caret: color_rgb(0x78, 0xB4, 0xFF),
-            caret_core: color_rgb(0xF2, 0xF8, 0xFF),
-            caret_halo: color_rgba(0x78, 0xB4, 0xFF, 0.30),
-            mode_zh_bg: color_rgba(0x16, 0x28, 0x45, 0.96),
-            mode_zh_fg: color_rgb(0xB8, 0xDA, 0xFF),
-            mode_en_bg: color_rgba(0x1F, 0x27, 0x38, 0.96),
-            mode_en_fg: color_rgb(0xC4, 0xD8, 0xF5),
-            index: color_rgb(0x76, 0x89, 0xA6),
-            index_sel: color_rgb(0xB8, 0xDA, 0xFF),
-            text: color_rgb(0xEC, 0xF2, 0xFA),
+            crest_mid: color_rgba(0xFF, 0x64, 0x86, 0.86),
+            filigree: color_rgba(0xFF, 0xB8, 0xC8, 0.56),
+            divider: color_rgba(0xFF, 0xB8, 0xC8, 0.14),
+            preedit: color_rgb(0xFA, 0xF0, 0xF3),
+            caret: color_rgb(0xFF, 0x48, 0x68),
+            caret_core: color_rgb(0xFF, 0xFA, 0xFB),
+            caret_halo: color_rgba(0xFF, 0x48, 0x68, 0.36),
+            mode_zh_bg: color_rgba(0x36, 0x12, 0x1F, 0.90),
+            mode_zh_fg: color_rgb(0xFF, 0x7A, 0x96),
+            mode_en_bg: color_rgba(0x18, 0x22, 0x36, 0.90),
+            mode_en_fg: color_rgb(0x9C, 0xC8, 0xFF),
+            index: color_rgb(0x96, 0x84, 0x8D),
+            index_sel: color_rgb(0xFF, 0x8A, 0xA2),
+            text: color_rgb(0xF2, 0xE9, 0xEC),
             text_sel: color_rgb(0xFF, 0xFF, 0xFF),
-            pill_bg: color_rgb(0x1C, 0x33, 0x54),
-            pill_bg_top: color_rgb(0x1E, 0x36, 0x5C),
-            pill_bg_bot: color_rgb(0x12, 0x20, 0x38),
-            pill_top_rim: color_rgba(0xD0, 0xE6, 0xFF, 0.34),
-            pill_border: color_rgba(0x6B, 0xA6, 0xFF, 0.85),
-            pill_accent_bar: color_rgb(0x8C, 0xC2, 0xFF),
-            aux_text: color_rgb(0xD8, 0xE6, 0xF8),
-            aux_label: color_rgb(0x8C, 0xC2, 0xFF),
-            aux_shimmer: color_rgb(0xC4, 0xE0, 0xFF),
-            game_bg: color_rgb(0x0B, 0x0E, 0x15),
-            game_border: color_rgb(0x78, 0xB4, 0xFF),
-            game_pill_bg: color_rgb(0x21, 0x3F, 0x6A),
+            pill_bg: color_rgba(0x3E, 0x16, 0x24, 0.92),
+            pill_bg_top: color_rgba(0x52, 0x1A, 0x2E, 0.92),
+            pill_bg_bot: color_rgba(0x2B, 0x0E, 0x19, 0.94),
+            pill_top_rim: color_rgba(0xFF, 0xD2, 0xDC, 0.36),
+            pill_border: color_rgba(0xFF, 0x56, 0x78, 0.80),
+            pill_accent_bar: color_rgb(0xFF, 0x48, 0x68),
+            aux_text: color_rgb(0xF2, 0xE2, 0xE6),
+            aux_label: color_rgb(0xFF, 0x8A, 0xA2),
+            aux_shimmer: color_rgb(0xFF, 0x68, 0x88),
+            game_bg: color_rgb(0x0C, 0x0B, 0x10),
+            game_border: color_rgb(0xFF, 0x48, 0x68),
+            game_pill_bg: color_rgb(0x46, 0x16, 0x26),
+        },
+        // 紫黑 · 幽月 (Amethyst Night — subtle frosted plum glass)
+        DaimonTheme::AmethystNight => DaimonPalette {
+            bg: color_rgba(0x0C, 0x09, 0x16, 0.82),
+            bg_top: color_rgba(0x16, 0x10, 0x28, 0.80),
+            bg_bot: color_rgba(0x09, 0x07, 0x12, 0.86),
+            border: color_rgba(0x9E, 0x78, 0xFF, 0.44),
+            inner_glow: color_rgba(0xDC, 0xCC, 0xFF, 0.14),
+            crest_edge: color_rgba(0x88, 0x5A, 0xFF, 0.0),
+            crest_mid: color_rgba(0xB8, 0x98, 0xFF, 0.88),
+            filigree: color_rgba(0xD4, 0xC2, 0xFF, 0.58),
+            divider: color_rgba(0xB8, 0x98, 0xFF, 0.16),
+            preedit: color_rgb(0xF0, 0xEB, 0xFF),
+            caret: color_rgb(0xA8, 0x7E, 0xFF),
+            caret_core: color_rgb(0xFC, 0xFA, 0xFF),
+            caret_halo: color_rgba(0xA8, 0x7E, 0xFF, 0.36),
+            mode_zh_bg: color_rgba(0x28, 0x1A, 0x4A, 0.90),
+            mode_zh_fg: color_rgb(0xCE, 0xB8, 0xFF),
+            mode_en_bg: color_rgba(0x16, 0x22, 0x3A, 0.90),
+            mode_en_fg: color_rgb(0xA8, 0xCE, 0xFF),
+            index: color_rgb(0x88, 0x7E, 0x9E),
+            index_sel: color_rgb(0xD8, 0xC4, 0xFF),
+            text: color_rgb(0xEE, 0xEA, 0xF8),
+            text_sel: color_rgb(0xFF, 0xFF, 0xFF),
+            pill_bg: color_rgba(0x2C, 0x1E, 0x4E, 0.92),
+            pill_bg_top: color_rgba(0x3A, 0x26, 0x64, 0.92),
+            pill_bg_bot: color_rgba(0x1F, 0x15, 0x38, 0.94),
+            pill_top_rim: color_rgba(0xE0, 0xD2, 0xFF, 0.36),
+            pill_border: color_rgba(0xB0, 0x86, 0xFF, 0.80),
+            pill_accent_bar: color_rgb(0xA8, 0x7E, 0xFF),
+            aux_text: color_rgb(0xE2, 0xDA, 0xF5),
+            aux_label: color_rgb(0xC8, 0xAE, 0xFF),
+            aux_shimmer: color_rgb(0xB8, 0x98, 0xFF),
+            game_bg: color_rgb(0x0B, 0x09, 0x12),
+            game_border: color_rgb(0xA8, 0x7E, 0xFF),
+            game_pill_bg: color_rgb(0x2A, 0x1C, 0x4B),
+        },
+        // 白金 · 圣月 (Ivory Gold — translucent warm porcelain glass, crisp dark ink)
+        DaimonTheme::IvoryGold => DaimonPalette {
+            bg: color_rgba(0xF6, 0xF2, 0xE8, 0.88),
+            bg_top: color_rgba(0xFC, 0xF9, 0xF2, 0.88),
+            bg_bot: color_rgba(0xED, 0xE5, 0xD6, 0.91),
+            border: color_rgba(0xB6, 0x8A, 0x3E, 0.56),
+            inner_glow: color_rgba(0xFF, 0xFF, 0xFF, 0.65),
+            crest_edge: color_rgba(0xC4, 0x96, 0x42, 0.0),
+            crest_mid: color_rgba(0xC8, 0x36, 0x52, 0.82),
+            filigree: color_rgba(0xB6, 0x8A, 0x3E, 0.62),
+            divider: color_rgba(0x2A, 0x20, 0x18, 0.12),
+            preedit: color_rgb(0x1E, 0x17, 0x1C),
+            caret: color_rgb(0xC4, 0x2A, 0x48),
+            caret_core: color_rgb(0xFF, 0xE8, 0xEC),
+            caret_halo: color_rgba(0xC4, 0x2A, 0x48, 0.24),
+            mode_zh_bg: color_rgba(0xF2, 0xE4, 0xCE, 0.95),
+            mode_zh_fg: color_rgb(0xA4, 0x20, 0x3C),
+            mode_en_bg: color_rgba(0xE2, 0xE8, 0xF2, 0.95),
+            mode_en_fg: color_rgb(0x2A, 0x4E, 0x82),
+            index: color_rgb(0x7D, 0x71, 0x66),
+            index_sel: color_rgb(0xA4, 0x20, 0x3C),
+            text: color_rgb(0x26, 0x1F, 0x24),
+            text_sel: color_rgb(0x12, 0x0C, 0x10),
+            pill_bg: color_rgba(0xFF, 0xFC, 0xF5, 0.95),
+            pill_bg_top: color_rgba(0xFF, 0xFE, 0xFA, 0.96),
+            pill_bg_bot: color_rgba(0xF3, 0xEA, 0xDA, 0.95),
+            pill_top_rim: color_rgba(0xFF, 0xFF, 0xFF, 0.85),
+            pill_border: color_rgba(0xB8, 0x86, 0x38, 0.72),
+            pill_accent_bar: color_rgb(0xC4, 0x2A, 0x48),
+            aux_text: color_rgb(0x36, 0x2B, 0x28),
+            aux_label: color_rgb(0xA4, 0x20, 0x3C),
+            aux_shimmer: color_rgb(0xC8, 0x36, 0x52),
+            game_bg: color_rgb(0x12, 0x10, 0x0E),
+            game_border: color_rgb(0xD4, 0xA4, 0x4C),
+            game_pill_bg: color_rgb(0x36, 0x2A, 0x16),
         },
     }
 }
@@ -405,14 +430,23 @@ pub struct UiSnapshot {
     pub has_focus: bool,
     pub aux_slot: Option<AuxSlot>,
     pub theme: DaimonTheme,
+    pub layout: CandidateLayout,
     pub caret_smoothness: u8,
 }
 
-fn compute_window_dip_height_animated(has_candidates: bool, aux_reveal_progress: f32) -> f32 {
-    let base_h = if has_candidates {
-        PAD_Y * 2.0 + PREEDIT_HEIGHT + DIVIDER_GAP + CANDIDATE_ROW_HEIGHT
-    } else {
+fn compute_window_dip_height_for_layout(
+    candidate_count: usize,
+    layout: CandidateLayout,
+    aux_reveal_progress: f32,
+) -> f32 {
+    let base_h = if candidate_count == 0 {
         PAD_Y * 2.0 + PREEDIT_HEIGHT
+    } else if layout == CandidateLayout::Vertical {
+        let rows_h = candidate_count as f32 * VERTICAL_ROW_HEIGHT
+            + candidate_count.saturating_sub(1) as f32 * VERTICAL_ROW_GAP;
+        PAD_Y * 2.0 + PREEDIT_HEIGHT + DIVIDER_GAP + rows_h
+    } else {
+        PAD_Y * 2.0 + PREEDIT_HEIGHT + DIVIDER_GAP + CANDIDATE_ROW_HEIGHT
     };
     let progress = if aux_reveal_progress.is_finite() {
         aux_reveal_progress.clamp(0.0, 1.0)
@@ -422,6 +456,16 @@ fn compute_window_dip_height_animated(has_candidates: bool, aux_reveal_progress:
     base_h + (AUX_DIVIDER_GAP + AUX_ROW_HEIGHT) * progress
 }
 
+#[cfg(test)]
+fn compute_window_dip_height_animated(has_candidates: bool, aux_reveal_progress: f32) -> f32 {
+    compute_window_dip_height_for_layout(
+        usize::from(has_candidates),
+        CandidateLayout::Horizontal,
+        aux_reveal_progress,
+    )
+}
+
+#[cfg(test)]
 fn compute_window_dip_height(has_candidates: bool, has_aux_slot: bool) -> f32 {
     compute_window_dip_height_animated(has_candidates, if has_aux_slot { 1.0 } else { 0.0 })
 }
@@ -528,9 +572,10 @@ impl CandidateUiHandle {
         }
     }
 
-    pub fn update_appearance(&self, theme_name: &str, caret_smoothness: u8) {
+    pub fn update_appearance(&self, theme_name: &str, caret_smoothness: u8, layout_name: &str) {
         if let Ok(mut guard) = self.state.lock() {
             guard.theme = DaimonTheme::from_name(theme_name);
+            guard.layout = CandidateLayout::from_name(layout_name);
             guard.caret_smoothness = caret_smoothness.clamp(1, 3);
         }
         let hwnd = HWND(self.hwnd_raw as *mut c_void);
@@ -567,6 +612,7 @@ impl CandidateUi {
             has_focus: false,
             aux_slot: None,
             theme: DaimonTheme::CrimsonObsidian,
+            layout: CandidateLayout::Horizontal,
             caret_smoothness: 2,
         }));
         let state_thread = Arc::clone(&state);
@@ -1057,6 +1103,7 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
     ws.motion.last_update_at = Some(now);
 
     let is_game_mode = snap.mode == InputMode::GamePassThrough;
+    let is_light_theme = snap.theme.is_light();
     let was_hidden = !ws.last_visible;
     if was_hidden {
         if is_game_mode {
@@ -1070,7 +1117,7 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
     ws.motion.caret_x.omega = caret_omega_for_smoothness(snap.caret_smoothness);
 
     if ws.motion.last_game_mode != Some(is_game_mode) {
-        try_apply_dwm_polarity(hwnd, is_game_mode);
+        try_apply_dwm_polarity(hwnd, is_game_mode, is_light_theme);
         ws.motion.last_game_mode = Some(is_game_mode);
     }
 
@@ -1078,7 +1125,7 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
     ws.resources.dpi = dpi;
     let scale = dpi / 96.0;
 
-    // Measure desired DIP width from preedit + candidate items.
+    // Measure desired DIP width from preedit + candidate items (horizontal or vertical).
     let preedit_w = ws
         .resources
         .create_layout(&comp.preedit, &ws.resources.preedit_format, 600.0)
@@ -1086,9 +1133,11 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
         .unwrap_or(60.0);
 
     let mut row_w = 0.0f32;
+    let mut max_vert_w = 0.0f32;
     let mut cursor_x = PAD_X;
     let mut selected_pill: Option<(f32, f32)> = None;
     let selected = comp.selected as usize;
+    let is_vertical = snap.layout == CandidateLayout::Vertical;
 
     for (i, item) in comp.candidates.iter().enumerate() {
         let idx_str = format!("{}.", i + 1);
@@ -1099,28 +1148,47 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
             .unwrap_or(14.0);
         let txt_w = ws
             .resources
-            .create_layout(&item.text, &ws.resources.cand_format, 240.0)
+            .create_layout(&item.text, &ws.resources.cand_format, 260.0)
             .map(|(_, m)| m.widthIncludingTrailingWhitespace)
             .unwrap_or(28.0);
-        let item_w = ITEM_PAD_X * 2.0 + idx_w + 3.0 + txt_w;
-        if i == selected {
-            selected_pill = Some((cursor_x, item_w));
-        }
-        cursor_x += item_w + CANDIDATE_GAP;
-        row_w += item_w;
-        if i + 1 < comp.candidates.len() {
-            row_w += CANDIDATE_GAP;
+        let tag_extra = match item.comment.as_deref() {
+            Some("荐") => 22.0,
+            Some("EN") => 26.0,
+            _ => 0.0,
+        };
+        let item_w = ITEM_PAD_X * 2.0 + idx_w + 3.0 + txt_w + tag_extra;
+        if is_vertical {
+            max_vert_w = max_vert_w.max(item_w + 24.0);
+            if i == selected {
+                let row_y = PAD_Y + PREEDIT_HEIGHT + DIVIDER_GAP
+                    + i as f32 * (VERTICAL_ROW_HEIGHT + VERTICAL_ROW_GAP);
+                selected_pill = Some((row_y, VERTICAL_ROW_HEIGHT));
+            }
+        } else {
+            if i == selected {
+                selected_pill = Some((cursor_x, item_w));
+            }
+            cursor_x += item_w + CANDIDATE_GAP;
+            row_w += item_w;
+            if i + 1 < comp.candidates.len() {
+                row_w += CANDIDATE_GAP;
+            }
         }
     }
 
     // Measure desired DIP width solely from preedit + top 1..7 candidates so
     // the dedicated bottom AuxSlot row never widens or shifts local candidates.
     let badge_reserve = if comp.total_candidates as usize > comp.candidates.len() {
-        84.0
+        88.0
     } else {
-        44.0
+        48.0
     };
-    let dip_w = (PAD_X * 2.0 + (preedit_w + badge_reserve).max(row_w)).clamp(MIN_WIDTH, MAX_WIDTH);
+    let content_w = if is_vertical {
+        (preedit_w + badge_reserve).max(max_vert_w).max(204.0)
+    } else {
+        (preedit_w + badge_reserve).max(row_w)
+    };
+    let dip_w = (PAD_X * 2.0 + content_w).clamp(MIN_WIDTH, MAX_WIDTH);
 
     let fast_snap = should_snap_fast_typing(elapsed_ms) || is_game_mode || was_hidden;
 
@@ -1175,7 +1243,11 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
         ws.motion.aux_anim_from = 0.0;
     }
 
-    let dip_h = compute_window_dip_height_animated(!comp.candidates.is_empty(), ws.motion.aux_progress);
+    let dip_h = compute_window_dip_height_for_layout(
+        comp.candidates.len(),
+        snap.layout,
+        ws.motion.aux_progress,
+    );
     let win_w = (dip_w * scale).ceil() as i32;
     let win_h = (dip_h * scale).ceil() as i32;
     ws.last_width_px = win_w.max(1) as u32;
@@ -1288,8 +1360,11 @@ fn tick_animation(hwnd: HWND, ws: &mut WindowState) {
 
     let scale = (ws.resources.dpi / 96.0).max(0.5);
     let dip_w = ws.last_dip_w.max(MIN_WIDTH);
-    let dip_h =
-        compute_window_dip_height_animated(!comp.candidates.is_empty(), ws.motion.aux_progress);
+    let dip_h = compute_window_dip_height_for_layout(
+        comp.candidates.len(),
+        snap.layout,
+        ws.motion.aux_progress,
+    );
     let win_w = ws.last_width_px.max(1) as i32;
     let win_h = (dip_h * scale).ceil().max(1.0) as i32;
     let cur_x = ws.motion.win_x.value.round() as i32;
@@ -1521,8 +1596,18 @@ fn paint_window(
     let border_stroke = if is_game_mode { 1.5 } else { 1.0 };
 
     unsafe {
+        rt.SetTextAntialiasMode(if is_game_mode {
+            D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
+        } else {
+            D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
+        });
         rt.BeginDraw();
-        rt.Clear(Some(&bg_color));
+        if is_game_mode {
+            rt.Clear(Some(&bg_color));
+        } else {
+            let transparent = color_rgba(0, 0, 0, 0.0);
+            rt.Clear(Some(&transparent));
+        }
 
         let outer_rect = D2D_RECT_F {
             left: 0.5,
@@ -1765,13 +1850,25 @@ fn paint_window(
 
             let row_top = PAD_Y + PREEDIT_HEIGHT + DIVIDER_GAP + float_y * 0.5;
             let selected = comp.selected as usize;
+            let is_vertical = snap.layout == CandidateLayout::Vertical;
 
-            // Sacred Relic Pill Spring: gradient selection capsule + specular top rim + diamond accent notch.
+            // Sacred Relic Pill Spring: glides horizontally (X/W) or vertically (Y) cleanly.
             if ws.motion.pill_initialized && ws.motion.pill_w.value > 1.0 {
-                let pill_left = ws.motion.pill_x.value;
-                let pill_right = pill_left + ws.motion.pill_w.value;
-                let pill_top = row_top + ITEM_PAD_Y - 1.0;
-                let pill_bottom = row_top + CANDIDATE_ROW_HEIGHT - ITEM_PAD_Y + 1.0;
+                let (pill_left, pill_top, pill_right, pill_bottom) = if is_vertical {
+                    (
+                        PAD_X,
+                        ws.motion.pill_x.value + float_y * 0.5,
+                        dip_w - PAD_X,
+                        ws.motion.pill_x.value + float_y * 0.5 + VERTICAL_ROW_HEIGHT,
+                    )
+                } else {
+                    (
+                        ws.motion.pill_x.value,
+                        row_top + ITEM_PAD_Y - 1.0,
+                        ws.motion.pill_x.value + ws.motion.pill_w.value,
+                        row_top + CANDIDATE_ROW_HEIGHT - ITEM_PAD_Y + 1.0,
+                    )
+                };
                 let pill = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: pill_left,
@@ -1795,7 +1892,6 @@ fn paint_window(
                         rt.FillRoundedRectangle(&pill, &hi_brush);
                     }
                     rt.DrawRoundedRectangle(&pill, &pill_border_brush, 1.0, None);
-                    // Specular top highlight rim
                     if pill_right - pill_left > 14.0 {
                         rt.DrawLine(
                             D2D_POINT_2F { x: pill_left + 7.0, y: pill_top + 0.8 },
@@ -1827,8 +1923,8 @@ fn paint_window(
                         &rt,
                         pill_left + 3.0,
                         (pill_top + pill_bottom) * 0.5,
-                        2.8,
-                        2.8,
+                        2.6,
+                        2.6,
                         &caret_core_brush,
                     );
                 }
@@ -1843,7 +1939,7 @@ fn paint_window(
                     .create_layout(&idx_str, &ws.resources.index_format, 32.0);
                 let cand_layout = ws
                     .resources
-                    .create_layout(&item.text, &ws.resources.cand_format, 240.0);
+                    .create_layout(&item.text, &ws.resources.cand_format, 260.0);
 
                 let idx_w = idx_layout
                     .as_ref()
@@ -1853,14 +1949,28 @@ fn paint_window(
                     .as_ref()
                     .map(|(_, m)| m.widthIncludingTrailingWhitespace)
                     .unwrap_or(28.0);
-                let item_w = ITEM_PAD_X * 2.0 + idx_w + 3.0 + cand_w;
+                let tag_label = match item.comment.as_deref() {
+                    Some("荐") => Some("荐"),
+                    Some("EN") => Some("EN"),
+                    _ => None,
+                };
+                let tag_w = match tag_label {
+                    Some("荐") => 18.0,
+                    Some("EN") => 22.0,
+                    _ => 0.0,
+                };
+                let item_w = ITEM_PAD_X * 2.0 + idx_w + 3.0 + cand_w + if tag_label.is_some() { tag_w + 4.0 } else { 0.0 };
+
+                let (ix, iy, ty) = if is_vertical {
+                    let ry = row_top + i as f32 * (VERTICAL_ROW_HEIGHT + VERTICAL_ROW_GAP);
+                    (PAD_X + ITEM_PAD_X, ry + 5.5, ry + 4.0)
+                } else {
+                    (cursor_x + ITEM_PAD_X, row_top + 7.0, row_top + 5.0)
+                };
 
                 if let Some((l, _)) = idx_layout {
                     rt.DrawTextLayout(
-                        D2D_POINT_2F {
-                            x: cursor_x + ITEM_PAD_X,
-                            y: row_top + 7.0,
-                        },
+                        D2D_POINT_2F { x: ix, y: iy },
                         &l,
                         if is_sel { &idx_sel_brush } else { &idx_brush },
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -1870,8 +1980,8 @@ fn paint_window(
                 if let Some((l, _)) = cand_layout {
                     rt.DrawTextLayout(
                         D2D_POINT_2F {
-                            x: cursor_x + ITEM_PAD_X + idx_w + 3.0,
-                            y: row_top + 5.0,
+                            x: ix + idx_w + 3.0,
+                            y: ty,
                         },
                         &l,
                         if is_sel { &txt_sel_brush } else { &txt_brush },
@@ -1879,15 +1989,53 @@ fn paint_window(
                     );
                 }
 
-                cursor_x += item_w + CANDIDATE_GAP;
+                if let Some(tag) = tag_label {
+                    let bx = if is_vertical {
+                        dip_w - PAD_X - ITEM_PAD_X - tag_w
+                    } else {
+                        ix + idx_w + 3.0 + cand_w + 4.0
+                    };
+                    let by = ty + 3.0;
+                    let bh = 15.0;
+                    let brr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: bx,
+                            top: by,
+                            right: bx + tag_w,
+                            bottom: by + bh,
+                        },
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    };
+                    rt.FillRoundedRectangle(&brr, &mode_bg_brush);
+                    rt.DrawRoundedRectangle(&brr, &mode_rim_brush, 0.7, None);
+                    if let Some((tl, tm)) = ws.resources.create_layout(tag, &ws.resources.mode_format, tag_w) {
+                        rt.DrawTextLayout(
+                            D2D_POINT_2F {
+                                x: bx + (tag_w - tm.widthIncludingTrailingWhitespace) * 0.5,
+                                y: by + (bh - tm.height) * 0.5 - 0.5,
+                            },
+                            &tl,
+                            &aux_lbl_brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        );
+                    }
+                }
+
+                if !is_vertical {
+                    cursor_x += item_w + CANDIDATE_GAP;
+                }
             }
         }
 
         // Dedicated bottom AuxSlot row (strictly vertical downward breath reveal).
         if let Some(ref aux) = snap.aux_slot {
             if aux_alpha > 0.01 {
-                let base_bottom =
-                    compute_window_dip_height(!comp.candidates.is_empty(), false) - PAD_Y;
+                let base_bottom = compute_window_dip_height_for_layout(
+                    comp.candidates.len(),
+                    snap.layout,
+                    0.0,
+                ) - PAD_Y;
                 let clip_rect = D2D_RECT_F {
                     left: 0.0,
                     top: base_bottom,
@@ -2063,6 +2211,18 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(1)
         }
+        WM_DPICHANGED => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
+            if !ptr.is_null() {
+                let new_dpi = (wparam.0 & 0xFFFF) as f32;
+                if new_dpi > 0.0 {
+                    (*ptr).resources.dpi = new_dpi;
+                }
+                (*ptr).last_rendered = None;
+                measure_and_position(hwnd, &mut *ptr);
+            }
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_APP_UPDATE => {
@@ -2143,16 +2303,79 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn try_apply_dwm_polarity(hwnd: HWND, is_game_mode: bool) {
-    // Gracefully ignored on Windows 10 where Win11 DWM backdrop/corner attributes are unsupported.
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: u32,
+    accent_flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attrib: u32,
+    pv_data: *mut c_void,
+    cb_data: usize,
+}
+
+unsafe fn try_apply_win10_acrylic(hwnd: HWND, enable: bool, is_light: bool) {
+    let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else {
+        return;
+    };
+    let Some(proc) = GetProcAddress(user32, windows::core::s!("SetWindowCompositionAttribute")) else {
+        return;
+    };
+    type FnSetWca = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+    let set_wca: FnSetWca = std::mem::transmute(proc);
+    let mut policy = if enable {
+        AccentPolicy {
+            // ACCENT_ENABLE_ACRYLICBLURBEHIND = 4, subtle tint ABGR
+            accent_state: 4,
+            accent_flags: 2,
+            gradient_color: if is_light { 0xCC_E8_F2_F6 } else { 0xB8_10_0A_0D },
+            animation_id: 0,
+        }
+    } else {
+        AccentPolicy {
+            accent_state: 0,
+            accent_flags: 0,
+            gradient_color: 0,
+            animation_id: 0,
+        }
+    };
+    let mut data = WindowCompositionAttribData {
+        attrib: 19, // WCA_ACCENT_POLICY
+        pv_data: &mut policy as *mut _ as *mut c_void,
+        cb_data: size_of::<AccentPolicy>(),
+    };
+    let _ = set_wca(hwnd, &mut data);
+}
+
+fn try_apply_dwm_polarity(hwnd: HWND, is_game_mode: bool, is_light_theme: bool) {
     let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
-    let dark: i32 = 1;
+    let dark: i32 = if is_light_theme && !is_game_mode { 0 } else { 1 };
     let backdrop: DWM_SYSTEMBACKDROP_TYPE = if is_game_mode {
         DWMSBT_NONE
     } else {
         DWMSBT_TRANSIENTWINDOW
     };
+    let margins = if is_game_mode {
+        MARGINS {
+            cxLeftWidth: 0,
+            cxRightWidth: 0,
+            cyTopHeight: 0,
+            cyBottomHeight: 0,
+        }
+    } else {
+        MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        }
+    };
     unsafe {
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -2165,12 +2388,16 @@ fn try_apply_dwm_polarity(hwnd: HWND, is_game_mode: bool) {
             &dark as *const _ as *const c_void,
             size_of::<i32>() as u32,
         );
-        let _ = DwmSetWindowAttribute(
+        let ok = DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE,
             &backdrop as *const _ as *const c_void,
             size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-        );
+        )
+        .is_ok();
+        if !ok {
+            try_apply_win10_acrylic(hwnd, !is_game_mode, is_light_theme);
+        }
     }
 }
 
@@ -2221,7 +2448,7 @@ fn run_ui_thread(snapshot: Arc<Mutex<UiSnapshot>>, ready_tx: mpsc::SyncSender<Re
         }
     };
 
-    try_apply_dwm_polarity(hwnd, false);
+    try_apply_dwm_polarity(hwnd, false, false);
 
     let resources = match WindowResources::new(hwnd) {
         Ok(r) => r,
@@ -2316,6 +2543,7 @@ mod tests {
             has_focus,
             aux_slot,
             theme: DaimonTheme::CrimsonObsidian,
+            layout: CandidateLayout::Horizontal,
             caret_smoothness: 2,
         }
     }

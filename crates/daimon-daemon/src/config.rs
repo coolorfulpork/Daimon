@@ -31,6 +31,7 @@ pub struct DaemonConfig {
     pub default_mode: InputMode,
     pub game_shield: bool,
     pub theme: String,
+    pub candidate_layout: String,
     pub caret_smoothness: u8,
     pub ai_provider: String,
     pub translate_target_lang: String,
@@ -51,6 +52,7 @@ impl Default for DaemonConfig {
             default_mode: InputMode::Chinese,
             game_shield: true,
             theme: "crimson_obsidian".to_owned(),
+            candidate_layout: "horizontal".to_owned(),
             caret_smoothness: 2,
             ai_provider: "deepseek".to_owned(),
             translate_target_lang: "en".to_owned(),
@@ -124,8 +126,21 @@ impl DaemonConfig {
                 }
                 "theme" => {
                     let trimmed = val.trim();
-                    if matches!(trimmed, "crimson_obsidian" | "aurelia_gold" | "lunar_frost") {
+                    if matches!(
+                        trimmed,
+                        "crimson_obsidian"
+                            | "amethyst_night"
+                            | "ivory_gold"
+                            | "aurelia_gold"
+                            | "lunar_frost"
+                    ) {
                         cfg.theme = trimmed.to_owned();
+                    }
+                }
+                "candidate_layout" => {
+                    let trimmed = val.trim();
+                    if matches!(trimmed, "horizontal" | "vertical") {
+                        cfg.candidate_layout = trimmed.to_owned();
                     }
                 }
                 "caret_smoothness" => {
@@ -178,6 +193,7 @@ impl DaemonConfig {
              default_mode = \"{}\"\n\
              game_shield = {}\n\
              theme = \"{}\"\n\
+             candidate_layout = \"{}\"\n\
              caret_smoothness = {}\n\
              ai_provider = \"{}\"\n\
              translate_target_lang = \"{}\"\n\
@@ -193,6 +209,7 @@ impl DaemonConfig {
             format_input_mode(self.default_mode),
             self.game_shield,
             escape_toml_string(&self.theme),
+            escape_toml_string(&self.candidate_layout),
             self.caret_smoothness.clamp(1, 3),
             escape_toml_string(&self.ai_provider),
             escape_toml_string(&self.translate_target_lang),
@@ -462,6 +479,7 @@ mod tests {
             default_mode: InputMode::English,
             game_shield: false,
             theme: "aurelia_gold".to_owned(),
+            candidate_layout: "vertical".to_owned(),
             caret_smoothness: 3,
             ai_provider: "openai".to_owned(),
             translate_target_lang: "ja".to_owned(),
@@ -540,6 +558,7 @@ mod tests {
             default_mode: InputMode::Chinese,
             game_shield: true,
             theme: "lunar_frost".to_owned(),
+            candidate_layout: "horizontal".to_owned(),
             caret_smoothness: 1,
             ai_provider: "custom".to_owned(),
             translate_target_lang: "en".to_owned(),

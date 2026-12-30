@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod ai_presets;
+mod assets_v15;
 mod emblem;
 mod ipc_client;
 mod settings_store;
@@ -19,6 +20,9 @@ use std::io::Read;
 use std::path::PathBuf;
 use windows::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+};
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +116,9 @@ fn apply_api_key_from_reader<R: Read>(
 }
 
 fn main() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let opts = parse_args_from(std::env::args().skip(1));
 
     if opts.show_version {

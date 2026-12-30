@@ -220,11 +220,37 @@ pub fn compile_and_write_snapshot(
     CompiledDict::write_atomic(&snapshot_path, validated.as_bytes())
         .map_err(|e| CompileError::DictFormat(e.to_string()))?;
 
-    // Atomically update active_dict.txt pointer so daemon always opens the newest snapshot.
+    // Atomically update active_dict.txt pointer via flush + sync_all + MoveFileExW.
     let pointer_path = data_dir.join("active_dict.txt");
-    let pointer_tmp = data_dir.join("active_dict.txt.tmp");
-    if std::fs::write(&pointer_tmp, versioned_name.as_bytes()).is_ok() {
-        let _ = std::fs::rename(&pointer_tmp, &pointer_path);
+    let pointer_tmp = data_dir.join(format!("active_dict.txt.tmp.{}", std::process::id()));
+    let write_ok = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&pointer_tmp)?;
+        f.write_all(versioned_name.as_bytes())?;
+        f.flush()?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if write_ok.is_ok() {
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src_w = HSTRING::from(pointer_tmp.as_os_str());
+        let dst_w = HSTRING::from(pointer_path.as_os_str());
+        if unsafe {
+            MoveFileExW(
+                &src_w,
+                &dst_w,
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        }
+        .is_err()
+        {
+            let _ = std::fs::remove_file(&pointer_tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&pointer_tmp);
     }
 
     // Best-effort cleanup of stale versioned snapshots and legacy active.ddict.

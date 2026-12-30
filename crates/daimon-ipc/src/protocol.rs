@@ -118,6 +118,9 @@ pub enum IpcRequest {
         model: String,
         api_key_dpapi_hex: String,
     },
+    /// Pure read-only key probe sent by TSF `OnTestKeyDown` / `OnTestKeyUp`.
+    /// Never mutates session state, habits, auxiliary slots, or candidate UI.
+    TestKey(KeyEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +162,7 @@ const TAG_REQ_RELOAD_SNAPSHOT: u8 = 0x07;
 const TAG_REQ_GET_STATS: u8 = 0x08;
 const TAG_REQ_RELOAD_CONFIG: u8 = 0x09;
 const TAG_REQ_TEST_AI: u8 = 0x0A;
+const TAG_REQ_TEST_KEY: u8 = 0x0B;
 
 const TAG_RESP_ACK: u8 = 0x81;
 const TAG_RESP_ACTION_PASS: u8 = 0x82;
@@ -263,6 +267,13 @@ impl IpcRequest {
                 write_str(&mut buf, model);
                 write_str(&mut buf, api_key_dpapi_hex);
             }
+            Self::TestKey(k) => {
+                buf.push(TAG_REQ_TEST_KEY);
+                buf.extend_from_slice(&k.virtual_key.to_le_bytes());
+                buf.extend_from_slice(&k.scan_code.to_le_bytes());
+                buf.push(k.modifiers);
+                buf.push(u8::from(k.is_key_up));
+            }
         }
         buf
     }
@@ -307,6 +318,12 @@ impl IpcRequest {
                 model: cursor.read_string()?,
                 api_key_dpapi_hex: cursor.read_string()?,
             },
+            TAG_REQ_TEST_KEY => Self::TestKey(KeyEvent {
+                virtual_key: cursor.read_u16()?,
+                scan_code: cursor.read_u16()?,
+                modifiers: cursor.read_u8()?,
+                is_key_up: cursor.read_bool()?,
+            }),
             _ => return Err(DecodeError::InvalidTag(tag)),
         };
         cursor.finish()?;
@@ -595,6 +612,14 @@ mod tests {
 
     #[test]
     fn request_key_focus_caret_and_reset_roundtrip() {
+        let test_key_req = IpcRequest::TestKey(KeyEvent {
+            virtual_key: 0x4E,
+            scan_code: 0x31,
+            modifiers: modifiers::SHIFT,
+            is_key_up: false,
+        });
+        assert_eq!(IpcRequest::decode(&test_key_req.encode()).unwrap(), test_key_req);
+
         let key_req = IpcRequest::Key(KeyEvent {
             virtual_key: 0x41,
             scan_code: 0x1E,

@@ -456,7 +456,8 @@ impl HabitStore {
     }
 
     /// Computes the time-decayed unigram score adjustment for `(pinyin, text)` at `now_secs`.
-    /// May be negative if the candidate was retracted via backspace-after-commit.
+    /// Single-character CJK boosts are strictly capped below `WORD_BOUNDARY_COST` (350) so a
+    /// 1-time single-char habit can never overpower multi-char dictionary words (e.g. `显示`).
     pub fn unigram_boost(&self, pinyin: &str, text: &str, now_secs: u64) -> i32 {
         let compact = normalize_pinyin(pinyin)
             .map(|(c, _)| c)
@@ -467,8 +468,12 @@ impl HabitStore {
         let factor = decay_factor(rec.last_ts, now_secs, self.half_life_secs);
         let eff_count = rec.count * factor;
         let eff_penalty = rec.penalty * factor;
-        let pos = (eff_count.ln_1p() * 680.0).round() as i32;
-        let neg = (eff_penalty * 180.0).round() as i32;
+        let pos = if text.chars().count() == 1 && contains_cjk(text) {
+            ((eff_count.ln_1p() * 95.0).round() as i32).min(150)
+        } else {
+            ((eff_count.ln_1p() * 420.0).round() as i32).min(950)
+        };
+        let neg = (eff_penalty * 240.0).round() as i32;
         pos - neg
     }
 
@@ -486,6 +491,37 @@ impl HabitStore {
         let factor = decay_factor(rec.last_ts, now_secs, self.half_life_secs);
         let eff = rec.count * factor;
         (eff.ln_1p() * 340.0).round() as i32
+    }
+
+    /// Returns the highest-ranked learned successor words following `prev_word`.
+    pub fn predict_next_words(
+        &self,
+        prev_word: &str,
+        now_secs: u64,
+        limit: usize,
+    ) -> Vec<(String, i32)> {
+        if prev_word.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let mut items: Vec<(String, i32)> = self
+            .bigrams
+            .iter()
+            .filter(|((prev, next), _)| {
+                prev == prev_word && !self.suppressed.contains(&(String::new(), next.clone()))
+            })
+            .filter_map(|((_, next), rec)| {
+                let factor = decay_factor(rec.last_ts, now_secs, self.half_life_secs);
+                let eff = rec.count * factor;
+                if eff < 0.35 {
+                    None
+                } else {
+                    Some((next.clone(), (eff.ln_1p() * 340.0).round() as i32))
+                }
+            })
+            .collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        items.truncate(limit);
+        items
     }
 
     /// Looks up auto-formed / learned words matching an exact compact pinyin key.
@@ -611,7 +647,7 @@ impl HabitStore {
         word: &str,
         now_secs: u64,
     ) {
-        self.promote_learned_word_with_base(compact_key, syllables, word, 780, now_secs);
+        self.promote_learned_word_with_base(compact_key, syllables, word, 480, now_secs);
         let uni = self
             .unigrams
             .entry((compact_key.to_owned(), word.to_owned()))
@@ -644,7 +680,7 @@ impl HabitStore {
                 freq: base_freq,
             });
         entry.freq = entry.freq.max(base_freq);
-        entry.freq = (entry.freq + 40).min(1200);
+        entry.freq = (entry.freq + 60).min(1100);
     }
 
     fn serialize(&self) -> String {

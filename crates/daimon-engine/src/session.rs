@@ -319,6 +319,137 @@ impl InputSession {
         self.handle_key_at(event, HabitStore::now_secs())
     }
 
+    /// Pure read-only predicate predicting whether `handle_key_at(event)` would
+    /// consume `event`. Never mutates session state, quotes, habits, or composition.
+    pub fn would_consume_key(&self, event: KeyEvent) -> bool {
+        if self.is_password {
+            return false;
+        }
+        if self.game_profile.is_some() && !self.in_game_chat {
+            return false;
+        }
+        if self.mode == InputMode::GamePassThrough {
+            return false;
+        }
+
+        if is_shift_vk(event.virtual_key) {
+            if self.should_block_left_shift_toggle(event) {
+                return false;
+            }
+            if !event.is_key_up {
+                return false;
+            }
+            return self.shift_tap_armed && self.mode == InputMode::Chinese && !self.preedit.is_empty();
+        }
+
+        if self.in_game_chat {
+            if is_right_alt_event(event) {
+                return !event.is_key_up && (event.modifiers & modifiers::CTRL) == 0;
+            }
+            if !event.is_key_up {
+                let ctrl_held = (event.modifiers & modifiers::CTRL) != 0;
+                let alt_held = (event.modifiers & modifiers::ALT) != 0;
+                if event.virtual_key == VK_SPACE && ctrl_held && !alt_held {
+                    return true;
+                }
+                if self.preedit.is_empty() && !ctrl_held && !alt_held {
+                    let auto_return = self
+                        .game_profile
+                        .as_ref()
+                        .map(|p| p.auto_return_to_english_on_send)
+                        .unwrap_or(true);
+                    if (event.virtual_key == VK_RETURN && auto_return)
+                        || event.virtual_key == VK_ESCAPE
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        if event.is_key_up || self.mode == InputMode::English {
+            return false;
+        }
+
+        let ctrl_held = (event.modifiers & modifiers::CTRL) != 0;
+        let alt_held = (event.modifiers & modifiers::ALT) != 0;
+        let shift_held = (event.modifiers & modifiers::SHIFT) != 0;
+        let caps_lock = (event.modifiers & modifiers::CAPS_LOCK) != 0;
+
+        if !self.preedit.is_empty() && event.virtual_key == VK_DELETE && ctrl_held && !alt_held {
+            return true;
+        }
+        if ctrl_held || alt_held {
+            return false;
+        }
+        if self.preedit.is_empty() && caps_lock {
+            return false;
+        }
+
+        if self.preedit.is_empty() {
+            if event.virtual_key == VK_BACK {
+                return false;
+            }
+            if !shift_held && (0x30..=0x39).contains(&event.virtual_key) {
+                return false;
+            }
+            if self.last_committed_digit
+                && ((!shift_held && event.virtual_key == VK_OEM_PERIOD)
+                    || (shift_held && event.virtual_key == VK_OEM_1))
+            {
+                return true;
+            }
+            if is_chinese_punctuation_vk(event.virtual_key, shift_held) {
+                return true;
+            }
+            if shift_held {
+                return false;
+            }
+            return (0x41..=0x5A).contains(&event.virtual_key);
+        }
+
+        // Active composition
+        if is_url_or_email(&self.preedit) {
+            return matches!(
+                event.virtual_key,
+                VK_SPACE | VK_RETURN | VK_BACK | VK_ESCAPE
+            ) || vk_to_url_char(event.virtual_key, shift_held).is_some();
+        }
+        if shift_held && event.virtual_key == 0x32 {
+            return true;
+        }
+        if shift_held
+            && event.virtual_key == VK_OEM_1
+            && (self.preedit.eq_ignore_ascii_case("http")
+                || self.preedit.eq_ignore_ascii_case("https"))
+        {
+            return true;
+        }
+        if !shift_held && event.virtual_key == VK_OEM_PERIOD {
+            return true;
+        }
+        if !shift_held
+            && event.virtual_key == VK_OEM_1
+            && self
+                .decoder_config
+                .scheme
+                .accepts_preedit_char(';', self.preedit.len())
+        {
+            return true;
+        }
+        if self.preedit.contains('.') && !shift_held && event.virtual_key == VK_OEM_MINUS {
+            return true;
+        }
+
+        match event.virtual_key {
+            0x41..=0x5A | VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_BACK | VK_DELETE
+            | VK_ESCAPE | VK_RETURN | VK_SPACE | VK_UP | VK_DOWN | VK_OEM_MINUS | VK_PRIOR
+            | VK_OEM_PLUS | VK_NEXT => true,
+            0x30..=0x39 if !shift_held => true,
+            _ => false,
+        }
+    }
+
     /// Processes a key event at an explicit Unix timestamp (for deterministic testing).
     pub fn handle_key_at(&mut self, event: KeyEvent, now_secs: u64) -> IpcResponse {
         // Password fields strictly bypass IME processing and learning.
@@ -978,8 +1109,12 @@ impl InputSession {
         let global_idx = self.page_index * self.page_size + index_on_page;
         if let Some(m) = self.candidates.get(global_idx).cloned() {
             let consume_len = m.matched_len.min(self.preedit.len());
+            let is_recommendation = m.comment.as_deref() == Some("荐");
             if !self.is_password {
-                if !m.syllables.is_empty() && !m.compact_key.is_empty() {
+                if is_recommendation {
+                    // Preserve chained next-word prediction across consecutive commits.
+                    self.last_committed_word = Some(m.text.clone());
+                } else if !m.syllables.is_empty() && !m.compact_key.is_empty() {
                     if let Ok(mut h) = self.habits.lock() {
                         h.record_commit_at(
                             &m.compact_key,
@@ -1232,6 +1367,40 @@ fn map_raw_caret_to_display(display: &str, raw_caret: usize) -> usize {
         seen_raw += 1;
     }
     display.chars().count()
+}
+
+fn is_chinese_punctuation_vk(vk: u16, shift_held: bool) -> bool {
+    if shift_held {
+        matches!(
+            vk,
+            VK_OEM_4
+                | VK_OEM_6
+                | VK_OEM_1
+                | VK_OEM_2
+                | 0x31
+                | 0x34
+                | 0x36
+                | 0x39
+                | 0x30
+                | VK_OEM_COMMA
+                | VK_OEM_PERIOD
+                | VK_OEM_MINUS
+                | VK_OEM_3
+                | VK_OEM_7
+        )
+    } else {
+        matches!(
+            vk,
+            VK_OEM_COMMA
+                | VK_OEM_PERIOD
+                | VK_OEM_1
+                | VK_OEM_4
+                | VK_OEM_6
+                | VK_OEM_5
+                | VK_OEM_3
+                | VK_OEM_7
+        )
+    }
 }
 
 fn is_shift_vk(vk: u16) -> bool {

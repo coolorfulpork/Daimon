@@ -245,6 +245,31 @@ fn headless_pipe_typing_loop_commits_nihao_and_handles_uiless_and_reset() {
         other => panic!("expected Ack, got {other:?}"),
     }
 
+    // Verify `TestKey` is purely read-only: 3x TestKey('n') + 1x Key('n') yields "n" (never "nn").
+    let key_n = KeyEvent {
+        virtual_key: b'N' as u16,
+        scan_code: 0x31,
+        modifiers: 0,
+        is_key_up: false,
+    };
+    for _ in 0..3 {
+        let tk = client.send(&IpcRequest::TestKey(key_n));
+        assert!(matches!(
+            tk,
+            IpcResponse::Action(daimon_ipc::protocol::KeyAction::Consumed { commit_text: None })
+        ));
+    }
+    let resp_n = client.send(&IpcRequest::Key(key_n));
+    match resp_n {
+        IpcResponse::StateUpdate {
+            consume: true,
+            composition: Some(comp),
+            ..
+        } => assert_eq!(comp.preedit, "n"),
+        other => panic!("unexpected response after TestKey probes: {other:?}"),
+    }
+    let _ = client.send(&IpcRequest::Reset);
+
     // Type "nihao".
     let last_resp = type_ascii(&client, "nihao");
     match last_resp.unwrap() {

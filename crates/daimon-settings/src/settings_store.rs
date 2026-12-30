@@ -40,6 +40,7 @@ pub struct SettingsConfig {
     pub mixed_english: bool,
     pub default_mode: InputMode,
     pub theme: String,
+    pub candidate_layout: String,
     pub caret_smoothness: u8,
     pub ai_provider: String,
     pub translate_target_lang: String,
@@ -60,6 +61,7 @@ impl Default for SettingsConfig {
             mixed_english: true,
             default_mode: InputMode::Chinese,
             theme: "crimson_obsidian".to_owned(),
+            candidate_layout: "horizontal".to_owned(),
             caret_smoothness: 2,
             ai_provider: "deepseek".to_owned(),
             translate_target_lang: "en".to_owned(),
@@ -159,8 +161,21 @@ impl SettingsConfig {
                 }
                 "theme" => {
                     let trimmed = val.trim();
-                    if matches!(trimmed, "crimson_obsidian" | "aurelia_gold" | "lunar_frost") {
+                    if matches!(
+                        trimmed,
+                        "crimson_obsidian"
+                            | "amethyst_night"
+                            | "ivory_gold"
+                            | "aurelia_gold"
+                            | "lunar_frost"
+                    ) {
                         cfg.theme = trimmed.to_owned();
+                    }
+                }
+                "candidate_layout" => {
+                    let trimmed = val.trim();
+                    if matches!(trimmed, "horizontal" | "vertical") {
+                        cfg.candidate_layout = trimmed.to_owned();
                     }
                 }
                 "caret_smoothness" => {
@@ -217,6 +232,7 @@ impl SettingsConfig {
              mixed_english = {}\n\
              default_mode = \"{}\"\n\
              theme = \"{}\"\n\
+             candidate_layout = \"{}\"\n\
              caret_smoothness = {}\n\
              ai_provider = \"{}\"\n\
              translate_target_lang = \"{}\"\n\
@@ -232,6 +248,7 @@ impl SettingsConfig {
             self.mixed_english,
             format_input_mode(self.default_mode),
             escape_toml_string(&self.theme),
+            escape_toml_string(&self.candidate_layout),
             self.caret_smoothness.clamp(1, 3),
             escape_toml_string(&self.ai_provider),
             escape_toml_string(target_lang),
@@ -738,6 +755,7 @@ mod tests {
             mixed_english: false,
             default_mode: InputMode::English,
             theme: "aurelia_gold".to_owned(),
+            candidate_layout: "vertical".to_owned(),
             caret_smoothness: 3,
             ai_provider: "openai".to_owned(),
             translate_target_lang: "ja".to_owned(),
@@ -821,6 +839,7 @@ mod tests {
             mixed_english: true,
             default_mode: InputMode::Chinese,
             theme: "crimson_obsidian".to_owned(),
+            candidate_layout: "horizontal".to_owned(),
             caret_smoothness: 2,
             ai_provider: "openai".to_owned(),
             translate_target_lang: "en".to_owned(),

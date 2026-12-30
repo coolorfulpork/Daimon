@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use daimon_ipc::protocol::{
     modifiers, CaretRect, CompositionState, IpcRequest, IpcResponse, KeyAction, KeyEvent,
@@ -10,7 +11,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetKeyState, VK_CAPITAL, VK_CONTROL, VK_LSHIFT, VK_MENU, VK_RMENU, VK_RSHIFT, VK_SHIFT,
 };
 use windows::Win32::UI::TextServices::{
     ITfCandidateListUIElement, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl,
@@ -82,11 +83,53 @@ impl IClassFactory_Impl for DaimonClassFactory_Impl {
     }
 }
 
-struct PendingKeyResponse {
-    wparam: usize,
-    lparam: isize,
-    is_key_up: bool,
-    response: IpcResponse,
+const VK_TAB_CODE: u16 = 0x09;
+const DUP_WINDOW_NO_KEYUP: Duration = Duration::from_millis(40);
+const DUP_WINDOW_HARD: Duration = Duration::from_millis(16);
+
+struct LastConsumedDown {
+    vk: u16,
+    scan_code: u16,
+    at: Instant,
+    saw_key_up: bool,
+}
+
+fn is_modifier_vk(vk: u16) -> bool {
+    vk == VK_SHIFT.0
+        || vk == VK_LSHIFT.0
+        || vk == VK_RSHIFT.0
+        || vk == VK_MENU.0
+        || vk == VK_RMENU.0
+        || vk == VK_CONTROL.0
+}
+
+fn needs_keyup_ipc(vk: u16) -> bool {
+    vk == VK_SHIFT.0
+        || vk == VK_LSHIFT.0
+        || vk == VK_RSHIFT.0
+        || vk == VK_MENU.0
+        || vk == VK_RMENU.0
+        || vk == VK_TAB_CODE
+}
+
+/// Detects duplicate non-repeat `OnKeyDown` deliveries emitted by Chromium/CEF
+/// hosts (e.g. Steam Friends chat) or secondary-monitor focus transitions.
+fn is_duplicate_keydown(
+    prev: Option<(u16, u16, Duration, bool)>,
+    vk: u16,
+    scan: u16,
+    is_os_repeat: bool,
+) -> bool {
+    if is_os_repeat || is_modifier_vk(vk) {
+        return false;
+    }
+    let Some((p_vk, p_scan, elapsed, saw_key_up)) = prev else {
+        return false;
+    };
+    if p_vk != vk || p_scan != scan {
+        return false;
+    }
+    (!saw_key_up && elapsed < DUP_WINDOW_NO_KEYUP) || elapsed < DUP_WINDOW_HARD
 }
 
 struct ServiceState {
@@ -98,7 +141,7 @@ struct ServiceState {
     ui_element: Option<ITfUIElement>,
     ui_element_id: Option<u32>,
     host_renders_ui: bool,
-    pending_key: Option<PendingKeyResponse>,
+    last_consumed_down: Option<LastConsumedDown>,
     is_password: bool,
     keyboard_disabled: bool,
 }
@@ -114,7 +157,7 @@ impl ServiceState {
             ui_element: None,
             ui_element_id: None,
             host_renders_ui: false,
-            pending_key: None,
+            last_consumed_down: None,
             is_password: false,
             keyboard_disabled: false,
         }
@@ -151,7 +194,7 @@ impl DaimonTextService {
         let (thread_mgr, client_id) = match self.state.lock() {
             Ok(mut st) => {
                 st.doc_mgr = pdimfocus.cloned();
-                st.pending_key = None;
+                st.last_consumed_down = None;
                 (st.thread_mgr.clone(), st.client_id)
             }
             Err(_) => return,
@@ -227,28 +270,34 @@ impl DaimonTextService {
         }
 
         let key = build_key_event(wparam, lparam, is_key_up);
+        if is_key_up && !needs_keyup_ipc(key.virtual_key) {
+            return FALSE;
+        }
+
+        let is_os_repeat = (lparam.0 & 0x4000_0000) != 0;
         let Ok(mut st) = self.state.lock() else {
             return FALSE;
         };
 
         if st.is_password || st.keyboard_disabled {
-            st.pending_key = None;
             return FALSE;
         }
 
-        let Some(resp) = st.pipe.request(&IpcRequest::Key(key)) else {
-            st.pending_key = None;
+        if !is_key_up {
+            let prev = st
+                .last_consumed_down
+                .as_ref()
+                .map(|p| (p.vk, p.scan_code, p.at.elapsed(), p.saw_key_up));
+            if is_duplicate_keydown(prev, key.virtual_key, key.scan_code, is_os_repeat) {
+                return TRUE;
+            }
+        }
+
+        let Some(resp) = st.pipe.request(&IpcRequest::TestKey(key)) else {
             return FALSE;
         };
 
-        let consume = response_should_consume(&resp);
-        st.pending_key = Some(PendingKeyResponse {
-            wparam: wparam.0,
-            lparam: lparam.0,
-            is_key_up,
-            response: resp,
-        });
-        if consume {
+        if response_should_consume(&resp) {
             TRUE
         } else {
             FALSE
@@ -268,20 +317,43 @@ impl DaimonTextService {
         }
 
         let key = build_key_event(wparam, lparam, is_key_up);
+        let is_os_repeat = (lparam.0 & 0x4000_0000) != 0;
         let (response, client_id, thread_mgr, doc_mgr) = match self.state.lock() {
             Ok(mut st) => {
                 if st.is_password || st.keyboard_disabled {
-                    st.pending_key = None;
                     return FALSE;
                 }
-                let cached = st.pending_key.take().and_then(|p| {
-                    if p.wparam == wparam.0 && p.lparam == lparam.0 && p.is_key_up == is_key_up {
-                        Some(p.response)
-                    } else {
-                        None
+                if is_key_up {
+                    if let Some(ref mut prev) = st.last_consumed_down {
+                        if prev.vk == key.virtual_key && prev.scan_code == key.scan_code {
+                            prev.saw_key_up = true;
+                        }
                     }
-                });
-                let resp = cached.or_else(|| st.pipe.request(&IpcRequest::Key(key)));
+                    if !needs_keyup_ipc(key.virtual_key) {
+                        return FALSE;
+                    }
+                } else {
+                    let prev = st
+                        .last_consumed_down
+                        .as_ref()
+                        .map(|p| (p.vk, p.scan_code, p.at.elapsed(), p.saw_key_up));
+                    if is_duplicate_keydown(prev, key.virtual_key, key.scan_code, is_os_repeat) {
+                        return TRUE;
+                    }
+                }
+
+                let resp = st.pipe.request(&IpcRequest::Key(key));
+                if let Some(ref r) = resp {
+                    if !is_key_up && response_should_consume(r) && !is_modifier_vk(key.virtual_key)
+                    {
+                        st.last_consumed_down = Some(LastConsumedDown {
+                            vk: key.virtual_key,
+                            scan_code: key.scan_code,
+                            at: Instant::now(),
+                            saw_key_up: false,
+                        });
+                    }
+                }
                 (resp, st.client_id, st.thread_mgr.clone(), st.doc_mgr.clone())
             }
             Err(_) => return FALSE,
@@ -455,7 +527,7 @@ impl DaimonTextService {
                 if !matches_active {
                     (false, None)
                 } else {
-                    st.pending_key = None;
+                    st.last_consumed_down = None;
                     if let Some(dm) = closing_doc {
                         if st.doc_mgr.as_ref() == Some(dm) {
                             st.doc_mgr = None;
@@ -521,7 +593,7 @@ impl ITfTextInputProcessor_Impl for DaimonTextService_Impl {
         let res = catch_unwind(AssertUnwindSafe(|| {
             let (thread_mgr, doc_mgr, client_id, tm_cookie) = match self.state.lock() {
                 Ok(mut st) => {
-                    st.pending_key = None;
+                    st.last_consumed_down = None;
                     st.is_password = false;
                     st.keyboard_disabled = false;
                     let tm = st.thread_mgr.take();
@@ -728,7 +800,7 @@ impl ITfCompositionSink_Impl for DaimonTextService_Impl {
                 *comp = None;
             }
             let thread_mgr = self.state.lock().ok().and_then(|mut st| {
-                st.pending_key = None;
+                st.last_consumed_down = None;
                 let _ = st.pipe.request(&IpcRequest::Reset);
                 st.thread_mgr.clone()
             });
@@ -787,5 +859,52 @@ fn response_should_consume(resp: &IpcResponse) -> bool {
         | IpcResponse::Ok
         | IpcResponse::Stats(_)
         | IpcResponse::AiTestResult { .. } => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_keydown_shield_catches_cef_and_allows_human_taps() {
+        let vk_n = b'N' as u16;
+        let scan_n = 0x31u16;
+
+        // Hard window (<16ms) catches double delivery even if keyup arrived in between.
+        assert!(is_duplicate_keydown(
+            Some((vk_n, scan_n, Duration::from_millis(8), true)),
+            vk_n,
+            scan_n,
+            false
+        ));
+        // Missing keyup window (<40ms) catches Steam/CEF duplicate keydown.
+        assert!(is_duplicate_keydown(
+            Some((vk_n, scan_n, Duration::from_millis(32), false)),
+            vk_n,
+            scan_n,
+            false
+        ));
+        // OS auto-repeat (bit 30) is never suppressed.
+        assert!(!is_duplicate_keydown(
+            Some((vk_n, scan_n, Duration::from_millis(5), false)),
+            vk_n,
+            scan_n,
+            true
+        ));
+        // Normal human double-tap (>=50ms) passes cleanly.
+        assert!(!is_duplicate_keydown(
+            Some((vk_n, scan_n, Duration::from_millis(55), false)),
+            vk_n,
+            scan_n,
+            false
+        ));
+        // Different key passes immediately.
+        assert!(!is_duplicate_keydown(
+            Some((vk_n, scan_n, Duration::from_millis(4), false)),
+            b'I' as u16,
+            0x17,
+            false
+        ));
     }
 }

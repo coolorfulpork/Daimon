@@ -3,7 +3,6 @@
 
 mod compiler;
 mod fetcher;
-mod splash;
 mod sync_card;
 
 use compiler::{

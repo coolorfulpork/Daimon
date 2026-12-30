@@ -437,6 +437,34 @@ fn handle_client(
                     initial_mode: session.mode(),
                 })
             }
+            IpcRequest::TestKey(ev) => {
+                let cur_cfg_gen = config_generation.load(Ordering::Acquire);
+                if cur_cfg_gen != synced_config_gen {
+                    let ecfg = engine.config();
+                    session.set_scheme(ecfg.scheme);
+                    session.set_fuzzy_config(FuzzyConfig::from_flags(
+                        ecfg.fuzzy_pinyin,
+                        ecfg.enable_typo_correction,
+                    ));
+                    session.set_typo_correction(ecfg.enable_typo_correction);
+                    session.set_mixed_english(ecfg.mixed_english);
+                    synced_config_gen = cur_cfg_gen;
+                }
+                let ctrl_or_alt = (ev.modifiers & (modifiers::CTRL | modifiers::ALT)) != 0;
+                let is_composing_chinese = !is_password
+                    && session.mode() == InputMode::Chinese
+                    && session
+                        .composition()
+                        .as_ref()
+                        .is_some_and(|c| !c.preedit.is_empty());
+                let consume = (ev.virtual_key == VK_TAB && !ctrl_or_alt && is_composing_chinese)
+                    || session.would_consume_key(ev);
+                IpcResponse::Action(if consume {
+                    KeyAction::Consumed { commit_text: None }
+                } else {
+                    KeyAction::PassThrough
+                })
+            }
             IpcRequest::Key(ev) => {
                 let key_started = Instant::now();
                 let cur_cfg_gen = config_generation.load(Ordering::Acquire);
@@ -700,7 +728,11 @@ fn handle_client(
                 aux_provider.update_config(AuxConfig::from_daemon_config(&cfg));
                 metrics.update_flags(cfg.offline_only, cfg.game_shield);
                 if let Some(ref handle) = ui {
-                    handle.update_appearance(&cfg.theme, cfg.caret_smoothness);
+                    handle.update_appearance(
+                        &cfg.theme,
+                        cfg.caret_smoothness,
+                        &cfg.candidate_layout,
+                    );
                 }
                 config_generation.fetch_add(1, Ordering::AcqRel);
                 log_diag("ipc.reload_config_ok", None, Some(0));
