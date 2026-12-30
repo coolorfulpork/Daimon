@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod ai_presets;
+mod emblem;
 mod ipc_client;
 mod settings_store;
 mod splash;

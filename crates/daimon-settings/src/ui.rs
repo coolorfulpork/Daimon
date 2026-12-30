@@ -12,6 +12,7 @@
 //! (`WS_CLIPCHILDREN` + hover-index invalidation guard). Exits to 0 MB on close.
 
 use crate::ai_presets::{find_preset, AI_PRESETS};
+use crate::emblem::{self, SigilStyle};
 use crate::ipc_client::{fetch_daemon_stats, send_reload_config, send_test_ai_connection};
 use crate::settings_store::{zeroize_string, zeroize_u16, SettingsConfig};
 use daimon_engine::{GameProfileRegistry, PinyinScheme};
@@ -83,9 +84,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const WINDOW_CLASS: PCWSTR = w!("DaimonImeSettingsHubV3");
 const WINDOW_TITLE: PCWSTR = w!("Daimon IME 控制中心");
 
-const WIN_W_DIP: f32 = 1060.0;
-const WIN_H_DIP: f32 = 680.0;
-const RAIL_W: f32 = 88.0;
+const WIN_W_DIP: f32 = 1100.0;
+const WIN_H_DIP: f32 = 700.0;
+const RAIL_W: f32 = 104.0;
 const PAD: f32 = 24.0;
 const MAIN_X: f32 = RAIL_W + PAD;
 const MAIN_W: f32 = WIN_W_DIP - RAIL_W - PAD * 2.0;
@@ -118,37 +119,42 @@ const fn c_rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     }
 }
 
-// 4-step dark glass hierarchy (dashboard-layout-skill §3.1) + restrained Daimon Crimson/Gold.
-const BG_CANVAS: D2D1_COLOR_F = c_rgb(0x05, 0x05, 0x06);
-const BG_RAIL: D2D1_COLOR_F = c_rgb(0x0B, 0x0C, 0x0F);
-const BG_CARD_TOP: D2D1_COLOR_F = c_rgb(0x1E, 0x1F, 0x23);
-const BG_CARD_BOT: D2D1_COLOR_F = c_rgb(0x14, 0x15, 0x18);
-const BG_INSET: D2D1_COLOR_F = c_rgb(0x19, 0x1A, 0x1F);
-const BG_INPUT: D2D1_COLOR_F = c_rgb(0x12, 0x13, 0x17);
-const BORDER_GLASS: D2D1_COLOR_F = c_rgba(0xFF, 0xFF, 0xFF, 0.08);
-const BORDER_TOP_RIM: D2D1_COLOR_F = c_rgba(0xFF, 0xFF, 0xFF, 0.15);
-const HAIRLINE: D2D1_COLOR_F = c_rgba(0xFF, 0xFF, 0xFF, 0.06);
+// Obsidian Sanctuary palette (v0.4 Daimon Eclipse)
+const BG_CANVAS: D2D1_COLOR_F = c_rgb(0x06, 0x05, 0x09);
+const BG_RAIL: D2D1_COLOR_F = c_rgb(0x0A, 0x08, 0x0E);
+const BG_CARD_TOP: D2D1_COLOR_F = c_rgb(0x1B, 0x18, 0x22);
+const BG_CARD_BOT: D2D1_COLOR_F = c_rgb(0x10, 0x0E, 0x15);
+const BG_INSET: D2D1_COLOR_F = c_rgb(0x18, 0x15, 0x1F);
+const BG_INPUT: D2D1_COLOR_F = c_rgb(0x10, 0x0E, 0x15);
+const BORDER_GLASS: D2D1_COLOR_F = c_rgba(0xF0, 0xBD, 0x68, 0.14);
+const BORDER_TOP_RIM: D2D1_COLOR_F = c_rgba(0xF5, 0xD4, 0x8E, 0.34);
+const HAIRLINE: D2D1_COLOR_F = c_rgba(0xFF, 0xF0, 0xD6, 0.08);
 const CRIMSON: D2D1_COLOR_F = c_rgb(0xE6, 0x3E, 0x56);
-const CRIMSON_SOFT: D2D1_COLOR_F = c_rgba(0xE6, 0x3E, 0x56, 0.14);
-const CRIMSON_RIM: D2D1_COLOR_F = c_rgba(0xE6, 0x3E, 0x56, 0.55);
+const CRIMSON_SOFT: D2D1_COLOR_F = c_rgba(0xE6, 0x3E, 0x56, 0.16);
+const CRIMSON_RIM: D2D1_COLOR_F = c_rgba(0xE6, 0x3E, 0x56, 0.62);
 const GOLD: D2D1_COLOR_F = c_rgb(0xF0, 0xBD, 0x68);
+const GOLD_BRIGHT: D2D1_COLOR_F = c_rgb(0xF5, 0xCE, 0x7F);
+const GOLD_DEEP: D2D1_COLOR_F = c_rgb(0xC5, 0x8A, 0x32);
+const GOLD_HOV_TOP: D2D1_COLOR_F = c_rgb(0xFF, 0xE0, 0x9E);
+const GOLD_HOV_BOT: D2D1_COLOR_F = c_rgb(0xD8, 0x9B, 0x3E);
+const FILIGREE_CARD: D2D1_COLOR_F = c_rgba(0xF0, 0xBD, 0x68, 0.42);
 const SUCCESS: D2D1_COLOR_F = c_rgb(0x22, 0xC5, 0x5E);
 const SUCCESS_BG: D2D1_COLOR_F = c_rgba(0x22, 0xC5, 0x5E, 0.14);
 const DANGER: D2D1_COLOR_F = c_rgb(0xEF, 0x44, 0x44);
 const DANGER_BG: D2D1_COLOR_F = c_rgba(0xEF, 0x44, 0x44, 0.14);
-const WHITE_BTN: D2D1_COLOR_F = c_rgb(0xFF, 0xFF, 0xFF);
-const WHITE_BTN_HOVER: D2D1_COLOR_F = c_rgb(0xE8, 0xEA, 0xEE);
-const BTN_DARK_TEXT: D2D1_COLOR_F = c_rgb(0x09, 0x0A, 0x0D);
-const TEXT_PRIMARY: D2D1_COLOR_F = c_rgb(0xF5, 0xF6, 0xF8);
-const TEXT_SECONDARY: D2D1_COLOR_F = c_rgb(0xA1, 0xA6, 0xB3);
-const TEXT_MUTED: D2D1_COLOR_F = c_rgb(0x6B, 0x70, 0x7D);
-const BAR_MUTED: D2D1_COLOR_F = c_rgb(0x25, 0x27, 0x2E);
-const BAR_TOP_TICK: D2D1_COLOR_F = c_rgba(0xFF, 0xFF, 0xFF, 0.22);
-const SWITCH_OFF: D2D1_COLOR_F = c_rgb(0x2C, 0x2E, 0x36);
+const WHITE_BTN: D2D1_COLOR_F = c_rgb(0xF5, 0xCE, 0x7F);
+const WHITE_BTN_HOVER: D2D1_COLOR_F = c_rgb(0xFF, 0xE0, 0x9E);
+const BTN_DARK_TEXT: D2D1_COLOR_F = c_rgb(0x0B, 0x09, 0x0E);
+const TEXT_PRIMARY: D2D1_COLOR_F = c_rgb(0xF8, 0xF3, 0xEC);
+const TEXT_SECONDARY: D2D1_COLOR_F = c_rgb(0xB4, 0xA8, 0xAE);
+const TEXT_MUTED: D2D1_COLOR_F = c_rgb(0x76, 0x6C, 0x75);
+const BAR_MUTED: D2D1_COLOR_F = c_rgb(0x24, 0x20, 0x2B);
+const BAR_TOP_TICK: D2D1_COLOR_F = c_rgba(0xF5, 0xD4, 0x8E, 0.25);
+const SWITCH_OFF: D2D1_COLOR_F = c_rgb(0x2B, 0x26, 0x33);
 
-// Native EDIT control COLORREF (0x00BBGGRR) matching BG_INPUT (#121317).
-const EDIT_BG_COLORREF: u32 = 0x00171312;
-const EDIT_FG_COLORREF: u32 = 0x00F8F6F5;
+// Native EDIT control COLORREF (0x00BBGGRR) matching BG_INPUT (#100E15).
+const EDIT_BG_COLORREF: u32 = 0x00150E10;
+const EDIT_FG_COLORREF: u32 = 0x00ECF3F8;
 
 const GAME_CATALOG: &[(&str, &str, bool)] = &[
     ("cs2.exe", "Counter-Strike 2", false),
@@ -205,6 +211,7 @@ impl RectF {
 enum Action {
     Nav(usize),
     Refresh,
+    ReplaySplash,
     SyncDict,
     SetTheme(&'static str),
     SetScheme(PinyinScheme),
@@ -239,6 +246,8 @@ enum TestStatus {
 struct D2dRes {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
+    fmt_brand: IDWriteTextFormat,
+    fmt_crest: IDWriteTextFormat,
     fmt_title: IDWriteTextFormat,
     fmt_heading: IDWriteTextFormat,
     fmt_body: IDWriteTextFormat,
@@ -290,17 +299,21 @@ impl D2dRes {
             let d = GetDpiForWindow(hwnd);
             if d == 0 { 96.0 } else { d as f32 }
         };
+        let fmt_brand = mk(w!("Georgia"), 12.5, DWRITE_FONT_WEIGHT_BOLD)?;
+        let fmt_crest = mk(w!("Georgia"), 9.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
         let fmt_title = mk(w!("Microsoft YaHei UI"), 22.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
         let fmt_heading = mk(w!("Microsoft YaHei UI"), 14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
         let fmt_body = mk(w!("Microsoft YaHei UI"), 13.0, DWRITE_FONT_WEIGHT_NORMAL)?;
         let fmt_body_bold = mk(w!("Microsoft YaHei UI"), 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
         let fmt_small = mk(w!("Microsoft YaHei UI"), 11.5, DWRITE_FONT_WEIGHT_NORMAL)?;
         let fmt_micro = mk(w!("Microsoft YaHei UI"), 10.5, DWRITE_FONT_WEIGHT_NORMAL)?;
-        let fmt_hero = mk(w!("Segoe UI"), 38.0, DWRITE_FONT_WEIGHT_BOLD)?;
-        let fmt_kpi = mk(w!("Segoe UI"), 22.0, DWRITE_FONT_WEIGHT_BOLD)?;
+        let fmt_hero = mk(w!("Georgia"), 40.0, DWRITE_FONT_WEIGHT_BOLD)?;
+        let fmt_kpi = mk(w!("Georgia"), 22.0, DWRITE_FONT_WEIGHT_BOLD)?;
         Ok(Self {
             factory,
             dwrite,
+            fmt_brand,
+            fmt_crest,
             fmt_title,
             fmt_heading,
             fmt_body,
@@ -389,15 +402,52 @@ impl D2dRes {
                 rt.FillRoundedRectangle(&r.rounded(radius), &grad);
             }
             rt.DrawRoundedRectangle(&r.rounded(radius), br_border, 1.0, None);
-            // Subtle 1px top specular light rim
-            rt.DrawLine(
-                D2D_POINT_2F { x: r.x + radius, y: r.y + 0.8 },
-                D2D_POINT_2F { x: r.x + r.w - radius, y: r.y + 0.8 },
+            // Top-center sacred gold-crimson shimmer hairline
+            emblem::draw_star_divider(
+                &self.factory,
+                rt,
+                r.x + radius,
+                r.x + r.w - radius,
+                r.y + 0.9,
+                0.0,
+                BORDER_TOP_RIM,
                 br_rim,
-                1.0,
+            );
+            // Delicate 6px gold corner filigree brackets
+            if let Ok(br_fil) = rt.CreateSolidColorBrush(&FILIGREE_CARD, None) {
+                emblem::draw_corner_filigree(rt, r.to_d2d(), 6.0, 6.0, &br_fil, 0.9);
+            }
+        }
+    }
+
+    fn draw_sacred_gold_button(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        r: RectF,
+        label: &str,
+        hovered: bool,
+        br_btn_dark: &ID2D1SolidColorBrush,
+        br_rim: &ID2D1SolidColorBrush,
+    ) {
+        let rad = r.h * 0.5;
+        let c0 = if hovered { GOLD_HOV_TOP } else { GOLD_BRIGHT };
+        let c1 = if hovered { GOLD_HOV_BOT } else { GOLD_DEEP };
+        unsafe {
+            if let Some(grad) = self.make_vertical_gradient(rt, r.y, r.y + r.h, c0, c1) {
+                rt.FillRoundedRectangle(&r.rounded(rad), &grad);
+            }
+            if hovered {
+                rt.DrawRoundedRectangle(&r.rounded(rad), br_rim, 1.1, None);
+            }
+            rt.DrawLine(
+                D2D_POINT_2F { x: r.x + rad * 0.8, y: r.y + 1.0 },
+                D2D_POINT_2F { x: r.x + r.w - rad * 0.8, y: r.y + 1.0 },
+                br_rim,
+                0.8,
                 None,
             );
         }
+        self.draw_text_centered(rt, label, &self.fmt_body_bold, r, br_btn_dark);
     }
 
     fn layout(&self, text: &str, fmt: &IDWriteTextFormat, max_w: f32, max_h: f32) -> Option<(IDWriteTextLayout, DWRITE_TEXT_METRICS)> {
@@ -627,6 +677,12 @@ impl AppState {
                 self.refresh_stats();
                 self.status_text = "已刷新实时遥测数据".to_owned();
             }
+            Action::ReplaySplash => {
+                let _ = thread::spawn(|| {
+                    let _ = crate::splash::run_dual_arc_splash();
+                });
+                self.status_text = "正在重播神魔双生觉醒开屏...".to_owned();
+            }
             Action::SyncDict => self.trigger_sync(hwnd),
             Action::SetTheme(theme) => {
                 self.config.theme = theme.to_owned();
@@ -769,7 +825,31 @@ impl AppState {
             rt.BeginDraw();
             rt.Clear(Some(&BG_CANVAS));
 
-            // 1. Narrow Icon Rail (76 DIP)
+            // 0. Obsidian Sanctuary atmospheric nebulae + giant translucent sigil watermark
+            let neb_crimson = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: c_rgba(0xDA, 0x24, 0x48, 0.11) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: c_rgba(0x06, 0x05, 0x09, 0.0) },
+            ];
+            let nc_pt = D2D_POINT_2F { x: WIN_W_DIP - 140.0, y: 90.0 };
+            if let Some(nc) = emblem::make_radial_aura(&rt, nc_pt, 380.0, &neb_crimson) {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: nc_pt, radiusX: 380.0, radiusY: 380.0 }, &nc);
+            }
+            let neb_gold = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: c_rgba(0xEC, 0xB6, 0x5A, 0.065) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: c_rgba(0x06, 0x05, 0x09, 0.0) },
+            ];
+            let ng_pt = D2D_POINT_2F { x: RAIL_W + 180.0, y: WIN_H_DIP - 80.0 };
+            if let Some(ng) = emblem::make_radial_aura(&rt, ng_pt, 340.0, &neb_gold) {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: ng_pt, radiusX: 340.0, radiusY: 340.0 }, &ng);
+            }
+            emblem::draw_daimon_sigil(
+                &self.d2d.factory,
+                &rt,
+                D2D_POINT_2F { x: WIN_W_DIP - 110.0, y: 125.0 },
+                &SigilStyle::watermark(155.0, 0.055),
+            );
+
+            // 1. Heraldic Left Rail (104 DIP)
             rt.FillRectangle(
                 &D2D_RECT_F { left: 0.0, top: 0.0, right: RAIL_W, bottom: WIN_H_DIP },
                 &br_rail,
@@ -782,62 +862,81 @@ impl AppState {
                 None,
             );
 
-            // Dual-Arc Brand Emblem (48x48 DIP with soft crimson aura + wordmark)
-            let logo_c = D2D_POINT_2F { x: RAIL_W * 0.5, y: 42.0 };
-            rt.FillEllipse(
-                &D2D1_ELLIPSE { point: logo_c, radiusX: 25.0, radiusY: 25.0 },
-                &br_crimson_soft,
+            // Full 5-stratum Daimon Eclipse Sigil + classical serif brand mark
+            emblem::draw_daimon_sigil(
+                &self.d2d.factory,
+                &rt,
+                D2D_POINT_2F { x: RAIL_W * 0.5, y: 50.0 },
+                &SigilStyle::static_emblem(30.0),
             );
-            rt.DrawEllipse(
-                &D2D1_ELLIPSE { point: logo_c, radiusX: 25.0, radiusY: 25.0 },
-                &br_crimson_rim,
-                0.8,
-                None,
-            );
-            self.d2d.draw_arc(&rt, logo_c, 24.0, PI * 0.58, PI * 0.80, &br_crimson, 4.0);
-            self.d2d.draw_arc(&rt, logo_c, 24.0, -PI * 0.42, PI * 0.80, &br_gold, 4.0);
-            rt.FillEllipse(&D2D1_ELLIPSE { point: logo_c, radiusX: 4.0, radiusY: 4.0 }, &br_gold);
             self.d2d.draw_text_centered(
                 &rt,
                 "DAIMON",
-                &self.d2d.fmt_micro,
-                RectF::new(4.0, 72.0, RAIL_W - 8.0, 16.0),
+                &self.d2d.fmt_brand,
+                RectF::new(4.0, 86.0, RAIL_W - 8.0, 18.0),
+                &br_gold,
+            );
+            self.d2d.draw_text_centered(
+                &rt,
+                "ECLIPSE",
+                &self.d2d.fmt_crest,
+                RectF::new(4.0, 103.0, RAIL_W - 8.0, 14.0),
+                &br_muted,
+            );
+            emblem::draw_star_divider(
+                &self.d2d.factory,
+                &rt,
+                16.0,
+                RAIL_W - 16.0,
+                124.0,
+                2.4,
+                c_rgba(0xF0, 0xBD, 0x68, 0.45),
                 &br_gold,
             );
 
             let nav_names = ["总览", "外观", "词库", "AI", "护盾"];
             for (idx, short_lbl) in nav_names.iter().enumerate() {
-                let r = RectF::new(14.0, 104.0 + idx as f32 * 64.0, RAIL_W - 28.0, 52.0);
+                let r = RectF::new(14.0, 138.0 + idx as f32 * 64.0, 76.0, 54.0);
                 let active = idx == self.active_tab;
                 let hovered = prev_hover == Some(self.hits.len());
                 if active {
-                    // Left-edge glowing indicator bar
-                    rt.FillRoundedRectangle(
-                        &RectF::new(2.0, r.y + 12.0, 3.5, r.h - 24.0).rounded(1.75),
-                        &br_crimson,
-                    );
+                    if let Some(bar_grad) = self.d2d.make_vertical_gradient(&rt, r.y + 10.0, r.y + r.h - 10.0, CRIMSON, GOLD) {
+                        rt.FillRoundedRectangle(
+                            &RectF::new(2.0, r.y + 10.0, 4.0, r.h - 20.0).rounded(2.0),
+                            &bar_grad,
+                        );
+                    }
                     rt.FillRoundedRectangle(&r.rounded(12.0), &br_crimson_soft);
                     rt.DrawRoundedRectangle(&r.rounded(12.0), &br_crimson_rim, 1.0, None);
                 } else if hovered {
                     rt.FillRoundedRectangle(&r.rounded(12.0), &br_inset);
-                    rt.DrawRoundedRectangle(&r.rounded(12.0), &br_rim, 1.0, None);
+                    rt.DrawRoundedRectangle(&r.rounded(12.0), &br_rim, 0.9, None);
                 }
-                let ic_col = if active { &br_text } else { &br_sec };
-                draw_rail_icon(&rt, &self.d2d, idx, D2D_POINT_2F { x: r.x + r.w * 0.5, y: r.y + 19.0 }, ic_col, if active { &br_crimson } else { &br_muted });
+                let ic_col = if active { &br_gold } else { &br_sec };
+                draw_rail_icon(&rt, &self.d2d, idx, D2D_POINT_2F { x: r.x + r.w * 0.5, y: r.y + 20.0 }, ic_col, if active { &br_crimson } else { &br_muted });
                 self.d2d.draw_text_centered(
                     &rt,
                     short_lbl,
                     &self.d2d.fmt_micro,
-                    RectF::new(r.x, r.y + 31.0, r.w, 16.0),
-                    if active { &br_text } else { &br_muted },
+                    RectF::new(r.x, r.y + 33.0, r.w, 16.0),
+                    if active { &br_gold } else { &br_muted },
                 );
                 self.hits.push(HitItem { rect: r, action: Action::Nav(idx) });
             }
 
-            // Bottom online dot
+            // Bottom daemon status badge
             let online = self.stats.is_some();
+            let sb = RectF::new(18.0, WIN_H_DIP - 44.0, RAIL_W - 36.0, 24.0);
+            rt.FillRoundedRectangle(&sb.rounded(12.0), if online { &br_success_bg } else { &br_danger_bg });
             rt.FillEllipse(
-                &D2D1_ELLIPSE { point: D2D_POINT_2F { x: RAIL_W * 0.5, y: WIN_H_DIP - 28.0 }, radiusX: 5.0, radiusY: 5.0 },
+                &D2D1_ELLIPSE { point: D2D_POINT_2F { x: sb.x + 13.0, y: sb.y + 12.0 }, radiusX: 3.5, radiusY: 3.5 },
+                if online { &br_success } else { &br_danger },
+            );
+            self.d2d.draw_text(
+                &rt,
+                if online { "在线" } else { "离线" },
+                &self.d2d.fmt_micro,
+                RectF::new(sb.x + 24.0, sb.y + 5.0, sb.w - 28.0, 14.0),
                 if online { &br_success } else { &br_danger },
             );
 
@@ -927,7 +1026,7 @@ impl AppState {
         self.d2d.draw_text(rt, "Daimon 总览", &self.d2d.fmt_title, RectF::new(MAIN_X, 20.0, 280.0, 30.0), br_text);
         self.d2d.draw_text(rt, "双生灵 · 轻量游戏智能输入法控制中心", &self.d2d.fmt_small, RectF::new(MAIN_X, 50.0, 360.0, 18.0), br_muted);
 
-        let pill_r = RectF::new(MAIN_X + MAIN_W - 224.0, 24.0, 126.0, 32.0);
+        let pill_r = RectF::new(MAIN_X + MAIN_W - 344.0, 24.0, 118.0, 32.0);
         unsafe {
             rt.FillRoundedRectangle(&pill_r.rounded(16.0), if online { br_success_bg } else { br_crimson_soft });
             rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: pill_r.x + 14.0, y: pill_r.y + 16.0 }, radiusX: 3.5, radiusY: 3.5 }, if online { br_success } else { br_crimson });
@@ -936,19 +1035,23 @@ impl AppState {
             rt,
             if online { "守护在线" } else { "守护离线" },
             &self.d2d.fmt_small,
-            RectF::new(pill_r.x + 26.0, pill_r.y + 8.0, 92.0, 16.0),
+            RectF::new(pill_r.x + 26.0, pill_r.y + 8.0, 84.0, 16.0),
             if online { br_success } else { br_crimson },
         );
 
+        let replay_r = RectF::new(MAIN_X + MAIN_W - 216.0, 24.0, 118.0, 32.0);
+        let rp_hov = prev_hover == Some(self.hits.len());
+        unsafe {
+            rt.FillRoundedRectangle(&replay_r.rounded(16.0), if rp_hov { br_crimson_soft } else { br_inset });
+            rt.DrawRoundedRectangle(&replay_r.rounded(16.0), if rp_hov { br_crimson_rim } else { br_border }, 1.0, None);
+        }
+        self.d2d.draw_text_centered(rt, "✦ 重播开屏", &self.d2d.fmt_small, replay_r, br_gold);
+        self.hits.push(HitItem { rect: replay_r, action: Action::ReplaySplash });
+
         let ref_r = RectF::new(MAIN_X + MAIN_W - 88.0, 24.0, 88.0, 32.0);
         let ref_hov = prev_hover == Some(self.hits.len());
-        unsafe {
-            rt.FillRoundedRectangle(&ref_r.rounded(16.0), if ref_hov { br_white_hov } else { br_white });
-            if ref_hov {
-                rt.DrawRoundedRectangle(&ref_r.rounded(16.0), br_crimson_rim, 1.2, None);
-            }
-        }
-        self.d2d.draw_text_centered(rt, "刷新", &self.d2d.fmt_body_bold, ref_r, br_btn_dark);
+        self.d2d.draw_sacred_gold_button(rt, ref_r, "刷新", ref_hov, br_btn_dark, br_rim);
+        let _ = (br_white, br_white_hov);
         self.hits.push(HitItem { rect: ref_r, action: Action::Refresh });
 
         // Row 1 (64% : 36%)
@@ -1028,28 +1131,19 @@ impl AppState {
         self.d2d.draw_glass_card(rt, aux, CARD_RADIUS, br_border, br_rim);
         self.d2d.draw_text(rt, "候选框实景预览", &self.d2d.fmt_heading, RectF::new(aux.x + 22.0, aux.y + 20.0, 200.0, 22.0), br_sec);
 
-        let (p_bg, p_acc, p_pill, p_idx) = theme_preview_colors(&self.config.theme);
-        let pv = RectF::new(aux.x + 22.0, aux.y + 54.0, aux.w - 44.0, 74.0);
-        unsafe {
-            if let (Ok(bb), Ok(ba), Ok(bp), Ok(bi)) = (
-                rt.CreateSolidColorBrush(&p_bg, None),
-                rt.CreateSolidColorBrush(&p_acc, None),
-                rt.CreateSolidColorBrush(&p_pill, None),
-                rt.CreateSolidColorBrush(&p_idx, None),
-            ) {
-                rt.FillRoundedRectangle(&pv.rounded(12.0), &bb);
-                rt.DrawRoundedRectangle(&pv.rounded(12.0), &ba, 1.0, None);
-                self.d2d.draw_text(rt, "ni'hao", &self.d2d.fmt_body, RectF::new(pv.x + 14.0, pv.y + 10.0, 80.0, 20.0), br_text);
-                // Always-on solid glowing caret
-                rt.FillRoundedRectangle(&RectF::new(pv.x + 56.0, pv.y + 12.0, 2.0, 14.0).rounded(1.0), &ba);
-                let mp = RectF::new(pv.x + 10.0, pv.y + 38.0, 78.0, 25.0);
-                rt.FillRoundedRectangle(&mp.rounded(6.0), &bp);
-                rt.FillRoundedRectangle(&RectF::new(mp.x + 2.0, mp.y + 5.0, 3.0, 15.0).rounded(1.5), &ba);
-                self.d2d.draw_text(rt, "1. 你好", &self.d2d.fmt_small, RectF::new(mp.x + 10.0, mp.y + 4.0, 62.0, 18.0), &bi);
-                self.d2d.draw_text(rt, "2. 拟好", &self.d2d.fmt_small, RectF::new(mp.x + 88.0, mp.y + 4.0, 62.0, 18.0), br_sec);
-                self.d2d.draw_text(rt, "3. what", &self.d2d.fmt_small, RectF::new(mp.x + 150.0, mp.y + 4.0, 62.0, 18.0), br_muted);
-            }
-        }
+        let pv = RectF::new(aux.x + 22.0, aux.y + 54.0, aux.w - 44.0, 76.0);
+        draw_candidate_skin_preview(
+            &self.d2d.factory,
+            rt,
+            &self.d2d,
+            pv,
+            &self.config.theme,
+            "ni'hao",
+            "1.你好",
+            "2.拟好",
+            br_text,
+            br_sec,
+        );
 
         // 24-bar segmented matrix indicator
         let score = (if online { 6 } else { 0 })
@@ -1158,6 +1252,14 @@ impl AppState {
     ) {
         self.d2d.draw_text(rt, "外观与输入", &self.d2d.fmt_title, RectF::new(MAIN_X, 20.0, 280.0, 30.0), br_text);
         self.d2d.draw_text(rt, "所有调整保存后通过 IPC 零重启热切换生效", &self.d2d.fmt_small, RectF::new(MAIN_X, 50.0, 380.0, 18.0), br_muted);
+        let rp2 = RectF::new(MAIN_X + MAIN_W - 122.0, 24.0, 122.0, 32.0);
+        let rp2_hov = _prev_hover == Some(self.hits.len());
+        unsafe {
+            rt.FillRoundedRectangle(&rp2.rounded(16.0), if rp2_hov { br_crimson_soft } else { br_inset });
+            rt.DrawRoundedRectangle(&rp2.rounded(16.0), if rp2_hov { br_crimson_rim } else { br_border }, 1.0, None);
+        }
+        self.d2d.draw_text_centered(rt, "✦ 重播开屏", &self.d2d.fmt_small, rp2, br_gold);
+        self.hits.push(HitItem { rect: rp2, action: Action::ReplaySplash });
 
         // Merged 4-metric bar (1 single glass card, 3 hairline dividers)
         let bar = RectF::new(MAIN_X, 84.0, MAIN_W, 108.0);
@@ -1193,38 +1295,34 @@ impl AppState {
         self.d2d.draw_text(rt, "候选框主题（点击即时热切换）", &self.d2d.fmt_heading, RectF::new(left_card.x + 24.0, left_card.y + 20.0, 320.0, 22.0), br_sec);
 
         let themes = [
-            ("crimson_obsidian", "玄曜绯红", "邪灵绯红 · 圣金序号"),
-            ("aurelia_gold", "圣殿金曜", "琥珀圣金 · 暖曜象牙"),
-            ("lunar_frost", "冰魄极夜", "深曜夜蓝 · 冰月清光"),
+            ("crimson_obsidian", "绯月魔尊", "血月绯红 · 圣金神印"),
+            ("aurelia_gold", "圣殿神谕", "琥珀圣金 · 象牙神辉"),
+            ("lunar_frost", "幽冥苍月", "深渊冥蓝 · 星月寒银"),
         ];
         let tgap = 12.0;
         let tw = (left_card.w - 48.0 - tgap * 2.0) / 3.0;
         for (i, (id, name, desc)) in themes.iter().enumerate() {
-            let tr = RectF::new(left_card.x + 24.0 + i as f32 * (tw + tgap), left_card.y + 54.0, tw, 128.0);
+            let tr = RectF::new(left_card.x + 24.0 + i as f32 * (tw + tgap), left_card.y + 54.0, tw, 134.0);
             let sel = self.config.theme == *id;
             unsafe {
                 rt.FillRoundedRectangle(&tr.rounded(12.0), if sel { br_crimson_soft } else { br_inset });
                 rt.DrawRoundedRectangle(&tr.rounded(12.0), if sel { br_crimson_rim } else { br_border }, if sel { 1.3 } else { 1.0 }, None);
-                let (bg, acc, pill, idx_c) = theme_preview_colors(id);
-                let pv = RectF::new(tr.x + 12.0, tr.y + 12.0, tr.w - 24.0, 52.0);
-                if let (Ok(bb), Ok(ba), Ok(bp), Ok(bi)) = (
-                    rt.CreateSolidColorBrush(&bg, None),
-                    rt.CreateSolidColorBrush(&acc, None),
-                    rt.CreateSolidColorBrush(&pill, None),
-                    rt.CreateSolidColorBrush(&idx_c, None),
-                ) {
-                    rt.FillRoundedRectangle(&pv.rounded(8.0), &bb);
-                    rt.DrawRoundedRectangle(&pv.rounded(8.0), &ba, 0.9, None);
-                    rt.FillRoundedRectangle(&RectF::new(pv.x + 48.0, pv.y + 9.0, 2.0, 11.0).rounded(1.0), &ba);
-                    self.d2d.draw_text(rt, "daimon", &self.d2d.fmt_micro, RectF::new(pv.x + 8.0, pv.y + 7.0, 44.0, 14.0), br_text);
-                    let mp = RectF::new(pv.x + 7.0, pv.y + 27.0, 62.0, 18.0);
-                    rt.FillRoundedRectangle(&mp.rounded(4.0), &bp);
-                    rt.FillRoundedRectangle(&RectF::new(mp.x + 2.0, mp.y + 4.0, 2.5, 10.0).rounded(1.0), &ba);
-                    self.d2d.draw_text(rt, "1.双生", &self.d2d.fmt_micro, RectF::new(mp.x + 8.0, mp.y + 2.0, 50.0, 14.0), &bi);
-                }
             }
-            self.d2d.draw_text(rt, name, &self.d2d.fmt_body_bold, RectF::new(tr.x + 12.0, tr.y + 76.0, tr.w - 24.0, 20.0), if sel { br_gold } else { br_text });
-            self.d2d.draw_text(rt, desc, &self.d2d.fmt_micro, RectF::new(tr.x + 12.0, tr.y + 98.0, tr.w - 24.0, 16.0), br_muted);
+            let pv = RectF::new(tr.x + 10.0, tr.y + 10.0, tr.w - 20.0, 62.0);
+            draw_candidate_skin_preview(
+                &self.d2d.factory,
+                rt,
+                &self.d2d,
+                pv,
+                id,
+                "daimon",
+                "1.双生",
+                "2.神印",
+                br_text,
+                br_sec,
+            );
+            self.d2d.draw_text(rt, name, &self.d2d.fmt_body_bold, RectF::new(tr.x + 12.0, tr.y + 82.0, tr.w - 24.0, 20.0), if sel { br_gold } else { br_text });
+            self.d2d.draw_text(rt, desc, &self.d2d.fmt_micro, RectF::new(tr.x + 12.0, tr.y + 104.0, tr.w - 24.0, 16.0), br_muted);
             self.hits.push(HitItem { rect: tr, action: Action::SetTheme(id) });
         }
 
@@ -1389,18 +1487,14 @@ impl AppState {
 
         let sync_btn = RectF::new(right.x + 22.0, right.y + h2 - 64.0, right.w - 44.0, 38.0);
         let s_hov = prev_hover == Some(self.hits.len());
-        unsafe {
-            rt.FillRoundedRectangle(&sync_btn.rounded(19.0), if s_hov { br_white_hov } else { br_white });
-            if s_hov {
-                rt.DrawRoundedRectangle(&sync_btn.rounded(19.0), br_crimson_rim, 1.2, None);
-            }
-        }
-        self.d2d.draw_text_centered(
+        let _ = (br_white, br_white_hov, br_crimson_rim);
+        self.d2d.draw_sacred_gold_button(
             rt,
-            if self.sync_running { "正在同步并编译..." } else { "立即同步大词库" },
-            &self.d2d.fmt_body_bold,
             sync_btn,
+            if self.sync_running { "正在同步并编译..." } else { "立即同步大词库" },
+            s_hov,
             br_btn_dark,
+            br_rim,
         );
         self.hits.push(HitItem { rect: sync_btn, action: Action::SyncDict });
     }
@@ -1457,13 +1551,8 @@ impl AppState {
 
         let btn_save = RectF::new(MAIN_X + SPLIT_MAIN_W - 118.0, 30.0, 118.0, 34.0);
         let s_hov = prev_hover == Some(self.hits.len());
-        unsafe {
-            rt.FillRoundedRectangle(&btn_save.rounded(17.0), if s_hov { br_white_hov } else { br_white });
-            if s_hov {
-                rt.DrawRoundedRectangle(&btn_save.rounded(17.0), br_crimson_rim, 1.2, None);
-            }
-        }
-        self.d2d.draw_text_centered(rt, "保存并生效", &self.d2d.fmt_body_bold, btn_save, br_btn_dark);
+        let _ = (br_white, br_white_hov);
+        self.d2d.draw_sacred_gold_button(rt, btn_save, "保存并生效", s_hov, br_btn_dark, br_rim);
         self.hits.push(HitItem { rect: btn_save, action: Action::SaveAi });
 
         // Single merged glass card split only by 1px hairlines
@@ -1685,9 +1774,9 @@ impl AppState {
 
 fn theme_display_name(id: &str) -> &'static str {
     match id {
-        "aurelia_gold" => "圣殿金曜",
-        "lunar_frost" => "冰魄极夜",
-        _ => "玄曜绯红",
+        "aurelia_gold" => "圣殿神谕",
+        "lunar_frost" => "幽冥苍月",
+        _ => "绯月魔尊",
     }
 }
 
@@ -1708,11 +1797,105 @@ fn smoothness_label(lv: u8) -> &'static str {
     }
 }
 
-fn theme_preview_colors(id: &str) -> (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F) {
-    match id {
-        "aurelia_gold" => (c_rgb(0x12, 0x11, 0x0F), c_rgb(0xF0, 0xBD, 0x68), c_rgb(0x36, 0x2A, 0x16), c_rgb(0xF7, 0xD4, 0x8A)),
-        "lunar_frost" => (c_rgb(0x11, 0x15, 0x1E), c_rgb(0x78, 0xB4, 0xFF), c_rgb(0x1C, 0x33, 0x54), c_rgb(0x9C, 0xC8, 0xFF)),
-        _ => (c_rgb(0x11, 0x10, 0x15), c_rgb(0xFF, 0x4D, 0x6A), c_rgb(0x3B, 0x17, 0x22), c_rgb(0xF2, 0xC1, 0x66)),
+#[allow(clippy::too_many_arguments)]
+fn draw_candidate_skin_preview(
+    factory: &ID2D1Factory,
+    rt: &ID2D1HwndRenderTarget,
+    d2d: &D2dRes,
+    pv: RectF,
+    theme_id: &str,
+    preedit: &str,
+    cand1: &str,
+    cand2: &str,
+    br_text: &ID2D1SolidColorBrush,
+    br_sec: &ID2D1SolidColorBrush,
+) {
+    let (bg_t, bg_b, border, crest_mid, fil, pill_t, pill_b, acc, idx_fg) = match theme_id {
+        "aurelia_gold" => (
+            c_rgb(0x1C, 0x16, 0x0C), c_rgb(0x0C, 0x0A, 0x08),
+            c_rgba(0x8F, 0x6D, 0x34, 0.95), c_rgba(0xFF, 0xE6, 0xA8, 0.92),
+            c_rgba(0xF5, 0xCC, 0x7A, 0.72),
+            c_rgb(0x46, 0x34, 0x18), c_rgb(0x27, 0x1D, 0x0D),
+            c_rgb(0xF0, 0xBD, 0x68), c_rgb(0xFF, 0xE3, 0xA3),
+        ),
+        "lunar_frost" => (
+            c_rgb(0x0F, 0x15, 0x26), c_rgb(0x08, 0x0B, 0x13),
+            c_rgba(0x3E, 0x64, 0x99, 0.95), c_rgba(0xC4, 0xE0, 0xFF, 0.92),
+            c_rgba(0x9B, 0xC7, 0xFF, 0.72),
+            c_rgb(0x1E, 0x36, 0x5C), c_rgb(0x12, 0x20, 0x38),
+            c_rgb(0x78, 0xB4, 0xFF), c_rgb(0xB8, 0xDA, 0xFF),
+        ),
+        _ => (
+            c_rgb(0x1B, 0x0D, 0x15), c_rgb(0x0B, 0x09, 0x0E),
+            c_rgba(0x8A, 0x30, 0x48, 0.95), c_rgba(0xF2, 0xC1, 0x66, 0.90),
+            c_rgba(0xE8, 0xB5, 0x5E, 0.72),
+            c_rgb(0x4D, 0x1A, 0x2B), c_rgb(0x2A, 0x0E, 0x18),
+            c_rgb(0xFF, 0x4D, 0x6A), c_rgb(0xF5, 0xCD, 0x7A),
+        ),
+    };
+    let compact = pv.h < 68.0;
+    unsafe {
+        let (Ok(br_bdr), Ok(br_fil), Ok(br_acc), Ok(br_idx), Ok(br_core)) = (
+            rt.CreateSolidColorBrush(&border, None),
+            rt.CreateSolidColorBrush(&fil, None),
+            rt.CreateSolidColorBrush(&acc, None),
+            rt.CreateSolidColorBrush(&idx_fg, None),
+            rt.CreateSolidColorBrush(&c_rgb(0xFF, 0xF6, 0xE0), None),
+        ) else { return; };
+
+        if let Some(bg_grad) = d2d.make_vertical_gradient(rt, pv.y, pv.y + pv.h, bg_t, bg_b) {
+            rt.FillRoundedRectangle(&pv.rounded(10.0), &bg_grad);
+        }
+        // Top crown light crest
+        emblem::draw_star_divider(
+            factory, rt,
+            pv.x + pv.w * 0.14, pv.x + pv.w * 0.86, pv.y + 1.1,
+            0.0, crest_mid, &br_fil,
+        );
+        emblem::draw_corner_filigree(rt, pv.to_d2d(), 5.0, 4.0, &br_fil, 0.9);
+        rt.DrawRoundedRectangle(&pv.rounded(10.0), &br_bdr, 1.0, None);
+
+        // Preedit + dual-layer smooth glowing blade caret
+        let py = if compact { pv.y + 7.0 } else { pv.y + 10.0 };
+        let fmt_pre = if compact { &d2d.fmt_micro } else { &d2d.fmt_body };
+        d2d.draw_text(rt, preedit, fmt_pre, RectF::new(pv.x + 12.0, py, 80.0, 18.0), br_text);
+        let cx = pv.x + if compact { 52.0 } else { 54.0 };
+        rt.FillRoundedRectangle(&RectF::new(cx - 1.0, py + 1.0, 4.2, if compact { 12.0 } else { 15.0 }).rounded(1.5), &br_acc);
+        rt.FillRoundedRectangle(&RectF::new(cx + 0.6, py + 2.0, 1.0, if compact { 10.0 } else { 13.0 }).rounded(0.5), &br_core);
+
+        // Relic ◇ 中 mode badge
+        let bw = 28.0;
+        let bh = 15.0;
+        let br_rect = RectF::new(pv.x + pv.w - bw - 9.0, py, bw, bh);
+        rt.DrawRoundedRectangle(&br_rect.rounded(4.0), &br_fil, 0.75, None);
+        emblem::fill_diamond(factory, rt, br_rect.x + 6.5, br_rect.y + bh * 0.5, 2.2, 2.6, &br_idx);
+        d2d.draw_text(rt, "中", &d2d.fmt_micro, RectF::new(br_rect.x + 12.0, br_rect.y + 0.5, 16.0, 14.0), &br_idx);
+
+        // Center-bright star divider ◇
+        let div_y = pv.y + if compact { 26.0 } else { 32.0 };
+        emblem::draw_star_divider(
+            factory, rt,
+            pv.x + 10.0, pv.x + pv.w - 10.0, div_y,
+            2.4, c_rgba(crest_mid.r.mul_add(255.0, 0.0) as u8, crest_mid.g.mul_add(255.0, 0.0) as u8, crest_mid.b.mul_add(255.0, 0.0) as u8, 0.62), &br_fil,
+        );
+
+        // Sacred Relic Selection Pill
+        let mp = if compact {
+            RectF::new(pv.x + 9.0, div_y + 6.0, 56.0, 22.0)
+        } else {
+            RectF::new(pv.x + 11.0, div_y + 9.0, 74.0, 26.0)
+        };
+        if let Some(pg) = d2d.make_vertical_gradient(rt, mp.y, mp.y + mp.h, pill_t, pill_b) {
+            rt.FillRoundedRectangle(&mp.rounded(6.0), &pg);
+        }
+        rt.DrawRoundedRectangle(&mp.rounded(6.0), &br_acc, 0.9, None);
+        rt.FillRoundedRectangle(&RectF::new(mp.x + 1.5, mp.y + 4.0, 2.6, mp.h - 8.0).rounded(1.3), &br_acc);
+        emblem::fill_diamond(factory, rt, mp.x + 2.8, mp.y + mp.h * 0.5, 2.2, 2.2, &br_core);
+
+        let c_fmt = if compact { &d2d.fmt_micro } else { &d2d.fmt_small };
+        let ty = mp.y + if compact { 3.5 } else { 4.5 };
+        d2d.draw_text(rt, cand1, c_fmt, RectF::new(mp.x + 9.0, ty, mp.w - 12.0, 16.0), &br_idx);
+        d2d.draw_text(rt, cand2, c_fmt, RectF::new(mp.x + mp.w + 8.0, ty, 60.0, 16.0), br_sec);
     }
 }
 
@@ -2078,10 +2261,10 @@ fn create_daimon_app_icon(size: i32) -> HICON {
     let s = size as f32;
     let cx = s * 0.5;
     let cy = s * 0.5;
-    let bg_r = s * 0.46;
-    let arc_r = s * 0.30;
-    let arc_half_w = (s * 0.055).max(1.2);
-    let core_r = (s * 0.068).max(1.5);
+    let bg_r = s * 0.47;
+    let ring_r = s * 0.37;
+    let blade_r = s * 0.30;
+    let blade_max_t = s * 0.085;
 
     let pixels = unsafe {
         std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (size * size) as usize)
@@ -2100,12 +2283,9 @@ fn create_daimon_app_icon(size: i32) -> HICON {
         ]
     };
 
-    let in_arc = |ang: f32, start: f32, sweep: f32| -> bool {
-        let mut d = (ang - start).rem_euclid(2.0 * PI);
-        if d > 2.0 * PI {
-            d -= 2.0 * PI;
-        }
-        d <= sweep
+    let arc_t = |ang: f32, start: f32, sweep: f32| -> Option<f32> {
+        let d = (ang - start).rem_euclid(2.0 * PI);
+        if d <= sweep { Some(d / sweep) } else { None }
     };
 
     for y in 0..size {
@@ -2116,32 +2296,66 @@ fn create_daimon_app_icon(size: i32) -> HICON {
             let ang = py.atan2(px);
             let mut col = [0.0f32; 4];
 
-            // Obsidian circular backdrop with subtle crimson rim.
+            // Obsidian circular sanctuary backdrop with subtle crimson-gold rim.
             let bg_cov = (bg_r + 0.7 - dist).clamp(0.0, 1.0);
             if bg_cov > 0.0 {
-                col = blend(col, 0x11 as f32 / 255.0, 0x10 as f32 / 255.0, 0x15 as f32 / 255.0, bg_cov);
+                let radial = (1.0 - (dist / bg_r)).clamp(0.0, 1.0);
+                col = blend(col, (0x0A as f32 + radial * 0x16 as f32) / 255.0, (0x07 as f32 + radial * 0x05 as f32) / 255.0, (0x0D as f32 + radial * 0x0B as f32) / 255.0, bg_cov);
             }
-            let rim_d = (dist - (bg_r - 0.8)).abs();
-            let rim_cov = (1.1 - rim_d).clamp(0.0, 1.0);
+            let rim_cov = (1.0 - (dist - (bg_r - 0.8)).abs()).clamp(0.0, 1.0);
             if rim_cov > 0.0 {
-                col = blend(col, 0x68 as f32 / 255.0, 0x2A as f32 / 255.0, 0x3C as f32 / 255.0, rim_cov * 0.9);
+                col = blend(col, 0x8E as f32 / 255.0, 0x30 as f32 / 255.0, 0x4A as f32 / 255.0, rim_cov * 0.9);
             }
 
-            // Crimson & gold dual arcs matching splash.rs and rail emblem.
-            let arc_d = (dist - arc_r).abs();
-            let ring_cov = (arc_half_w + 0.7 - arc_d).clamp(0.0, 1.0);
-            if ring_cov > 0.0 {
-                if in_arc(ang, PI * 0.58, PI * 0.80) {
-                    col = blend(col, 0xE6 as f32 / 255.0, 0x3E as f32 / 255.0, 0x56 as f32 / 255.0, ring_cov);
-                } else if in_arc(ang, -PI * 0.42, PI * 0.80) {
-                    col = blend(col, 0xF0 as f32 / 255.0, 0xBD as f32 / 255.0, 0x68 as f32 / 255.0, ring_cov);
+            // Outer golden astrolabe ring + 4 cardinal spikes.
+            let ast_cov = (0.95 - (dist - ring_r).abs()).clamp(0.0, 1.0);
+            if ast_cov > 0.0 {
+                col = blend(col, 0xF0 as f32 / 255.0, 0xBD as f32 / 255.0, 0x68 as f32 / 255.0, ast_cov * 0.65);
+            }
+            let adx = px.abs();
+            let ady = py.abs();
+            let spike_v = ady >= ring_r * 0.84 && ady <= ring_r * 1.18 && adx <= (ring_r * 1.18 - ady) * 0.22;
+            let spike_h = adx >= ring_r * 0.84 && adx <= ring_r * 1.18 && ady <= (ring_r * 1.18 - adx) * 0.22;
+            if spike_v || spike_h {
+                col = blend(col, 0xF5 as f32 / 255.0, 0xD4 as f32 / 255.0, 0x8E as f32 / 255.0, 0.95);
+            }
+
+            // Twin tapered crescent blades (demonic crimson left, guardian gold right).
+            if let Some(t) = arc_t(ang, PI * 0.62, PI * 0.84) {
+                let thick = blade_max_t * (t * PI).sin().powf(0.88);
+                let r_in = blade_r - thick;
+                let cov = (blade_r + 0.6 - dist).min(dist - (r_in - 0.6)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    col = blend(col, 0xF2 as f32 / 255.0, 0x3B as f32 / 255.0, 0x5E as f32 / 255.0, cov);
+                }
+            }
+            if let Some(t) = arc_t(ang, -PI * 0.38, PI * 0.84) {
+                let thick = blade_max_t * (t * PI).sin().powf(0.88);
+                let r_in = blade_r - thick;
+                let cov = (blade_r + 0.6 - dist).min(dist - (r_in - 0.6)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    col = blend(col, 0xF5 as f32 / 255.0, 0xCE as f32 / 255.0, 0x7F as f32 / 255.0, cov);
                 }
             }
 
-            // Warm golden core dot.
-            let core_cov = (core_r + 0.6 - dist).clamp(0.0, 1.0);
-            if core_cov > 0.0 {
-                col = blend(col, 0xF7 as f32 / 255.0, 0xDA as f32 / 255.0, 0x9C as f32 / 255.0, core_cov);
+            // Split crimson/gold diamond prism eye.
+            let pw = s * 0.11;
+            let ph = s * 0.175;
+            let diam_d = adx / pw + ady / ph;
+            if diam_d <= 1.05 {
+                let cov = ((1.05 - diam_d) * 8.0).clamp(0.0, 1.0);
+                if px < 0.0 {
+                    col = blend(col, 0xF2 as f32 / 255.0, 0x3B as f32 / 255.0, 0x5E as f32 / 255.0, cov);
+                } else {
+                    col = blend(col, 0xFC as f32 / 255.0, 0xE5 as f32 / 255.0, 0xB4 as f32 / 255.0, cov);
+                }
+            }
+
+            // Blazing 4-point center starburst.
+            let star = (adx <= s * 0.14 && ady <= (s * 0.14 - adx) * 0.18)
+                || (ady <= s * 0.18 && adx <= (s * 0.18 - ady) * 0.16);
+            if star {
+                col = blend(col, 0xFF as f32 / 255.0, 0xF6 as f32 / 255.0, 0xE0 as f32 / 255.0, 0.94);
             }
 
             let a = (col[3] * 255.0).round().clamp(0.0, 255.0) as u32;

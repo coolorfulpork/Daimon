@@ -1,34 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Native Direct2D + DirectWrite Dual-Arc Awakening Splash for `daimon-settings`.
+//! Native Direct2D + DirectWrite Ceremonial Awakening Splash ("Daimon Eclipse").
 //!
-//! Plays whenever the user opens the Daimon Settings Dashboard (including the
-//! automatic first launch right after installation). Renders a centered
-//! `320x186` DIP obsidian card with crimson (daemon/shadow) and warm gold
-//! (guardian/light) dual arcs converging around the `DAIMON` emblem.
+//! Plays whenever the user opens the Daimon Control Center (or clicks Replay).
+//! Renders a centered `520x320` DIP obsidian-crimson sanctuary card with radial
+//! glow, double gold filigree borders, the 5-stratum twin-blade Daimon sigil
+//! converging around its awakening prism eye, and classical serif wordmarks.
 
-use std::f32::consts::PI;
+use crate::emblem::{self, SigilStyle};
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN,
-    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_OPTIONS,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_METRICS,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_TEXT_METRICS,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -55,13 +54,15 @@ const CLASS_NAME: PCWSTR = w!("DaimonSettingsAwakeningSplash");
 const TIMER_SPLASH_ID: usize = 1;
 const ANIM_TICK_MS: u32 = 16;
 
-pub const SPLASH_WIDTH_DIP: f32 = 440.0;
-pub const SPLASH_HEIGHT_DIP: f32 = 260.0;
-const CORNER_RADIUS_DIP: f32 = 20.0;
+pub const SPLASH_WIDTH_DIP: f32 = 520.0;
+pub const SPLASH_HEIGHT_DIP: f32 = 320.0;
+const CORNER_RADIUS_DIP: f32 = 18.0;
 
-pub const PHASE_ARC_END_MS: u64 = 420;
-pub const PHASE_SWEEP_END_MS: u64 = 780;
-pub const SPLASH_DURATION_MS: u64 = 1050;
+pub const PHASE_ARC_END_MS: u64 = 820;
+pub const PHASE_SWEEP_END_MS: u64 = 1160;
+pub const SPLASH_DURATION_MS: u64 = 1450;
+
+static SPLASH_RUNNING: AtomicBool = AtomicBool::new(false);
 
 const fn color_rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -72,22 +73,24 @@ const fn color_rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     }
 }
 
-// Daimon Dual-Nature Obsidian Crimson & Sacred Gold palette.
-const BG_COLOR: D2D1_COLOR_F = color_rgba(0x11, 0x10, 0x15, 1.0);
-const BORDER_COLOR: D2D1_COLOR_F = color_rgba(0x68, 0x2A, 0x3C, 0.95);
-const ARC_CRIMSON: D2D1_COLOR_F = color_rgba(0xE6, 0x3E, 0x56, 1.0);
-const ARC_GOLD: D2D1_COLOR_F = color_rgba(0xF0, 0xBD, 0x68, 1.0);
-const CORE_GLOW: D2D1_COLOR_F = color_rgba(0xFF, 0x66, 0x80, 0.25);
-const CORE_DOT: D2D1_COLOR_F = color_rgba(0xF7, 0xDA, 0x9C, 1.0);
-const WORDMARK_COLOR: D2D1_COLOR_F = color_rgba(0xFA, 0xF3, 0xF4, 1.0);
-const SUBTITLE_COLOR: D2D1_COLOR_F = color_rgba(0xA6, 0x92, 0x99, 1.0);
-const SWEEP_COLOR: D2D1_COLOR_F = color_rgba(0xF2, 0xC1, 0x66, 0.92);
+const BG_OUTER: D2D1_COLOR_F = color_rgba(0x07, 0x06, 0x09, 1.0);
+const BG_CENTER: D2D1_COLOR_F = color_rgba(0x1A, 0x0C, 0x14, 1.0);
+const BORDER_OUTER: D2D1_COLOR_F = color_rgba(0x8E, 0x30, 0x4A, 0.90);
+const BORDER_INNER: D2D1_COLOR_F = color_rgba(0xF0, 0xBD, 0x68, 0.34);
+const FILIGREE_GOLD: D2D1_COLOR_F = color_rgba(0xF0, 0xBD, 0x68, 0.65);
+const WORDMARK_COLOR: D2D1_COLOR_F = color_rgba(0xFF, 0xF5, 0xE4, 1.0);
+const CREST_COLOR: D2D1_COLOR_F = color_rgba(0xD9, 0xA7, 0x5A, 0.92);
+const SUBTITLE_COLOR: D2D1_COLOR_F = color_rgba(0xB2, 0xA0, 0xA7, 0.95);
+const DIVIDER_GOLD: D2D1_COLOR_F = color_rgba(0xF0, 0xBD, 0x68, 0.72);
+const DIVIDER_CRIMSON: D2D1_COLOR_F = color_rgba(0xE6, 0x3E, 0x56, 0.85);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SplashFrame {
     pub arc_progress: f32,
     pub sweep_progress: f32,
     pub opacity: f32,
+    pub eye_open: f32,
+    pub ring_scale: f32,
 }
 
 fn ease_out_cubic(t: f32) -> f32 {
@@ -101,16 +104,24 @@ pub fn splash_frame_state(elapsed_ms: u64) -> SplashFrame {
             arc_progress: 1.0,
             sweep_progress: 1.0,
             opacity: 0.0,
+            eye_open: 1.0,
+            ring_scale: 1.04,
         };
     }
 
+    let eye_t = ((elapsed_ms as f32) / 380.0).clamp(0.0, 1.0);
+    let eye_open = 0.08 + 0.92 * ease_out_cubic(eye_t);
+
     if elapsed_ms < PHASE_ARC_END_MS {
         let arc_t = (elapsed_ms as f32) / (PHASE_ARC_END_MS as f32);
-        let fade_in = ((elapsed_ms as f32) / 140.0).clamp(0.0, 1.0);
+        let arc_eased = ease_out_cubic(arc_t);
+        let fade_in = ((elapsed_ms as f32) / 180.0).clamp(0.0, 1.0);
         SplashFrame {
-            arc_progress: ease_out_cubic(arc_t),
+            arc_progress: arc_eased,
             sweep_progress: 0.0,
             opacity: ease_out_cubic(fade_in),
+            eye_open,
+            ring_scale: 0.78 + 0.22 * arc_eased,
         }
     } else if elapsed_ms < PHASE_SWEEP_END_MS {
         let sweep_t = ((elapsed_ms - PHASE_ARC_END_MS) as f32)
@@ -119,14 +130,19 @@ pub fn splash_frame_state(elapsed_ms: u64) -> SplashFrame {
             arc_progress: 1.0,
             sweep_progress: ease_out_cubic(sweep_t),
             opacity: 1.0,
+            eye_open: 1.0,
+            ring_scale: 1.0,
         }
     } else {
-        let fade_out = ((elapsed_ms - PHASE_SWEEP_END_MS) as f32)
+        let fade_t = ((elapsed_ms - PHASE_SWEEP_END_MS) as f32)
             / ((SPLASH_DURATION_MS - PHASE_SWEEP_END_MS) as f32);
+        let fade_eased = ease_out_cubic(fade_t);
         SplashFrame {
             arc_progress: 1.0,
             sweep_progress: 1.0,
-            opacity: (1.0 - ease_out_cubic(fade_out)).clamp(0.0, 1.0),
+            opacity: (1.0 - fade_eased).clamp(0.0, 1.0),
+            eye_open: 1.0,
+            ring_scale: 1.0 + 0.04 * fade_eased,
         }
     }
 }
@@ -179,8 +195,8 @@ struct SplashResources {
     d2d_factory: ID2D1Factory,
     dwrite_factory: IDWriteFactory,
     wordmark_format: IDWriteTextFormat,
+    crest_format: IDWriteTextFormat,
     subtitle_format: IDWriteTextFormat,
-    round_stroke: Option<ID2D1StrokeStyle>,
     render_target: Option<ID2D1HwndRenderTarget>,
     dpi: f32,
 }
@@ -202,15 +218,28 @@ impl SplashResources {
         let wordmark_format = unsafe {
             dwrite_factory
                 .CreateTextFormat(
-                    w!("Segoe UI"),
+                    w!("Georgia"),
+                    None,
+                    DWRITE_FONT_WEIGHT_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    34.0,
+                    w!("en-us"),
+                )
+                .map_err(|e| format!("CreateTextFormat(wordmark) failed: {e}"))?
+        };
+        let crest_format = unsafe {
+            dwrite_factory
+                .CreateTextFormat(
+                    w!("Georgia"),
                     None,
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    28.0,
+                    10.5,
                     w!("en-us"),
                 )
-                .map_err(|e| format!("CreateTextFormat(wordmark) failed: {e}"))?
+                .map_err(|e| format!("CreateTextFormat(crest) failed: {e}"))?
         };
         let subtitle_format = unsafe {
             dwrite_factory
@@ -220,18 +249,11 @@ impl SplashResources {
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    13.0,
+                    12.5,
                     w!("zh-cn"),
                 )
                 .map_err(|e| format!("CreateTextFormat(subtitle) failed: {e}"))?
         };
-
-        let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
-            startCap: D2D1_CAP_STYLE_ROUND,
-            endCap: D2D1_CAP_STYLE_ROUND,
-            ..Default::default()
-        };
-        let round_stroke = unsafe { d2d_factory.CreateStrokeStyle(&stroke_props, None).ok() };
 
         let dpi = unsafe {
             let d = GetDpiForWindow(hwnd);
@@ -242,8 +264,8 @@ impl SplashResources {
             d2d_factory,
             dwrite_factory,
             wordmark_format,
+            crest_format,
             subtitle_format,
-            round_stroke,
             render_target: None,
             dpi,
         })
@@ -286,11 +308,16 @@ impl SplashResources {
         Ok(rt)
     }
 
-    fn create_layout(&self, text: &str, format: &IDWriteTextFormat, max_w: f32) -> Option<(IDWriteTextLayout, DWRITE_TEXT_METRICS)> {
+    fn create_layout(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        max_w: f32,
+    ) -> Option<(IDWriteTextLayout, DWRITE_TEXT_METRICS)> {
         let wide: Vec<u16> = HSTRING::from(text).as_wide().to_vec();
         let layout = unsafe {
             self.dwrite_factory
-                .CreateTextLayout(&wide, format, max_w, 48.0)
+                .CreateTextLayout(&wide, format, max_w, 56.0)
                 .ok()?
         };
         let mut metrics = DWRITE_TEXT_METRICS::default();
@@ -298,52 +325,6 @@ impl SplashResources {
             layout.GetMetrics(&mut metrics).ok()?;
         }
         Some((layout, metrics))
-    }
-
-    fn draw_arc(
-        &self,
-        rt: &ID2D1HwndRenderTarget,
-        center: D2D_POINT_2F,
-        radius: f32,
-        start_rad: f32,
-        sweep_rad: f32,
-        brush: &ID2D1SolidColorBrush,
-        thickness: f32,
-    ) {
-        if sweep_rad.abs() < 0.02 {
-            return;
-        }
-        let end_rad = start_rad + sweep_rad;
-        let start_pt = D2D_POINT_2F {
-            x: center.x + radius * start_rad.cos(),
-            y: center.y + radius * start_rad.sin(),
-        };
-        let end_pt = D2D_POINT_2F {
-            x: center.x + radius * end_rad.cos(),
-            y: center.y + radius * end_rad.sin(),
-        };
-        unsafe {
-            let Ok(geom) = self.d2d_factory.CreatePathGeometry() else {
-                return;
-            };
-            let Ok(sink) = geom.Open() else {
-                return;
-            };
-            sink.BeginFigure(start_pt, D2D1_FIGURE_BEGIN_HOLLOW);
-            sink.AddArc(&D2D1_ARC_SEGMENT {
-                point: end_pt,
-                size: D2D_SIZE_F {
-                    width: radius,
-                    height: radius,
-                },
-                rotationAngle: 0.0,
-                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                arcSize: D2D1_ARC_SIZE_SMALL,
-            });
-            sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            let _ = sink.Close();
-            rt.DrawGeometry(&geom, brush, thickness, self.round_stroke.as_ref());
-        }
     }
 }
 
@@ -377,172 +358,162 @@ impl SplashState {
             ..c
         };
         let alpha = frame.opacity.clamp(0.0, 1.0);
+        let text_alpha = alpha * (0.20 + 0.80 * frame.sweep_progress);
+        let sub_alpha = alpha * frame.sweep_progress;
+        let center = D2D_POINT_2F {
+            x: SPLASH_WIDTH_DIP * 0.5,
+            y: 118.0,
+        };
+
         unsafe {
             let (
-                Ok(bg_brush),
-                Ok(border_brush),
-                Ok(crimson_brush),
-                Ok(gold_brush),
-                Ok(crimson_inner_brush),
-                Ok(gold_inner_brush),
-                Ok(glow_brush),
-                Ok(core_brush),
-                Ok(word_brush),
-                Ok(sub_brush),
-                Ok(sweep_brush),
+                Ok(br_bg_outer),
+                Ok(br_border_outer),
+                Ok(br_border_inner),
+                Ok(br_filigree),
+                Ok(br_word),
+                Ok(br_crest),
+                Ok(br_sub),
+                Ok(br_diamond),
             ) = (
-                rt.CreateSolidColorBrush(&BG_COLOR, None),
-                rt.CreateSolidColorBrush(&scale_a(BORDER_COLOR, alpha), None),
-                rt.CreateSolidColorBrush(&scale_a(ARC_CRIMSON, alpha), None),
-                rt.CreateSolidColorBrush(&scale_a(ARC_GOLD, alpha), None),
-                rt.CreateSolidColorBrush(&scale_a(ARC_CRIMSON, 0.42 * alpha), None),
-                rt.CreateSolidColorBrush(&scale_a(ARC_GOLD, 0.42 * alpha), None),
-                rt.CreateSolidColorBrush(&scale_a(CORE_GLOW, frame.arc_progress * alpha), None),
-                rt.CreateSolidColorBrush(&scale_a(CORE_DOT, alpha), None),
-                rt.CreateSolidColorBrush(&scale_a(WORDMARK_COLOR, alpha * (0.25 + 0.75 * frame.sweep_progress)), None),
-                rt.CreateSolidColorBrush(&scale_a(SUBTITLE_COLOR, alpha * frame.sweep_progress), None),
-                rt.CreateSolidColorBrush(&scale_a(SWEEP_COLOR, alpha), None),
+                rt.CreateSolidColorBrush(&BG_OUTER, None),
+                rt.CreateSolidColorBrush(&scale_a(BORDER_OUTER, alpha), None),
+                rt.CreateSolidColorBrush(&scale_a(BORDER_INNER, alpha), None),
+                rt.CreateSolidColorBrush(&scale_a(FILIGREE_GOLD, alpha), None),
+                rt.CreateSolidColorBrush(&scale_a(WORDMARK_COLOR, text_alpha), None),
+                rt.CreateSolidColorBrush(&scale_a(CREST_COLOR, sub_alpha), None),
+                rt.CreateSolidColorBrush(&scale_a(SUBTITLE_COLOR, sub_alpha), None),
+                rt.CreateSolidColorBrush(&scale_a(DIVIDER_GOLD, alpha), None),
             )
             else {
                 return;
             };
 
             rt.BeginDraw();
-            rt.Clear(Some(&BG_COLOR));
+            rt.Clear(Some(&BG_OUTER));
 
+            let card_rect = D2D_RECT_F {
+                left: 0.75,
+                top: 0.75,
+                right: SPLASH_WIDTH_DIP - 0.75,
+                bottom: SPLASH_HEIGHT_DIP - 0.75,
+            };
             let card = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: 0.75,
-                    top: 0.75,
-                    right: SPLASH_WIDTH_DIP - 0.75,
-                    bottom: SPLASH_HEIGHT_DIP - 0.75,
-                },
+                rect: card_rect,
                 radiusX: CORNER_RADIUS_DIP,
                 radiusY: CORNER_RADIUS_DIP,
             };
-            rt.FillRoundedRectangle(&card, &bg_brush);
-            rt.DrawRoundedRectangle(&card, &border_brush, 1.25, None);
 
-            // Top thin crimson-gold accent bar.
-            let accent_w = 180.0 * frame.sweep_progress;
-            if accent_w > 2.0 {
-                let cx = SPLASH_WIDTH_DIP * 0.5;
-                let line_rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: cx - accent_w * 0.5,
-                        top: 2.0,
-                        right: cx + accent_w * 0.5,
-                        bottom: 4.5,
-                    },
-                    radiusX: 1.25,
-                    radiusY: 1.25,
-                };
-                rt.FillRoundedRectangle(&line_rr, &sweep_brush);
+            // Deep obsidian-crimson radial gradient sanctuary card
+            let bg_stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: BG_CENTER },
+                D2D1_GRADIENT_STOP { position: 1.0, color: BG_OUTER },
+            ];
+            if let Some(rad_bg) = emblem::make_radial_aura(&rt, center, 310.0, &bg_stops) {
+                rt.FillRoundedRectangle(&card, &rad_bg);
+            } else {
+                rt.FillRoundedRectangle(&card, &br_bg_outer);
             }
 
-            // Dual-Arc Awakening emblem (shadow crimson + guardian gold converging).
-            let center = D2D_POINT_2F {
-                x: SPLASH_WIDTH_DIP * 0.5,
-                y: 96.0,
+            // Double border + corner L-filigree
+            rt.DrawRoundedRectangle(&card, &br_border_outer, 1.3, None);
+            let inner_card = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 6.0,
+                    top: 6.0,
+                    right: SPLASH_WIDTH_DIP - 6.0,
+                    bottom: SPLASH_HEIGHT_DIP - 6.0,
+                },
+                radiusX: CORNER_RADIUS_DIP - 4.0,
+                radiusY: CORNER_RADIUS_DIP - 4.0,
             };
-            let spread = (1.0 - frame.arc_progress) * 26.0;
-            let sweep_angle = (0.35 + 0.65 * frame.arc_progress) * PI * 0.82;
-            let rot = (1.0 - frame.arc_progress) * 0.55;
+            rt.DrawRoundedRectangle(&inner_card, &br_border_inner, 0.8, None);
+            emblem::draw_corner_filigree(&rt, card_rect, 14.0, 12.0, &br_filigree, 1.2);
 
-            rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: center,
-                    radiusX: 38.0 * frame.arc_progress,
-                    radiusY: 38.0 * frame.arc_progress,
-                },
-                &glow_brush,
-            );
-
-            self.resources.draw_arc(
+            // Top crown shimmer divider
+            let crown_half = 80.0 + 130.0 * frame.arc_progress;
+            emblem::draw_star_divider(
+                &self.resources.d2d_factory,
                 &rt,
-                D2D_POINT_2F {
-                    x: center.x - spread,
-                    y: center.y,
-                },
-                46.0,
-                PI * 0.58 + rot,
-                sweep_angle,
-                &crimson_brush,
-                5.2,
-            );
-            self.resources.draw_arc(
-                &rt,
-                D2D_POINT_2F {
-                    x: center.x + spread,
-                    y: center.y,
-                },
-                46.0,
-                -PI * 0.42 - rot,
-                sweep_angle,
-                &gold_brush,
-                5.2,
+                SPLASH_WIDTH_DIP * 0.5 - crown_half,
+                SPLASH_WIDTH_DIP * 0.5 + crown_half,
+                14.0,
+                3.2 * frame.arc_progress,
+                scale_a(DIVIDER_CRIMSON, alpha),
+                &br_diamond,
             );
 
-            // Inner harmonic dual arcs for emblem depth.
-            self.resources.draw_arc(
+            // Centerpiece 5-stratum Daimon Eclipse Sigil
+            emblem::draw_daimon_sigil(
+                &self.resources.d2d_factory,
                 &rt,
-                D2D_POINT_2F {
-                    x: center.x - spread * 0.55,
-                    y: center.y,
+                center,
+                &SigilStyle {
+                    radius: 62.0,
+                    alpha,
+                    ring_rot_rad: (1.0 - frame.arc_progress) * 0.50,
+                    blade_rot_rad: (1.0 - frame.arc_progress) * 0.42,
+                    blade_spread: (1.0 - frame.arc_progress) * 34.0,
+                    eye_open: frame.eye_open,
+                    ring_scale: frame.ring_scale,
+                    show_aura: true,
                 },
-                31.0,
-                PI * 0.65 + rot * 0.7,
-                sweep_angle * 0.88,
-                &crimson_inner_brush,
-                1.8,
-            );
-            self.resources.draw_arc(
-                &rt,
-                D2D_POINT_2F {
-                    x: center.x + spread * 0.55,
-                    y: center.y,
-                },
-                31.0,
-                -PI * 0.35 - rot * 0.7,
-                sweep_angle * 0.88,
-                &gold_inner_brush,
-                1.8,
             );
 
-            rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: center,
-                    radiusX: 5.5 * (0.4 + 0.6 * frame.arc_progress),
-                    radiusY: 5.5 * (0.4 + 0.6 * frame.arc_progress),
-                },
-                &core_brush,
-            );
-
+            // Classical serif wordmark rising smoothly into place
+            let rise = (1.0 - frame.sweep_progress) * 6.0;
             if let Some((layout, metrics)) = self.resources.create_layout(
                 "D A I M O N",
                 &self.resources.wordmark_format,
-                SPLASH_WIDTH_DIP - 40.0,
+                SPLASH_WIDTH_DIP - 48.0,
             ) {
                 let wx = (SPLASH_WIDTH_DIP - metrics.widthIncludingTrailingWhitespace) * 0.5;
                 rt.DrawTextLayout(
-                    D2D_POINT_2F { x: wx, y: 166.0 },
+                    D2D_POINT_2F { x: wx, y: 204.0 + rise },
                     &layout,
-                    &word_brush,
+                    &br_word,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                 );
             }
 
-            if frame.sweep_progress > 0.05 {
+            // Star divider beneath wordmark
+            let div_half = 40.0 + 115.0 * frame.sweep_progress;
+            emblem::draw_star_divider(
+                &self.resources.d2d_factory,
+                &rt,
+                SPLASH_WIDTH_DIP * 0.5 - div_half,
+                SPLASH_WIDTH_DIP * 0.5 + div_half,
+                248.0,
+                3.0 * frame.sweep_progress,
+                scale_a(DIVIDER_GOLD, alpha * (0.3 + 0.7 * frame.sweep_progress)),
+                &br_diamond,
+            );
+
+            if frame.sweep_progress > 0.04 {
                 if let Some((layout, metrics)) = self.resources.create_layout(
-                    "双生之灵 · 轻量游戏智能输入法",
+                    "GUARDIAN  ◇  DAEMON",
+                    &self.resources.crest_format,
+                    SPLASH_WIDTH_DIP - 48.0,
+                ) {
+                    let cx = (SPLASH_WIDTH_DIP - metrics.widthIncludingTrailingWhitespace) * 0.5;
+                    rt.DrawTextLayout(
+                        D2D_POINT_2F { x: cx, y: 256.0 + rise * 0.5 },
+                        &layout,
+                        &br_crest,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
+                }
+
+                if let Some((layout, metrics)) = self.resources.create_layout(
+                    "神魔双生 · 极致轻量游戏输入法",
                     &self.resources.subtitle_format,
-                    SPLASH_WIDTH_DIP - 32.0,
+                    SPLASH_WIDTH_DIP - 48.0,
                 ) {
                     let sx = (SPLASH_WIDTH_DIP - metrics.widthIncludingTrailingWhitespace) * 0.5;
                     rt.DrawTextLayout(
-                        D2D_POINT_2F { x: sx, y: 208.0 },
+                        D2D_POINT_2F { x: sx, y: 278.0 + rise * 0.5 },
                         &layout,
-                        &sub_brush,
+                        &br_sub,
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                     );
                 }
@@ -599,9 +570,24 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-/// Plays the crimson-gold Dual-Arc Awakening splash synchronously (~1.05 s)
-/// and destroys the window cleanly before the settings dashboard opens.
+struct SplashGuard;
+impl Drop for SplashGuard {
+    fn drop(&mut self) {
+        SPLASH_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+/// Plays the Ceremonial Awakening Splash synchronously (~1.45 s) with a
+/// re-entrancy guard so multiple splash windows never stack.
 pub fn run_dual_arc_splash() -> Result<(), String> {
+    if SPLASH_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok(());
+    }
+    let _guard = SplashGuard;
+
     let hinstance = unsafe { GetModuleHandleW(None) }
         .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
 
@@ -693,8 +679,9 @@ mod tests {
         let f0 = splash_frame_state(0);
         assert_eq!(f0.arc_progress, 0.0);
         assert_eq!(f0.sweep_progress, 0.0);
+        assert!(f0.eye_open >= 0.0 && f0.eye_open <= 1.0);
 
-        let f_mid = splash_frame_state(600);
+        let f_mid = splash_frame_state(990);
         assert_eq!(f_mid.arc_progress, 1.0);
         assert!(f_mid.sweep_progress > 0.0 && f_mid.sweep_progress < 1.0);
         assert_eq!(f_mid.opacity, 1.0);
