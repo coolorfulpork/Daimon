@@ -4,12 +4,12 @@
 //!
 //! Features:
 //! - Real desktop HostBackdrop Gaussian blur (`WindowBlur`) with HLSL fallback
-//! - Detached floating capsule navigation rail (4-edge dockable, proximity glow,
-//!   active spring pop, floating tooltip pills)
-//! - 3D cursor-proximity perspective tilt + glass edge bevel (`TiltPipeline`)
+//! - Integrated top crystal segmented pill navigation bar with sliding liquid-glass
+//!   active indicator, diagonal light sweep, and quick theme crystal orb
+//! - 3D cursor-proximity perspective tilt + silky sub-pixel SDF bevel (`TiltPipeline`)
 //! - Circular iris radial wave skin reveal (`ThemeRevealPipeline`)
-//! - Ambient drifting snow particles, 512x512 film grain, cursor-tracking hover light
-//! - Spring toggle switches, glowing sliders with bouncing value pills, keycaps, ripples
+//! - Thinking-effort sliders with illuminated milestones, 512x512 film grain, cursor light
+//! - Bilingual Chinese / English interface, developer mode confirmation modal
 //! - All real Daimon IME features (Game Shield completely hidden from UI)
 
 use crate::ai_presets::{find_preset, AI_PRESETS};
@@ -18,17 +18,16 @@ use crate::ipc_client::{fetch_daemon_stats, send_reload_config, send_test_ai_con
 use crate::panel_gfx::{apply_window_shape, PanelGfx};
 use crate::panel_icons::{draw_icon, IconId};
 use crate::panel_math::{
-    approach, ease_rise, ease_spring, pixel_bounds, saturate, PanelProjection, RailEdge, RectF,
+    approach, ease_rise, ease_spring, pixel_bounds, saturate, PanelProjection, RectF,
     RoundedBounds, SliderTransition, WindowShape, DEFAULT_BLUR_RADIUS, DESIGN_HEIGHT, DESIGN_WIDTH,
-    RAIL_BTN_COUNT, SECTION_COUNT,
+    SECTION_COUNT,
 };
-use crate::panel_snow::Snow;
-use crate::panel_theme::{fade, lerp_color, with_alpha, PanelTheme, UiSkin};
+use crate::panel_theme::{fade, with_alpha, PanelTheme, UiSkin};
 use crate::panel_widgets::{
-    draw_candidate_preview, draw_crimson_glass_vial, draw_glass_button, draw_glass_sheen,
-    draw_glass_slider, draw_kbd, draw_pill_button, draw_ripple, draw_spring_switch, draw_text,
-    draw_text_centered, draw_text_spaced, fill_round_rect, fill_round_rect_vgrad, kbd_size,
-    stroke_round_rect, top_inner_highlight, D2dField,
+    draw_candidate_preview, draw_crimson_glass_vial, draw_crystal_border, draw_glass_button,
+    draw_glass_sheen, draw_glass_slider, draw_kbd, draw_pill_button, draw_ripple,
+    draw_spring_switch, draw_text, draw_text_centered, draw_text_spaced, fill_round_rect,
+    fill_round_rect_vgrad, kbd_size, stroke_round_rect, top_inner_highlight, D2dField,
 };
 use crate::settings_store::{atomic_write, zeroize_string, SettingsConfig};
 use crate::window_blur::WindowBlur;
@@ -104,92 +103,111 @@ const SC_KEYMENU: usize = 0xF100;
 const PANEL_PREFS_FILE: &str = "panel_ui.ini";
 const WINDOW_PLACE_FILE: &str = "window.ini";
 
-#[derive(Clone, Copy)]
-struct RailMetrics {
-    thickness: f32,
-    button: f32,
-    gap: f32,
-    end_padding: f32,
-    group_gap: f32,
-    panel_gap: f32,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum UiLang {
+    #[default]
+    Zh,
+    En,
 }
 
-impl RailMetrics {
-    fn length_for(&self, btn_count: usize) -> f32 {
-        let n = btn_count.max(1) as f32;
-        2.0 * self.end_padding
-            + n * self.button
-            + (n - 1.0) * self.gap
-            + self.group_gap
+impl UiLang {
+    fn is_en(self) -> bool {
+        matches!(self, Self::En)
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Zh => "zh",
+            Self::En => "en",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        if s.trim().eq_ignore_ascii_case("en") {
+            Self::En
+        } else {
+            Self::Zh
+        }
     }
 }
 
-const VERTICAL_RAIL: RailMetrics = RailMetrics {
-    thickness: 40.0,
-    button: 30.0,
-    gap: 4.0,
-    end_padding: 7.0,
-    group_gap: 8.0,
-    panel_gap: 18.0,
-};
-
-const HORIZONTAL_RAIL: RailMetrics = RailMetrics {
-    thickness: 34.0,
-    button: 26.0,
-    gap: 3.0,
-    end_padding: 7.0,
-    group_gap: 8.0,
-    panel_gap: 10.0,
-};
+#[inline]
+fn tr(en: bool, zh: &'static str, en_txt: &'static str) -> &'static str {
+    if en { en_txt } else { zh }
+}
 
 struct SectionMeta {
     title: &'static str,
+    title_en: &'static str,
     sub: &'static str,
+    sub_en: &'static str,
     label: &'static str,
+    label_en: &'static str,
     icon: IconId,
 }
 
 const SECTIONS: [SectionMeta; SECTION_COUNT] = [
     SectionMeta {
         title: "Daimon",
+        title_en: "Daimon",
         sub: "轻量游戏兼容智能输入法 · 实时状态与快捷入口",
+        sub_en: "Lightweight game-compatible smart IME · Live telemetry & controls",
         label: "总览",
+        label_en: "Overview",
         icon: IconId::Overview,
     },
     SectionMeta {
         title: "输入",
+        title_en: "Input",
         sub: "输入方案 · 候选栏参数 · 行为开关即时生效",
+        sub_en: "Schemes · Candidate bar tuning · Instant behavior toggles",
         label: "输入",
+        label_en: "Input",
         icon: IconId::Input,
     },
     SectionMeta {
         title: "外观",
+        title_en: "Appearance",
         sub: "主题皮肤 · 真实桌面模糊 · 玻璃质感细节",
+        sub_en: "Themes · Live desktop blur · Crystal glass craft",
         label: "外观",
+        label_en: "Look",
         icon: IconId::Look,
     },
     SectionMeta {
         title: "动效",
-        sub: "3D 倾斜感应 · 飘雪 · 弹性曲线 · 布局缩放",
+        title_en: "Motion",
+        sub: "3D 倾斜感应 · 弹性曲线 · 过渡与缩放",
+        sub_en: "3D tilt · Spring physics · Transitions & UI scale",
         label: "动效",
+        label_en: "Motion",
         icon: IconId::Motion,
     },
     SectionMeta {
         title: "词库",
+        title_en: "Lexicon",
         sub: "外部雾凇拼音按需拉取并 OS mmap 只读映射",
+        sub_en: "On-demand rime-ice HTTPS sync mapped read-only via OS mmap",
         label: "词库",
+        label_en: "Lexicon",
         icon: IconId::Lexicon,
     },
     SectionMeta {
         title: "AI 设置",
+        title_en: "AI Settings",
         sub: "",
+        sub_en: "",
         label: "AI 设置",
+        label_en: "AI",
         icon: IconId::Ai,
     },
     SectionMeta {
         title: "快捷键",
+        title_en: "Shortcuts",
         sub: "输入法与控制面板快捷操作一览",
+        sub_en: "IME typing and control center keyboard shortcuts",
         label: "快捷键",
+        label_en: "Keys",
         icon: IconId::Keys,
     },
 ];
@@ -200,23 +218,18 @@ struct PanelPrefs {
     blur_radius: f32,
     tilt_enabled: bool,
     tilt_strength: f32,
-    snow_on: bool,
-    snow_density: f32,
-    snow_speed: f32,
     top_highlight: bool,
     color_refract: bool,
     film_grain: bool,
     panel_radius: f32,
     ui_scale: f32,
-    rail_horiz: bool,
-    vertical_edge: RailEdge,
-    horizontal_edge: RailEdge,
     transitions_on: bool,
     spring_on: bool,
     reduce_motion: bool,
     transition_ms: f32,
     remember_pos: bool,
     dev_mode: bool,
+    ui_lang: UiLang,
 }
 
 impl Default for PanelPrefs {
@@ -226,23 +239,18 @@ impl Default for PanelPrefs {
             blur_radius: DEFAULT_BLUR_RADIUS,
             tilt_enabled: true,
             tilt_strength: 45.0,
-            snow_on: true,
-            snow_density: 45.0,
-            snow_speed: 18.0,
             top_highlight: true,
             color_refract: true,
             film_grain: false,
             panel_radius: 22.0,
             ui_scale: 100.0,
-            rail_horiz: false,
-            vertical_edge: RailEdge::Left,
-            horizontal_edge: RailEdge::Top,
             transitions_on: true,
             spring_on: true,
             reduce_motion: false,
             transition_ms: 260.0,
             remember_pos: true,
             dev_mode: false,
+            ui_lang: UiLang::Zh,
         }
     }
 }
@@ -264,23 +272,18 @@ impl PanelPrefs {
                 "blur_radius" => if let Ok(f) = v.parse::<f32>() { p.blur_radius = f.clamp(0.0, 100.0); },
                 "tilt_enabled" => p.tilt_enabled = pb(v),
                 "tilt_strength" => if let Ok(f) = v.parse::<f32>() { p.tilt_strength = f.clamp(0.0, 100.0); },
-                "snow_on" => p.snow_on = pb(v),
-                "snow_density" => if let Ok(f) = v.parse::<f32>() { p.snow_density = f.clamp(0.0, 100.0); },
-                "snow_speed" => if let Ok(f) = v.parse::<f32>() { p.snow_speed = f.clamp(4.0, 40.0); },
                 "top_highlight" => p.top_highlight = pb(v),
                 "color_refract" => p.color_refract = pb(v),
                 "film_grain" => p.film_grain = pb(v),
                 "panel_radius" => if let Ok(f) = v.parse::<f32>() { p.panel_radius = f.clamp(0.0, 34.0); },
                 "ui_scale" => if let Ok(f) = v.parse::<f32>() { p.ui_scale = f.clamp(80.0, 130.0); },
-                "rail_horiz" => p.rail_horiz = pb(v),
-                "vertical_edge" => if let Some(e) = RailEdge::parse(v) { p.vertical_edge = e; },
-                "horizontal_edge" => if let Some(e) = RailEdge::parse(v) { p.horizontal_edge = e; },
                 "transitions_on" => p.transitions_on = pb(v),
                 "spring_on" => p.spring_on = pb(v),
                 "reduce_motion" => p.reduce_motion = pb(v),
                 "transition_ms" => if let Ok(f) = v.parse::<f32>() { p.transition_ms = f.clamp(80.0, 800.0); },
                 "remember_pos" => p.remember_pos = pb(v),
                 "dev_mode" => p.dev_mode = pb(v),
+                "ui_lang" => p.ui_lang = UiLang::parse(v),
                 _ => {}
             }
         }
@@ -290,31 +293,25 @@ impl PanelPrefs {
     fn save(&self, data_dir: &Path) {
         let content = format!(
             "blur_enabled={}\nblur_radius={:.1}\ntilt_enabled={}\ntilt_strength={:.1}\n\
-             snow_on={}\nsnow_density={:.1}\nsnow_speed={:.1}\ntop_highlight={}\n\
-             color_refract={}\nfilm_grain={}\npanel_radius={:.1}\nui_scale={:.1}\n\
-             rail_horiz={}\nvertical_edge={}\nhorizontal_edge={}\ntransitions_on={}\n\
-             spring_on={}\nreduce_motion={}\ntransition_ms={:.0}\nremember_pos={}\ndev_mode={}\n",
+             top_highlight={}\ncolor_refract={}\nfilm_grain={}\npanel_radius={:.1}\n\
+             ui_scale={:.1}\ntransitions_on={}\nspring_on={}\nreduce_motion={}\n\
+             transition_ms={:.0}\nremember_pos={}\ndev_mode={}\nui_lang={}\n",
             self.blur_enabled,
             self.blur_radius,
             self.tilt_enabled,
             self.tilt_strength,
-            self.snow_on,
-            self.snow_density,
-            self.snow_speed,
             self.top_highlight,
             self.color_refract,
             self.film_grain,
             self.panel_radius,
             self.ui_scale,
-            self.rail_horiz,
-            self.vertical_edge.as_str(),
-            self.horizontal_edge.as_str(),
             self.transitions_on,
             self.spring_on,
             self.reduce_motion,
             self.transition_ms,
             self.remember_pos,
             self.dev_mode,
+            self.ui_lang.as_str(),
         );
         let _ = atomic_write(&data_dir.join(PANEL_PREFS_FILE), content.as_bytes());
     }
@@ -364,20 +361,6 @@ impl Default for SliderAnim {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct RailHint {
-    progress: f32,
-    last_hover: f64,
-}
-
-#[derive(Clone, Debug)]
-enum TestStatus {
-    Idle,
-    Testing,
-    Ok(String),
-    Err(String),
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToggleKey {
     OfflineOnly,
@@ -390,11 +373,9 @@ enum ToggleKey {
     ColorRefract,
     FilmGrain,
     TiltEnabled,
-    SnowOn,
     TransitionsOn,
     SpringOn,
     ReduceMotion,
-    RailHoriz,
     RememberPos,
     AiContinuation,
     AiCache,
@@ -410,15 +391,13 @@ enum SliderKey {
     GlassOpacity,
     PanelRadius,
     TiltStrength,
-    SnowDensity,
-    SnowSpeed,
     TransitionMs,
     UiScale,
     AiTimeoutSec,
 }
 
 impl ToggleKey {
-    const ALL: [ToggleKey; 19] = [
+    const ALL: [ToggleKey; 17] = [
         ToggleKey::OfflineOnly,
         ToggleKey::DefaultChinese,
         ToggleKey::MixedEnglish,
@@ -429,11 +408,9 @@ impl ToggleKey {
         ToggleKey::ColorRefract,
         ToggleKey::FilmGrain,
         ToggleKey::TiltEnabled,
-        ToggleKey::SnowOn,
         ToggleKey::TransitionsOn,
         ToggleKey::SpringOn,
         ToggleKey::ReduceMotion,
-        ToggleKey::RailHoriz,
         ToggleKey::RememberPos,
         ToggleKey::AiContinuation,
         ToggleKey::AiCache,
@@ -442,7 +419,7 @@ impl ToggleKey {
 }
 
 impl SliderKey {
-    const ALL: [SliderKey; 12] = [
+    const ALL: [SliderKey; 10] = [
         SliderKey::PageSize,
         SliderKey::CandFontSize,
         SliderKey::CandRadius,
@@ -450,8 +427,6 @@ impl SliderKey {
         SliderKey::GlassOpacity,
         SliderKey::PanelRadius,
         SliderKey::TiltStrength,
-        SliderKey::SnowDensity,
-        SliderKey::SnowSpeed,
         SliderKey::TransitionMs,
         SliderKey::UiScale,
         SliderKey::AiTimeoutSec,
@@ -468,15 +443,17 @@ struct DictSourceEntry {
 
 #[derive(Clone, Debug)]
 enum HitAction {
-    RailBtn(usize),
+    CycleSkin,
     Minimize,
     Close,
     SyncDict,
     ImportCustomDict,
     ToggleDictSource(usize),
     DeleteCustomDict(String),
-    ReplaySplash,
     GoSection(usize),
+    SetUiLang(UiLang),
+    ConfirmDevMode,
+    CancelDevConfirm,
     Toggle(ToggleKey),
     Slider(SliderKey, f32, f32, f32, f32, f32), // (key, vmin, vmax, step, x0, x1)
     SetScheme(PinyinScheme),
@@ -518,11 +495,18 @@ struct ScrollDrag {
     grab_y: f32,
 }
 
+#[derive(Clone, Debug)]
+enum TestStatus {
+    Idle,
+    Testing,
+    Ok(String),
+    Err(String),
+}
+
 struct PanelApp {
     hwnd: HWND,
     gfx: PanelGfx,
     window_blur: Option<WindowBlur>,
-    snow: Snow,
 
     data_dir: PathBuf,
     explicit_data_dir: bool,
@@ -550,12 +534,13 @@ struct PanelApp {
     section_t: f64,
     displayed_scale: f32,
 
-    previous_edge: RailEdge,
-    rail_hover: [f32; RAIL_BTN_COUNT],
-    rail_pop: [f32; SECTION_COUNT],
-    rail_hints: [RailHint; RAIL_BTN_COUNT],
-    hint_candidate: i32,
-    hint_since: f64,
+    tab_pill_x: f32,
+    tab_pill_w: f32,
+    tab_pill_ready: bool,
+    tab_sweep_t: f64,
+
+    dev_confirm_open: bool,
+    dev_confirm_anim: f32,
 
     light_pos: (f32, f32),
     light_alpha: f32,
@@ -563,8 +548,8 @@ struct PanelApp {
     scroll: [f32; SECTION_COUNT],
     scroll_target: [f32; SECTION_COUNT],
 
-    toggle_anims: [ToggleAnim; 19],
-    slider_anims: [SliderAnim; 12],
+    toggle_anims: [ToggleAnim; 17],
+    slider_anims: [SliderAnim; 10],
     row_hover: [f32; 16],
     ripples: [Ripple; 8],
     dict_sources: Vec<DictSourceEntry>,
@@ -578,7 +563,6 @@ struct PanelApp {
     hover_slider: Option<SliderKey>,
     hover_toggle: Option<ToggleKey>,
     hits: Vec<HitItem>,
-    rail_hits: Vec<HitItem>,
     shape: WindowShape,
     header_bottom: f32,
     panel_visibility: f32,
@@ -639,11 +623,9 @@ impl PanelApp {
             ToggleKey::ColorRefract => self.prefs.color_refract,
             ToggleKey::FilmGrain => self.prefs.film_grain,
             ToggleKey::TiltEnabled => self.prefs.tilt_enabled,
-            ToggleKey::SnowOn => self.prefs.snow_on,
             ToggleKey::TransitionsOn => self.prefs.transitions_on,
             ToggleKey::SpringOn => self.prefs.spring_on,
             ToggleKey::ReduceMotion => self.prefs.reduce_motion,
-            ToggleKey::RailHoriz => self.prefs.rail_horiz,
             ToggleKey::RememberPos => self.prefs.remember_pos,
             ToggleKey::AiContinuation => self.config.ai_continuation_enabled,
             ToggleKey::AiCache => self.config.ai_cache_enabled,
@@ -668,11 +650,9 @@ impl PanelApp {
             ToggleKey::ColorRefract => { self.prefs.color_refract = val; save_prefs = true; }
             ToggleKey::FilmGrain => { self.prefs.film_grain = val; save_prefs = true; }
             ToggleKey::TiltEnabled => { self.prefs.tilt_enabled = val; save_prefs = true; }
-            ToggleKey::SnowOn => { self.prefs.snow_on = val; save_prefs = true; }
             ToggleKey::TransitionsOn => { self.prefs.transitions_on = val; save_prefs = true; }
             ToggleKey::SpringOn => { self.prefs.spring_on = val; save_prefs = true; }
             ToggleKey::ReduceMotion => { self.prefs.reduce_motion = val; save_prefs = true; }
-            ToggleKey::RailHoriz => { self.prefs.rail_horiz = val; save_prefs = true; }
             ToggleKey::RememberPos => { self.prefs.remember_pos = val; save_prefs = true; }
             ToggleKey::AiContinuation => { self.config.ai_continuation_enabled = val; save_cfg = true; }
             ToggleKey::AiCache => { self.config.ai_cache_enabled = val; save_cfg = true; }
@@ -681,6 +661,7 @@ impl PanelApp {
                 if !val && self.section == 3 {
                     self.section = 0;
                     self.section_t = self.now_secs();
+                    self.tab_sweep_t = self.section_t;
                 }
                 save_prefs = true;
             }
@@ -702,8 +683,6 @@ impl PanelApp {
             SliderKey::GlassOpacity => self.config.glass_opacity as f32,
             SliderKey::PanelRadius => self.prefs.panel_radius,
             SliderKey::TiltStrength => self.prefs.tilt_strength,
-            SliderKey::SnowDensity => self.prefs.snow_density,
-            SliderKey::SnowSpeed => self.prefs.snow_speed,
             SliderKey::TransitionMs => self.prefs.transition_ms,
             SliderKey::UiScale => self.prefs.ui_scale,
             SliderKey::AiTimeoutSec => (self.config.ai_timeout_ms / 1000) as f32,
@@ -715,7 +694,7 @@ impl PanelApp {
         let mut save_prefs = false;
         match k {
             SliderKey::PageSize => {
-                let ps = if val < 6.0 { 5 } else if val > 8.0 { 9 } else { 7 };
+                let ps = val.round().clamp(5.0, 9.0) as u8;
                 if self.config.page_size != ps {
                     self.config.page_size = ps;
                     save_cfg = true;
@@ -752,8 +731,6 @@ impl PanelApp {
             SliderKey::BlurRadius => { self.prefs.blur_radius = val.clamp(0.0, 100.0); save_prefs = true; }
             SliderKey::PanelRadius => { self.prefs.panel_radius = val.clamp(0.0, 34.0); save_prefs = true; }
             SliderKey::TiltStrength => { self.prefs.tilt_strength = val.clamp(0.0, 100.0); save_prefs = true; }
-            SliderKey::SnowDensity => { self.prefs.snow_density = val.clamp(0.0, 100.0); save_prefs = true; }
-            SliderKey::SnowSpeed => { self.prefs.snow_speed = val.clamp(4.0, 40.0); save_prefs = true; }
             SliderKey::TransitionMs => { self.prefs.transition_ms = val.clamp(80.0, 800.0); save_prefs = true; }
             SliderKey::UiScale => { self.prefs.ui_scale = val.clamp(80.0, 130.0); save_prefs = true; }
         }
@@ -850,8 +827,9 @@ impl PanelApp {
             return;
         }
         self.section = idx;
-        self.section_t = self.now_secs();
-        self.rail_pop[idx] = 1.0;
+        let now = self.now_secs();
+        self.section_t = now;
+        self.tab_sweep_t = now;
         if idx != 5 {
             self.active_field = None;
         } else {
@@ -1163,17 +1141,26 @@ impl PanelApp {
             return;
         }
 
+        if self.dev_confirm_open {
+            match vk {
+                0x1B => {
+                    self.dev_confirm_open = false;
+                }
+                0x0D => {
+                    self.dev_confirm_open = false;
+                    self.set_toggle(ToggleKey::DevMode, true);
+                    self.toggle_anims[toggle_idx(ToggleKey::DevMode)].anim = 1.0;
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if ctrl && shift {
             match vk {
                 0x54 => {
                     let next = self.skin.next();
                     self.request_skin_switch(next, (self.scr_w * 0.5, self.scr_h * 0.5));
-                    return;
-                }
-                0x53 => {
-                    let v = !self.prefs.snow_on;
-                    self.set_toggle(ToggleKey::SnowOn, v);
-                    self.status_text = if v { "已开启雪花特效".to_owned() } else { "已关闭雪花特效".to_owned() };
                     return;
                 }
                 0x52 => {
@@ -1199,18 +1186,7 @@ impl PanelApp {
         self.mouse_valid = true;
         self.mouse_down = true;
 
-        // First check floating rail (screen space)
-        let rail_hit = self
-            .rail_hits
-            .iter()
-            .find(|h| h.rect.contains(x, y))
-            .cloned();
-        if let Some(hit) = rail_hit {
-            self.execute_action(hit.action, hit.rect, (x, y));
-            return;
-        }
-
-        // Then check panel hits (inverse-projected space when tilted)
+        // Check panel hits (inverse-projected space when tilted)
         let mapped = if self.shape.tilted() {
             self.shape.map((x, y), true)
         } else {
@@ -1219,10 +1195,22 @@ impl PanelApp {
         let panel_hit = self
             .hits
             .iter()
+            .rev()
             .find(|h| h.rect.contains(mapped.0, mapped.1))
             .cloned();
         if let Some(hit) = panel_hit {
+            if self.dev_confirm_open {
+                match hit.action {
+                    HitAction::ConfirmDevMode | HitAction::CancelDevConfirm => {
+                        self.execute_action(hit.action, hit.rect, mapped);
+                    }
+                    _ => {}
+                }
+                return;
+            }
             self.execute_action(hit.action, hit.rect, mapped);
+        } else if self.dev_confirm_open {
+            self.dev_confirm_open = false;
         } else if self.active_field.is_some() {
             self.active_field = None;
         }
@@ -1230,34 +1218,10 @@ impl PanelApp {
 
     fn execute_action(&mut self, action: HitAction, rect: RectF, pt: (f32, f32)) {
         match action {
-            HitAction::RailBtn(idx) => {
-                let vis = self.visible_sections();
-                let theme_slot = vis.len();
-                let side_slot = vis.len() + 1;
-                if idx == side_slot {
-                    if self.prefs.rail_horiz {
-                        self.prefs.horizontal_edge =
-                            if self.prefs.horizontal_edge == RailEdge::Top {
-                                RailEdge::Bottom
-                            } else {
-                                RailEdge::Top
-                            };
-                    } else {
-                        self.prefs.vertical_edge = if self.prefs.vertical_edge == RailEdge::Left {
-                            RailEdge::Right
-                        } else {
-                            RailEdge::Left
-                        };
-                    }
-                    self.prefs_dirty = true;
-                } else if idx == theme_slot {
-                    let next = self.skin.next();
-                    self.request_skin_switch(next, self.mouse_pos);
-                    self.spawn_ripple(self.mouse_pos, rect);
-                } else if let Some(&target_sec) = vis.get(idx) {
-                    self.spawn_ripple(self.mouse_pos, rect);
-                    self.select_section(target_sec);
-                }
+            HitAction::CycleSkin => {
+                let next = self.skin.next();
+                self.request_skin_switch(next, self.mouse_pos);
+                self.spawn_ripple(self.mouse_pos, rect);
             }
             HitAction::Minimize => unsafe {
                 let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
@@ -1274,15 +1238,34 @@ impl PanelApp {
                 }
             }
             HitAction::DeleteCustomDict(name) => self.delete_custom_dict(&name),
-            HitAction::ReplaySplash => {
-                thread::spawn(|| {
-                    let _ = crate::splash::run_dual_arc_splash();
-                });
-                self.status_text = "正在重播栖月灵徽开屏动画...".to_owned();
+            HitAction::GoSection(s) => {
+                self.spawn_ripple(pt, rect);
+                self.select_section(s);
             }
-            HitAction::GoSection(s) => self.select_section(s),
+            HitAction::SetUiLang(lang) => {
+                if self.prefs.ui_lang != lang {
+                    self.prefs.ui_lang = lang;
+                    self.prefs_dirty = true;
+                    self.tab_pill_ready = false;
+                    self.spawn_ripple(pt, rect);
+                }
+            }
+            HitAction::ConfirmDevMode => {
+                self.dev_confirm_open = false;
+                self.set_toggle(ToggleKey::DevMode, true);
+                let now = self.now_secs();
+                self.toggle_anims[toggle_idx(ToggleKey::DevMode)].ripple_off = (0.5, 0.5);
+                self.toggle_anims[toggle_idx(ToggleKey::DevMode)].ripple_time = now;
+            }
+            HitAction::CancelDevConfirm => {
+                self.dev_confirm_open = false;
+            }
             HitAction::Toggle(k) => {
                 let cur = self.get_toggle(k);
+                if k == ToggleKey::DevMode && !cur {
+                    self.dev_confirm_open = true;
+                    return;
+                }
                 self.set_toggle(k, !cur);
                 let now = self.now_secs();
                 let anim = &mut self.toggle_anims[toggle_idx(k)];
@@ -1418,7 +1401,6 @@ impl PanelApp {
             return;
         }
         // Update hover cursor hint
-        let on_rail = self.rail_hits.iter().any(|h| h.hand && h.rect.contains(x, y));
         let mapped = if self.shape.tilted() {
             self.shape.map((x, y), true)
         } else {
@@ -1429,7 +1411,7 @@ impl PanelApp {
             .iter()
             .any(|h| h.hand && h.rect.contains(mapped.0, mapped.1));
         unsafe {
-            let cur = LoadCursorW(None, if on_rail || on_panel { IDC_HAND } else { IDC_ARROW });
+            let cur = LoadCursorW(None, if on_panel { IDC_HAND } else { IDC_ARROW });
             if let Ok(c) = cur {
                 SetCursor(c);
             }
@@ -1536,22 +1518,7 @@ impl PanelApp {
             None
         };
 
-        // ---- Layout ----
-        let rail_horiz = self.prefs.rail_horiz;
-        let dock = if rail_horiz {
-            self.prefs.horizontal_edge
-        } else {
-            self.prefs.vertical_edge
-        };
-        if dock != self.previous_edge {
-            self.rail_hints = [RailHint::default(); RAIL_BTN_COUNT];
-            self.rail_hover = [0.0; RAIL_BTN_COUNT];
-            self.ripples = [Ripple::default(); 8];
-            self.hint_candidate = -1;
-            self.previous_edge = dock;
-            self.gfx.reveal.cancel();
-        }
-
+        // ---- Layout (Single unified crystal panel with integrated top segmented nav) ----
         let fit = (self.scr_w / DESIGN_WIDTH).min(self.scr_h / DESIGN_HEIGHT);
         self.displayed_scale = if animate {
             approach(self.displayed_scale, self.prefs.ui_scale, 34.0, dt)
@@ -1565,55 +1532,11 @@ impl PanelApp {
         let s = (fit * zoom).max(0.45);
 
         let margin = 18.0 * fit;
-        let metrics = if rail_horiz {
-            HORIZONTAL_RAIL
-        } else {
-            VERTICAL_RAIL
-        };
-        let rail_t = metrics.thickness * s;
-        let rail_gap = metrics.panel_gap * s;
-        let vis_count = self.visible_sections().len();
-        let rail_len = metrics.length_for(vis_count + 2) * s;
-        let panel_w = (self.scr_w - (DESIGN_WIDTH - 830.0) * fit) * zoom;
-        let panel_h = (self.scr_h - (DESIGN_HEIGHT - 560.0) * fit) * zoom;
-        let center_y = (self.scr_h
-            + match dock {
-                RailEdge::Top => rail_t + rail_gap,
-                RailEdge::Bottom => -rail_t - rail_gap,
-                _ => 0.0,
-            })
-            * 0.5;
-        let rail_lane = margin + rail_t + rail_gap;
+        let panel_w = (920.0 * fit * zoom).min((self.scr_w - margin * 2.0).max(320.0));
+        let panel_h = (640.0 * fit * zoom).min((self.scr_h - margin * 2.0).max(260.0));
 
-        let mut p_min = (
-            ((self.scr_w - panel_w) * 0.5).max(if dock == RailEdge::Left { rail_lane } else { margin }),
-            (center_y - panel_h * 0.5).max(if dock == RailEdge::Top { rail_lane } else { margin }),
-        );
-        let mut p_max = (
-            ((self.scr_w + panel_w) * 0.5).min(self.scr_w - if dock == RailEdge::Right { rail_lane } else { margin }),
-            (center_y + panel_h * 0.5).min(self.scr_h - if dock == RailEdge::Bottom { rail_lane } else { margin }),
-        );
-        let mut r_min;
-        let mut r_max;
-        if !rail_horiz {
-            let left = if dock == RailEdge::Left {
-                p_min.0 - rail_gap - rail_t
-            } else {
-                p_max.0 + rail_gap
-            };
-            let top = (p_min.1 + p_max.1 - rail_len) * 0.5;
-            r_min = (left, top);
-            r_max = (left + rail_t, top + rail_len);
-        } else {
-            let top = if dock == RailEdge::Top {
-                p_min.1 - rail_gap - rail_t
-            } else {
-                p_max.1 + rail_gap
-            };
-            let left = (p_min.0 + p_max.0 - rail_len) * 0.5;
-            r_min = (left, top);
-            r_max = (left + rail_len, top + rail_t);
-        }
+        let mut p_min = ((self.scr_w - panel_w) * 0.5, (self.scr_h - panel_h) * 0.5);
+        let mut p_max = ((self.scr_w + panel_w) * 0.5, (self.scr_h + panel_h) * 0.5);
 
         let rise = if animate {
             ease_rise((now / 0.8) as f32)
@@ -1625,31 +1548,34 @@ impl PanelApp {
         if dy > 0.01 {
             p_min.1 += dy;
             p_max.1 += dy;
-            r_min.1 += dy;
-            r_max.1 += dy;
         }
         self.panel_visibility = ga;
 
         let radius = self.prefs.panel_radius * s;
-        let rr = metrics.thickness * 0.5 * s;
         let pad_x = 28.0 * s;
-        let head_h = 84.0 * s;
-        let foot_h = 36.0 * s;
+        let head_h = 72.0 * s;
+        let nav_h = 44.0 * s;
+        let foot_h = 34.0 * s;
         self.header_bottom = p_min.1 + head_h;
 
-        // ---- Perspective Tilt ----
+        // ---- Silky-Smooth Perspective Tilt ----
         let mut shape = WindowShape {
             panel: pixel_bounds(p_min, p_max, radius),
-            rail: pixel_bounds(r_min, r_max, rr),
+            rail: RoundedBounds::default(),
             projection: PanelProjection::default(),
-            hints: [RoundedBounds::default(); RAIL_BTN_COUNT],
+            hints: [RoundedBounds::default(); 9],
         };
-        let can_tilt =
-            self.prefs.tilt_enabled && !self.prefs.reduce_motion && self.prefs.tilt_strength > 0.0;
+        let can_tilt = self.prefs.tilt_enabled
+            && !self.prefs.reduce_motion
+            && self.prefs.tilt_strength > 0.0
+            && !self.dev_confirm_open;
         let half_w = (shape.panel.right - shape.panel.left) as f32 * 0.5;
         let half_h = (shape.panel.bottom - shape.panel.top) as f32 * 0.5;
         if !can_tilt || half_w < 1.0 || half_h < 1.0 {
-            self.tilt = (0.0, 0.0);
+            self.tilt.0 = approach(self.tilt.0, 0.0, 10.5, dt);
+            self.tilt.1 = approach(self.tilt.1, 0.0, 10.5, dt);
+            if self.tilt.0.abs() < 0.0001 { self.tilt.0 = 0.0; }
+            if self.tilt.1.abs() < 0.0001 { self.tilt.1 = 0.0; }
         } else {
             let mut target = (0.0f32, 0.0f32);
             if let Some(mouse) = prox_cursor {
@@ -1660,60 +1586,53 @@ impl PanelApp {
                 if dist > 0.0 {
                     let radial = saturate((dx.abs() / half_w).max(dy.abs() / half_h));
                     let outside = (dx.abs() - half_w).max(0.0).hypot((dy.abs() - half_h).max(0.0));
-                    let proximity = saturate(1.0 - outside / (20.0 * s).max(1.0));
-                    let max_angle = 15.0_f32.to_radians();
+                    let proximity = saturate(1.0 - outside / (28.0 * s).max(1.0));
+                    let max_angle = 11.5_f32.to_radians();
                     let strength = self.prefs.tilt_strength * 0.01;
                     let angle = max_angle * strength * proximity * radial * radial * (3.0 - 2.0 * radial);
                     target = (angle * dx / dist, angle * dy / dist);
                 }
             }
             if !self.gfx.reveal.is_active() {
-                let nx = approach(self.tilt.0, target.0, 13.0, dt);
-                let ny = approach(self.tilt.1, target.1, 13.0, dt);
-                self.tilt.0 = if (nx - target.0).abs() < 0.00008 { target.0 } else { nx };
-                self.tilt.1 = if (ny - target.1).abs() < 0.00008 { target.1 } else { ny };
+                let nx = approach(self.tilt.0, target.0, 10.5, dt);
+                let ny = approach(self.tilt.1, target.1, 10.5, dt);
+                self.tilt.0 = if (nx - target.0).abs() < 0.00006 { target.0 } else { nx };
+                self.tilt.1 = if (ny - target.1).abs() < 0.00006 { target.1 } else { ny };
             }
-            let angle = self.tilt.0.hypot(self.tilt.1);
-            if angle > 0.0 {
-                let (ux, uy) = (self.tilt.0 / angle, self.tilt.1 / angle);
-                let shorten = angle.cos() - 1.0;
-                let depth = angle.sin() / (3.0 * half_w.max(half_h));
-                let mut plane = PanelProjection {
-                    xx: 1.0 + shorten * ux * ux,
-                    xy: shorten * ux * uy,
-                    yy: 1.0 + shorten * uy * uy,
-                    depth_x: depth * ux,
-                    depth_y: depth * uy,
-                };
-                let c = shape.center();
-                let left = if dock == RailEdge::Left { r_max.0 + 2.0 * s } else { 0.0 };
-                let right = if dock == RailEdge::Right { r_min.0 - 2.0 * s } else { self.scr_w };
-                let top = if dock == RailEdge::Top { r_max.1 + 2.0 * s } else { 0.0 };
-                let bottom = if dock == RailEdge::Bottom { r_min.1 - 2.0 * s } else { self.scr_h };
-                let mut fit_k = 1.0f32;
-                for x in [-half_w, half_w] {
-                    for y in [-half_h, half_h] {
-                        let p = plane.forward((x, y));
-                        if p.0 < 0.0 { fit_k = fit_k.min((left - c.0) / p.0); }
-                        if p.0 > 0.0 { fit_k = fit_k.min((right - c.0) / p.0); }
-                        if p.1 < 0.0 { fit_k = fit_k.min((top - c.1) / p.1); }
-                        if p.1 > 0.0 { fit_k = fit_k.min((bottom - c.1) / p.1); }
-                    }
+        }
+        let angle = self.tilt.0.hypot(self.tilt.1);
+        if angle > 0.0002 {
+            let (ux, uy) = (self.tilt.0 / angle, self.tilt.1 / angle);
+            let shorten = angle.cos() - 1.0;
+            let depth = angle.sin() / (3.0 * half_w.max(half_h));
+            let mut plane = PanelProjection {
+                xx: 1.0 + shorten * ux * ux,
+                xy: shorten * ux * uy,
+                yy: 1.0 + shorten * uy * uy,
+                depth_x: depth * ux,
+                depth_y: depth * uy,
+            };
+            let c = shape.center();
+            let mut fit_k = 1.0f32;
+            for x in [-half_w, half_w] {
+                for y in [-half_h, half_h] {
+                    let p = plane.forward((x, y));
+                    if p.0 < 0.0 { fit_k = fit_k.min((3.0 - c.0) / p.0); }
+                    if p.0 > 0.0 { fit_k = fit_k.min((self.scr_w - 3.0 - c.0) / p.0); }
+                    if p.1 < 0.0 { fit_k = fit_k.min((3.0 - c.1) / p.1); }
+                    if p.1 > 0.0 { fit_k = fit_k.min((self.scr_h - 3.0 - c.1) / p.1); }
                 }
-                plane.xx *= fit_k;
-                plane.xy *= fit_k;
-                plane.yy *= fit_k;
-                shape.projection = plane;
             }
+            plane.xx *= fit_k;
+            plane.xy *= fit_k;
+            plane.yy *= fit_k;
+            shape.projection = plane;
         }
         self.shape = shape.clone();
 
         // Update hover light tracking
         let p_rect = RectF::from_min_max(p_min, p_max);
-        let r_rect = RectF::from_min_max(r_min, r_max);
-        let over_ui = self.mouse_valid
-            && (p_rect.contains(self.mouse_pos.0, self.mouse_pos.1)
-                || r_rect.contains(self.mouse_pos.0, self.mouse_pos.1));
+        let over_ui = self.mouse_valid && p_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
         if over_ui {
             if !animate || self.light_alpha < 0.01 {
                 self.light_pos = self.mouse_pos;
@@ -1729,14 +1648,13 @@ impl PanelApp {
             target_la
         };
 
-        // Update snow simulation
-        self.snow.resize(p_rect.w, p_rect.h);
-        self.snow.set_density(self.prefs.snow_density);
-        self.snow.update(
-            dt,
-            self.prefs.snow_speed,
-            self.prefs.reduce_motion || !self.prefs.snow_on,
-        );
+        // Update dev mode confirm modal spring animation
+        let modal_target = if self.dev_confirm_open { 1.0 } else { 0.0 };
+        self.dev_confirm_anim = if animate {
+            approach(self.dev_confirm_anim, modal_target, 20.0, dt)
+        } else {
+            modal_target
+        };
 
         let noise_bmp = if self.prefs.film_grain {
             self.gfx.noise_bitmap()
@@ -1760,7 +1678,6 @@ impl PanelApp {
         };
 
         self.hits.clear();
-        self.rail_hits.clear();
         self.hover_slider = None;
         self.hover_toggle = None;
 
@@ -1778,7 +1695,7 @@ impl PanelApp {
             self.mouse_pos
         };
 
-        // ---- PASS 1: Panel Surface ----
+        // ---- PASS 1: Unified Crystal Panel Surface ----
         unsafe {
             self.gfx.d2d_ctx.SetTarget(&panel_target_bmp);
             self.gfx.d2d_ctx.BeginDraw();
@@ -1790,6 +1707,7 @@ impl PanelApp {
             radius,
             pad_x,
             head_h,
+            nav_h,
             foot_h,
             s,
             ga,
@@ -1804,32 +1722,12 @@ impl PanelApp {
             mapped_mouse,
         );
 
-        // If NOT tilted, draw rail + ripples + tooltips in the same BeginDraw pass!
-        if !is_tilted {
-            self.draw_rail_and_overlays(
-                r_rect,
-                rr,
-                metrics,
-                dock,
-                s,
-                ga,
-                dt,
-                now,
-                blur_mix,
-                has_host_blur,
-                fallback_blur_bmp.as_ref(),
-                hover_bmp.as_ref(),
-                prox_cursor,
-                &mut shape,
-            );
-        }
-
         unsafe {
             let _ = self.gfx.d2d_ctx.EndDraw(None, None);
             self.gfx.d2d_ctx.SetTarget(None);
         }
 
-        // ---- PASS 2: If Tilted, Project Panel with Bevel Shader then Draw Rail/Overlays ----
+        // ---- PASS 2: If Tilted, Project Panel with Sub-Pixel SDF AA + Soft Bevel ----
         if is_tilted {
             let (src_srv, dst_rtv) = {
                 let src = self.gfx.panel_surface.as_ref().unwrap().srv.as_ref().unwrap().clone();
@@ -1841,31 +1739,6 @@ impl PanelApp {
                 (src, dst)
             };
             self.gfx.tilt.project(&self.gfx.d3d_ctx, &src_srv, &dst_rtv, w_px, h_px, &shape);
-
-            unsafe {
-                self.gfx.d2d_ctx.SetTarget(&frame_bmp);
-                self.gfx.d2d_ctx.BeginDraw();
-            }
-            self.draw_rail_and_overlays(
-                r_rect,
-                rr,
-                metrics,
-                dock,
-                s,
-                ga,
-                dt,
-                now,
-                blur_mix,
-                has_host_blur,
-                fallback_blur_bmp.as_ref(),
-                hover_bmp.as_ref(),
-                prox_cursor,
-                &mut shape,
-            );
-            unsafe {
-                let _ = self.gfx.d2d_ctx.EndDraw(None, None);
-                self.gfx.d2d_ctx.SetTarget(None);
-            }
         }
 
         self.shape = shape.clone();
@@ -1897,7 +1770,12 @@ impl PanelApp {
                 self.skin = target_skin;
                 self.theme = PanelTheme::for_skin(target_skin);
                 self.config.theme = target_skin.id().to_owned();
-                self.save_config_and_reload(&format!("已切换至 {}", target_skin.display_name()));
+                let en = self.prefs.ui_lang.is_en();
+                self.save_config_and_reload(&format!(
+                    "{} {}",
+                    tr(en, "已切换至", "Switched to"),
+                    target_skin.display_name_for(en),
+                ));
             }
         }
 
@@ -2050,6 +1928,7 @@ impl PanelApp {
         radius: f32,
         pad_x: f32,
         head_h: f32,
+        nav_h: f32,
         foot_h: f32,
         s: f32,
         ga: f32,
@@ -2094,16 +1973,58 @@ impl PanelApp {
         self.paint_hover_light(
             p_rect,
             radius,
-            78.0 * s,
-            if self.theme.night { 0.075 } else { 0.22 },
+            92.0 * s,
+            if self.theme.night { 0.09 } else { 0.24 },
             ga,
             hover_bmp,
             local_lp,
         );
 
-        // Outer glossy glass sheen + border + brighter top inner highlight arc
+        // Glossy crystal glass sheen + diagonal tab switch light sweep
         draw_glass_sheen(&self.gfx.d2d_factory, &self.gfx.d2d_ctx, p_rect, radius, self.theme.night, ga);
-        stroke_round_rect(&self.gfx.d2d_ctx, p_rect, radius, fade(self.theme.glass_line, ga), 1.0);
+        let sweep_age = now - self.tab_sweep_t;
+        if self.animations_enabled() && (0.0..0.44).contains(&sweep_age) {
+            let p = (sweep_age / 0.44) as f32;
+            let e = ease_rise(p);
+            let band_w = p_rect.w * 0.24;
+            let bx = p_rect.x - band_w + (p_rect.w + band_w * 2.0) * e;
+            let alpha = (1.0 - p) * (if self.theme.night { 0.09 } else { 0.22 }) * ga;
+            let band_r = RectF::new(bx, p_rect.y, band_w, p_rect.h);
+            unsafe {
+                self.gfx.d2d_ctx.PushAxisAlignedClip(
+                    &p_rect.to_d2d(),
+                    windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+                let rt: &ID2D1RenderTarget = &self.gfx.d2d_ctx;
+                let stops = [
+                    windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
+                    windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP { position: 0.5, color: D2D1_COLOR_F { r: 1.0, g: 0.98, b: 1.0, a: alpha } },
+                    windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
+                ];
+                if let Ok(col) = rt.CreateGradientStopCollection(&stops, windows::Win32::Graphics::Direct2D::D2D1_GAMMA_2_2, windows::Win32::Graphics::Direct2D::D2D1_EXTEND_MODE_CLAMP) {
+                    let props = windows::Win32::Graphics::Direct2D::D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: D2D_POINT_2F { x: band_r.x, y: p_rect.y },
+                        endPoint: D2D_POINT_2F { x: band_r.x + band_w, y: p_rect.y + p_rect.h * 0.25 },
+                    };
+                    if let Ok(br) = self.gfx.d2d_ctx.CreateLinearGradientBrush(&props, None, &col) {
+                        self.gfx.d2d_ctx.FillRectangle(&band_r.to_d2d(), &br);
+                    }
+                }
+                self.gfx.d2d_ctx.PopAxisAlignedClip();
+            }
+        }
+
+        // Crisp dual-bevel crystal-cut outer border + optional top specular highlight arc
+        draw_crystal_border(
+            &self.gfx.d2d_factory,
+            &self.gfx.d2d_ctx,
+            p_rect,
+            radius,
+            &self.theme,
+            self.prefs.color_refract,
+            mapped_mouse,
+            ga,
+        );
         if self.prefs.top_highlight {
             top_inner_highlight(
                 &self.gfx.d2d_factory,
@@ -2114,32 +2035,253 @@ impl PanelApp {
                     r: 1.0,
                     g: 1.0,
                     b: 1.0,
-                    a: if self.theme.night { 0.28 } else { 0.82 } * ga,
+                    a: if self.theme.night { 0.34 } else { 0.88 } * ga,
                 },
-            );
-        }
-
-        // Ambient drifting snow inside panel
-        if self.prefs.snow_on {
-            self.snow.draw(
-                &self.gfx.d2d_ctx,
-                p_rect.min(),
-                radius,
-                fade(self.theme.snow, ga),
             );
         }
 
         // Header
         self.draw_header(p_rect, pad_x, head_h, s, ga, now, mark_bmp, mapped_mouse);
 
+        // Integrated Top Crystal Segmented Pill Navigation Bar
+        let nav_top = p_rect.y + head_h;
+        self.draw_top_nav_bar(RectF::new(p_rect.x + pad_x, nav_top + 6.0 * s, p_rect.w - pad_x * 2.0, nav_h - 10.0 * s), s, ga, dt, mapped_mouse);
+
+        // Subtle divider hairline under nav bar
+        if let Ok(hbr) = unsafe { self.gfx.d2d_ctx.CreateSolidColorBrush(&fade(self.theme.hair, ga), None) } {
+            unsafe {
+                self.gfx.d2d_ctx.DrawLine(
+                    D2D_POINT_2F { x: p_rect.x, y: nav_top + nav_h },
+                    D2D_POINT_2F { x: p_rect.x + p_rect.w, y: nav_top + nav_h },
+                    &hbr,
+                    1.0,
+                    None,
+                );
+            }
+        }
+
+        // Click ripples (clipped inside panel)
+        for rp in &mut self.ripples {
+            if !rp.used {
+                continue;
+            }
+            let t = ((now - rp.start) / 0.56) as f32;
+            if !(0.0..=1.0).contains(&t) {
+                rp.used = false;
+                continue;
+            }
+            unsafe {
+                self.gfx.d2d_ctx.PushAxisAlignedClip(
+                    &rp.host.to_d2d(),
+                    windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+            }
+            draw_ripple(&self.gfx.d2d_ctx, rp.pos, rp.host, t, &self.theme);
+            unsafe {
+                self.gfx.d2d_ctx.PopAxisAlignedClip();
+            }
+        }
+
         // Body (scrollable)
-        let body_top = p_rect.y + head_h;
+        let body_top = nav_top + nav_h;
         let body_bot = p_rect.y + p_rect.h - foot_h;
         let body_rect = RectF::new(p_rect.x, body_top, p_rect.w, (body_bot - body_top).max(20.0));
         self.draw_body(body_rect, pad_x, s, ga, dt, now, mapped_mouse);
 
         // Footer
         self.draw_footer(p_rect, pad_x, foot_h, radius, s, ga);
+
+        // Developer Mode confirmation modal overlay
+        if self.dev_confirm_anim > 0.01 {
+            self.draw_dev_confirm_modal(p_rect, radius, s, ga * self.dev_confirm_anim, mapped_mouse);
+        }
+    }
+
+    fn draw_top_nav_bar(&mut self, bar: RectF, s: f32, ga: f32, dt: f32, mouse: (f32, f32)) {
+        let fmt_tab = self.gfx.font(0, 11.4 * s, true, false).unwrap();
+        let fmt_tab_n = self.gfx.font(0, 11.2 * s, false, false).unwrap();
+        let en = self.prefs.ui_lang.is_en();
+        let vis = self.visible_sections();
+        let n = vis.len().max(1);
+        let rad = bar.h * 0.5;
+        let pad = 3.0 * s;
+        let slot_w = (bar.w - pad * 2.0) / n as f32;
+        let active_idx = vis.iter().position(|&v| v == self.section).unwrap_or(0);
+        let target_x = bar.x + pad + active_idx as f32 * slot_w;
+        let target_w = slot_w;
+
+        if !self.tab_pill_ready || !self.animations_enabled() {
+            self.tab_pill_x = target_x;
+            self.tab_pill_w = target_w;
+            self.tab_pill_ready = true;
+        } else {
+            self.tab_pill_x = approach(self.tab_pill_x, target_x, 18.0, dt);
+            self.tab_pill_w = approach(self.tab_pill_w, target_w, 18.0, dt);
+        }
+
+        let ctx = &self.gfx.d2d_ctx;
+
+        // Recessed crystal capsule track
+        fill_round_rect_vgrad(
+            ctx,
+            bar,
+            rad,
+            fade(self.theme.foot_bg, ga * 0.92),
+            fade(self.theme.chip_bg, ga * 0.65),
+        );
+        stroke_round_rect(ctx, bar, rad, fade(self.theme.glass_line, ga * 0.55), 1.0);
+
+        // Sliding liquid-glass active capsule indicator
+        let pill_r = RectF::new(self.tab_pill_x, bar.y + pad, self.tab_pill_w, bar.h - pad * 2.0);
+        let pr = pill_r.h * 0.5;
+        crate::panel_widgets::soft_blob(
+            ctx,
+            (pill_r.x + pill_r.w * 0.5, pill_r.y + pill_r.h * 0.5),
+            pill_r.h * 1.15,
+            fade(self.theme.accent, 0.24 * ga),
+            8,
+        );
+        fill_round_rect_vgrad(
+            ctx,
+            pill_r,
+            pr,
+            fade(self.theme.accent_soft, ga * 1.45),
+            fade(self.theme.card_bot, ga * 0.85),
+        );
+        stroke_round_rect(ctx, pill_r, pr, fade(self.theme.accent_rim, ga * 0.9), 1.15);
+        top_inner_highlight(
+            &self.gfx.d2d_factory,
+            ctx,
+            pill_r,
+            pr,
+            D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: if self.theme.night { 0.34 } else { 0.72 } * ga },
+        );
+        // Bottom glowing accent underline inside active pill
+        let bar_w = (pill_r.w * 0.36).clamp(16.0 * s, 40.0 * s);
+        fill_round_rect(
+            ctx,
+            RectF::new(pill_r.x + (pill_r.w - bar_w) * 0.5, pill_r.y + pill_r.h - 2.6 * s, bar_w, 2.0 * s),
+            1.0 * s,
+            fade(self.theme.accent_a, ga),
+        );
+
+        for (i, sec_id) in vis.iter().enumerate() {
+            let sr = RectF::new(bar.x + pad + i as f32 * slot_w, bar.y + pad, slot_w, bar.h - pad * 2.0);
+            let active = *sec_id == self.section;
+            let hov = sr.contains(mouse.0, mouse.1);
+            if hov && !active {
+                fill_round_rect(ctx, sr, pr, fade(self.theme.rail_hover, ga * 0.9));
+            }
+            let meta = &SECTIONS[*sec_id];
+            let lbl = if en { meta.label_en } else { meta.label };
+            let fmt = if active { &fmt_tab } else { &fmt_tab_n };
+            let (tw, _) = self.gfx.measure_text(fmt, lbl);
+            let ico_sz = 14.0 * s;
+            let total_w = ico_sz + 6.0 * s + tw;
+            let start_x = sr.x + (sr.w - total_w) * 0.5;
+            let cy = sr.y + sr.h * 0.5;
+            let fg = if active {
+                fade(self.theme.ink, ga)
+            } else if hov {
+                fade(self.theme.ink, ga * 0.9)
+            } else {
+                fade(self.theme.ink2, ga * 0.85)
+            };
+            draw_icon(
+                &self.gfx.d2d_factory,
+                ctx,
+                self.gfx.round_stroke.as_ref(),
+                meta.icon,
+                (start_x + ico_sz * 0.5, cy),
+                ico_sz,
+                if active { fade(self.theme.accent_a, ga) } else { fg },
+            );
+            draw_text(
+                ctx,
+                &self.gfx.dwrite,
+                fmt,
+                lbl,
+                (start_x + ico_sz + 6.0 * s, cy - 8.0 * s),
+                tw + 12.0,
+                18.0 * s,
+                fg,
+            );
+            self.hits.push(HitItem {
+                rect: sr,
+                action: HitAction::GoSection(*sec_id),
+                hand: true,
+            });
+        }
+    }
+
+    fn draw_dev_confirm_modal(&mut self, p_rect: RectF, radius: f32, s: f32, ma: f32, mouse: (f32, f32)) {
+        let fmt_t = self.gfx.font(0, 15.5 * s, true, false).unwrap();
+        let fmt_b = self.gfx.font(0, 11.8 * s, false, false).unwrap();
+        let ctx = &self.gfx.d2d_ctx;
+        let en = self.prefs.ui_lang.is_en();
+        // Translucent backdrop veil
+        fill_round_rect(ctx, p_rect, radius, D2D1_COLOR_F { r: 0.02, g: 0.01, b: 0.04, a: 0.56 * ma });
+
+        let scale = 0.92 + 0.08 * ease_spring(ma);
+        let cw = 376.0 * s * scale;
+        let ch = 164.0 * s * scale;
+        let card = RectF::new(p_rect.x + (p_rect.w - cw) * 0.5, p_rect.y + (p_rect.h - ch) * 0.5, cw, ch);
+        let cr = 18.0 * s;
+
+        crate::panel_widgets::soft_blob(
+            ctx,
+            (card.x + card.w * 0.5, card.y + card.h * 0.5 + 8.0 * s),
+            card.w * 0.48,
+            D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.46 * ma },
+            12,
+        );
+        fill_round_rect_vgrad(ctx, card, cr, fade(self.theme.card_top, ma.max(0.92 * ma)), fade(self.theme.card_bot, ma.max(0.95 * ma)));
+        draw_glass_sheen(&self.gfx.d2d_factory, ctx, card, cr, self.theme.night, ma);
+        stroke_round_rect(ctx, card, cr, fade(self.theme.accent_rim, ma * 0.85), 1.35);
+        top_inner_highlight(&self.gfx.d2d_factory, ctx, card, cr, D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.36 * ma });
+
+        draw_text_centered(
+            ctx,
+            &self.gfx.dwrite,
+            &fmt_t,
+            tr(en, "你确定要开启开发者选项吗？", "Enable Developer Mode?"),
+            RectF::new(card.x + 20.0 * s, card.y + 34.0 * s, card.w - 40.0 * s, 32.0 * s),
+            fade(self.theme.ink, ma),
+        );
+
+        let bw = 112.0 * s;
+        let bh = 34.0 * s;
+        let gap = 16.0 * s;
+        let bx0 = card.x + (card.w - bw * 2.0 - gap) * 0.5;
+        let by = card.y + card.h - bh - 26.0 * s;
+        let cancel_r = RectF::new(bx0, by, bw, bh);
+        let ok_r = RectF::new(bx0 + bw + gap, by, bw, bh);
+        draw_glass_button(
+            &self.gfx.d2d_factory,
+            ctx,
+            &self.gfx.dwrite,
+            &fmt_b,
+            cancel_r,
+            tr(en, "取消", "Cancel"),
+            false,
+            cancel_r.contains(mouse.0, mouse.1),
+            &self.theme,
+            ma,
+        );
+        draw_glass_button(
+            &self.gfx.d2d_factory,
+            ctx,
+            &self.gfx.dwrite,
+            &fmt_b,
+            ok_r,
+            tr(en, "确定开启", "Confirm"),
+            true,
+            ok_r.contains(mouse.0, mouse.1),
+            &self.theme,
+            ma,
+        );
+        self.hits.push(HitItem { rect: cancel_r, action: HitAction::CancelDevConfirm, hand: true });
+        self.hits.push(HitItem { rect: ok_r, action: HitAction::ConfirmDevMode, hand: true });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2155,16 +2297,19 @@ impl PanelApp {
         mapped_mouse: (f32, f32),
     ) {
         let sec = &SECTIONS[self.section];
+        let en = self.prefs.ui_lang.is_en();
+        let sec_title = if en { sec.title_en } else { sec.title };
+        let sec_sub = if en { sec.sub_en } else { sec.sub };
         let fmt_eyebrow = self.gfx.font(0, 9.5 * s, false, false).unwrap();
         let fmt_title = self.gfx.font(0, 21.0 * s, true, false).unwrap();
         let fmt_wordmark = self.gfx.font(1, 24.0 * s, true, true).unwrap();
-        let fmt_sub = self.gfx.font(0, 11.5 * s, false, false).unwrap();
+        let fmt_sub = self.gfx.font(0, 11.2 * s, false, false).unwrap();
         let fmt_mono_sm = self.gfx.font(2, 11.0 * s, false, false).unwrap();
         let ctx = &self.gfx.d2d_ctx;
         let mut left = p_rect.x + pad_x;
 
         // Compact high-contrast crisp Daimon emblem medallion on left of header
-        let med_sz = 44.0 * s;
+        let med_sz = 42.0 * s;
         let med = RectF::new(left, p_rect.y + (head_h - med_sz) * 0.5, med_sz, med_sz);
         fill_round_rect(ctx, med, 12.0 * s, D2D1_COLOR_F { r: 0.03, g: 0.02, b: 0.05, a: 0.94 * ga });
         stroke_round_rect(ctx, med, 12.0 * s, fade(self.theme.accent_rim, ga), 1.15);
@@ -2187,8 +2332,8 @@ impl PanelApp {
         }
         left += med_sz + 14.0 * s;
 
-        let ty = p_rect.y + 15.0 * s;
-        if !sec.sub.is_empty() {
+        let ty = p_rect.y + 10.0 * s;
+        if !sec_sub.is_empty() {
             draw_text_spaced(
                 ctx,
                 &self.gfx.dwrite,
@@ -2204,14 +2349,14 @@ impl PanelApp {
             if let Some((layout, _)) = self.gfx.make_layout(&fmt_wordmark, "D A I M O N", 300.0 * s, 34.0 * s) {
                 if let Some(wg) = crate::panel_widgets::make_vgrad(
                     ctx,
-                    ty + 12.0 * s,
-                    ty + 42.0 * s,
+                    ty + 11.0 * s,
+                    ty + 40.0 * s,
                     fade(self.theme.wordmark_top, ga),
                     fade(self.theme.wordmark_bot, ga),
                 ) {
                     unsafe {
                         ctx.DrawTextLayout(
-                            D2D_POINT_2F { x: left, y: ty + 12.0 * s },
+                            D2D_POINT_2F { x: left, y: ty + 11.0 * s },
                             &layout,
                             &wg,
                             D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -2220,36 +2365,36 @@ impl PanelApp {
                 }
             }
         } else {
-            let title_y = if sec.sub.is_empty() {
+            let title_y = if sec_sub.is_empty() {
                 p_rect.y + (head_h - 26.0 * s) * 0.5
             } else {
-                ty + 12.0 * s
+                ty + 11.0 * s
             };
             draw_text(
                 ctx,
                 &self.gfx.dwrite,
                 &fmt_title,
-                sec.title,
+                sec_title,
                 (left, title_y),
                 320.0 * s,
                 30.0 * s,
                 fade(self.theme.ink, ga),
             );
         }
-        if !sec.sub.is_empty() {
+        if !sec_sub.is_empty() {
             draw_text(
                 ctx,
                 &self.gfx.dwrite,
                 &fmt_sub,
-                sec.sub,
-                (left, ty + 43.0 * s),
-                440.0 * s,
+                sec_sub,
+                (left, ty + 40.0 * s),
+                470.0 * s,
                 18.0 * s,
                 fade(self.theme.ink2, ga),
             );
         }
 
-        // ---- Right Header Chips (from right to left: close, min, dot, idx, clock, ver) ----
+        // ---- Right Header Chips (from right to left: close, min, theme orb, dot, idx, clock, ver) ----
         let mut right = p_rect.x + p_rect.w - pad_x;
         let meta_cy = p_rect.y + head_h * 0.5;
 
@@ -2287,6 +2432,34 @@ impl PanelApp {
             }
         }
         self.hits.push(HitItem { rect: min_r, action: HitAction::Minimize, hand: true });
+        right -= btn_sz + 7.0 * s;
+
+        // Quick-switch Theme Crystal Orb (cycles 3 skins with radial iris wave!)
+        let sk_r = RectF::new(right - btn_sz, meta_cy - btn_sz * 0.5, btn_sz, btn_sz);
+        let sk_hov = sk_r.contains(mapped_mouse.0, mapped_mouse.1);
+        fill_round_rect(
+            ctx,
+            sk_r,
+            btn_sz * 0.5,
+            if sk_hov { fade(self.theme.accent_soft, ga) } else { fade(self.theme.chip_bg, ga) },
+        );
+        stroke_round_rect(
+            ctx,
+            sk_r,
+            btn_sz * 0.5,
+            fade(if sk_hov { self.theme.accent_rim } else { self.theme.hair }, ga),
+            1.0,
+        );
+        draw_icon(
+            &self.gfx.d2d_factory,
+            ctx,
+            self.gfx.round_stroke.as_ref(),
+            if self.theme.night { IconId::Sun } else { IconId::Moon },
+            (sk_r.x + sk_r.w * 0.5, sk_r.y + sk_r.h * 0.5),
+            13.0 * s,
+            fade(if sk_hov { self.theme.gold } else { self.theme.ink2 }, ga),
+        );
+        self.hits.push(HitItem { rect: sk_r, action: HitAction::CycleSkin, hand: true });
         right -= btn_sz + 11.0 * s;
 
         // Breathing status dot
@@ -2344,18 +2517,8 @@ impl PanelApp {
         stroke_round_rect(ctx, cr, 7.0 * s, fade(self.theme.hair, ga), 1.0);
         draw_text_centered(ctx, &self.gfx.dwrite, &fmt_mono_sm, ver, cr, fade(self.theme.ink2, ga));
 
-        // Divider hairline
-        if let Ok(hbr) = unsafe { ctx.CreateSolidColorBrush(&fade(self.theme.hair, ga), None) } {
-            unsafe {
-                ctx.DrawLine(
-                    D2D_POINT_2F { x: p_rect.x, y: p_rect.y + head_h },
-                    D2D_POINT_2F { x: p_rect.x + p_rect.w, y: p_rect.y + head_h },
-                    &hbr,
-                    1.0,
-                    None,
-                );
-            }
-        }
+        // Divider hairline omitted here; drawn neatly beneath integrated top nav bar.
+        let _ = right;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2435,17 +2598,17 @@ impl PanelApp {
     fn measure_section_height(&self, s: f32) -> f32 {
         let row_h = 56.0 * s;
         match self.section {
-            0 => 210.0 * s + 5.0 * row_h + 24.0 * s,
-            1 => 9.0 * row_h + 28.0 * s,
+            0 => 228.0 * s + 4.0 * row_h + 18.0 * s,
+            1 => 10.0 * row_h + 32.0 * s,
             2 => 126.0 * s + 8.0 * row_h + 28.0 * s,
-            3 => 12.0 * row_h + 24.0 * s,
+            3 => 9.0 * row_h + 24.0 * s,
             4 => {
                 let src_h = self.dict_sources.len().max(1) as f32 * 56.0 * s;
                 let cust_h = (self.custom_dicts.len().max(1) as f32) * 42.0 * s + 34.0 * s;
                 108.0 * s + 52.0 * s + src_h + cust_h + 44.0 * s
             }
             5 => 590.0 * s,
-            _ => 8.0 * row_h + 24.0 * s,
+            _ => 7.0 * row_h + 24.0 * s,
         }
     }
 
@@ -2670,7 +2833,7 @@ impl PanelApp {
         });
     }
 
-    // ------------------------------------------------------------------ 0 总览
+    // ------------------------------------------------------------------ 0 总览 / Overview
     #[allow(clippy::too_many_arguments)]
     fn paint_overview(
         &mut self,
@@ -2683,23 +2846,24 @@ impl PanelApp {
         now: f64,
         mouse: (f32, f32),
     ) {
+        let en = self.prefs.ui_lang.is_en();
         let gap = 14.0 * s;
-        let hero_h = 196.0 * s;
-        let lw = ((w - gap) * 0.58).round();
+        let hero_h = 214.0 * s;
+        let lw = ((w - gap) * 0.59).round();
         let rw = w - gap - lw;
         let fmt_sec = self.gfx.font(0, 12.0 * s, true, false).unwrap();
-        let fmt_hero = self.gfx.font(1, 30.0 * s, true, false).unwrap();
+        let fmt_hero = self.gfx.font(1, 32.0 * s, true, false).unwrap();
         let fmt_sm = self.gfx.font(0, 11.2 * s, false, false).unwrap();
         let fmt_xs = self.gfx.font(0, 10.2 * s, false, false).unwrap();
         let ctx = &self.gfx.d2d_ctx;
 
-        // Left: 3D faceted crystal glass jar showing live daemon memory
+        // Left: Large wide faceted crystal decanter showing live daemon memory
         let hero_l = RectF::new(x, y, lw, hero_h);
-        fill_round_rect_vgrad(ctx, hero_l, 14.0 * s, fade(self.theme.card_top, ga), fade(self.theme.card_bot, ga));
-        draw_glass_sheen(&self.gfx.d2d_factory, ctx, hero_l, 14.0 * s, self.theme.night, ga * 0.85);
-        stroke_round_rect(ctx, hero_l, 14.0 * s, fade(self.theme.glass_line, ga), 1.0);
+        fill_round_rect_vgrad(ctx, hero_l, 16.0 * s, fade(self.theme.card_top, ga), fade(self.theme.card_bot, ga));
+        draw_glass_sheen(&self.gfx.d2d_factory, ctx, hero_l, 16.0 * s, self.theme.night, ga * 0.90);
+        draw_crystal_border(&self.gfx.d2d_factory, ctx, hero_l, 16.0 * s, &self.theme, self.prefs.color_refract, mouse, ga);
         if self.prefs.top_highlight {
-            top_inner_highlight(&self.gfx.d2d_factory, ctx, hero_l, 14.0 * s, fade(self.theme.glass_line, 0.85 * ga));
+            top_inner_highlight(&self.gfx.d2d_factory, ctx, hero_l, 16.0 * s, fade(self.theme.glass_line, 0.95 * ga));
         }
 
         let online = self.stats.is_some();
@@ -2710,7 +2874,7 @@ impl PanelApp {
         } else {
             0.12
         };
-        let vial_r = RectF::new(hero_l.x + 16.0 * s, hero_l.y + 14.0 * s, 118.0 * s, 168.0 * s);
+        let vial_r = RectF::new(hero_l.x + 16.0 * s, hero_l.y + 12.0 * s, 156.0 * s, 190.0 * s);
         draw_crimson_glass_vial(
             &self.gfx.d2d_factory,
             ctx,
@@ -2722,41 +2886,65 @@ impl PanelApp {
             ga,
         );
 
-        let info_x = vial_r.x + vial_r.w + 18.0 * s;
+        let info_x = vial_r.x + vial_r.w + 20.0 * s;
 
-        draw_text(ctx, &self.gfx.dwrite, &fmt_sec, "常驻内存", (info_x, hero_l.y + 20.0 * s), 160.0 * s, 18.0 * s, fade(self.theme.ink2, ga));
+        draw_text(ctx, &self.gfx.dwrite, &fmt_sec, tr(en, "常驻内存", "Resident RAM"), (info_x, hero_l.y + 26.0 * s), 180.0 * s, 18.0 * s, fade(self.theme.ink2, ga));
         let num = if online { format!("{mem_mb:.1} MB") } else { "-- MB".to_owned() };
-        draw_text(ctx, &self.gfx.dwrite, &fmt_hero, &num, (info_x, hero_l.y + 42.0 * s), 200.0 * s, 40.0 * s, fade(self.theme.ink, ga));
+        draw_text(ctx, &self.gfx.dwrite, &fmt_hero, &num, (info_x, hero_l.y + 48.0 * s), 220.0 * s, 42.0 * s, fade(self.theme.ink, ga));
 
         let mem_ok = !online || mem_mb <= 35.0;
-        let br = RectF::new(info_x, hero_l.y + 88.0 * s, 122.0 * s, 22.0 * s);
+        let br = RectF::new(info_x, hero_l.y + 98.0 * s, if en { 142.0 } else { 126.0 } * s, 22.0 * s);
         fill_round_rect(ctx, br, 11.0 * s, fade(if online && mem_ok { self.theme.success_bg } else { self.theme.danger_bg }, ga));
         draw_text_centered(
             ctx,
             &self.gfx.dwrite,
             &fmt_xs,
-            if !online { "守护离线" } else if mem_ok { "✓ 低于 35MB 红线" } else { "⚠ 内存偏高" },
+            if !online {
+                tr(en, "守护离线", "Daemon Offline")
+            } else if mem_ok {
+                tr(en, "✓ 低于 35MB 红线", "✓ Under 35MB Budget")
+            } else {
+                tr(en, "⚠ 内存偏高", "⚠ High Memory")
+            },
             br,
             fade(if online && mem_ok { self.theme.success } else { self.theme.danger }, ga),
         );
-        draw_text(ctx, &self.gfx.dwrite, &fmt_sm, &format!("击键延迟  {lat_us} us"), (info_x, hero_l.y + 122.0 * s), 190.0 * s, 18.0 * s, fade(self.theme.ink2, ga));
-        draw_text(ctx, &self.gfx.dwrite, &fmt_xs, "OS mmap 零拷贝 · 仅开面板监测", (info_x, hero_l.y + 146.0 * s), 200.0 * s, 16.0 * s, fade(self.theme.ink3, ga));
+        draw_text(
+            ctx,
+            &self.gfx.dwrite,
+            &fmt_sm,
+            &format!("{}  {lat_us} us", tr(en, "击键延迟", "Key Latency")),
+            (info_x, hero_l.y + 134.0 * s),
+            200.0 * s,
+            18.0 * s,
+            fade(self.theme.ink2, ga),
+        );
+        draw_text(
+            ctx,
+            &self.gfx.dwrite,
+            &fmt_xs,
+            tr(en, "OS mmap 零拷贝 · 仅开面板监测", "OS mmap zero-copy · Polled while open"),
+            (info_x, hero_l.y + 158.0 * s),
+            220.0 * s,
+            16.0 * s,
+            fade(self.theme.ink3, ga),
+        );
 
-        // Right: Live candidate preview card
+        // Right: Live candidate preview card (ni'hao -> 你好)
         let hero_r = RectF::new(x + lw + gap, y, rw, hero_h);
-        fill_round_rect_vgrad(ctx, hero_r, 14.0 * s, fade(self.theme.card_top, ga), fade(self.theme.card_bot, ga));
-        draw_glass_sheen(&self.gfx.d2d_factory, ctx, hero_r, 14.0 * s, self.theme.night, ga * 0.85);
-        stroke_round_rect(ctx, hero_r, 14.0 * s, fade(self.theme.glass_line, ga), 1.0);
+        fill_round_rect_vgrad(ctx, hero_r, 16.0 * s, fade(self.theme.card_top, ga), fade(self.theme.card_bot, ga));
+        draw_glass_sheen(&self.gfx.d2d_factory, ctx, hero_r, 16.0 * s, self.theme.night, ga * 0.90);
+        draw_crystal_border(&self.gfx.d2d_factory, ctx, hero_r, 16.0 * s, &self.theme, self.prefs.color_refract, mouse, ga);
         if self.prefs.top_highlight {
-            top_inner_highlight(&self.gfx.d2d_factory, ctx, hero_r, 14.0 * s, fade(self.theme.glass_line, 0.85 * ga));
+            top_inner_highlight(&self.gfx.d2d_factory, ctx, hero_r, 16.0 * s, fade(self.theme.glass_line, 0.95 * ga));
         }
-        draw_text(ctx, &self.gfx.dwrite, &fmt_sec, "预览", (hero_r.x + 18.0 * s, hero_r.y + 16.0 * s), 120.0 * s, 18.0 * s, fade(self.theme.ink2, ga));
+        draw_text(ctx, &self.gfx.dwrite, &fmt_sec, tr(en, "预览", "Preview"), (hero_r.x + 18.0 * s, hero_r.y + 18.0 * s), 120.0 * s, 18.0 * s, fade(self.theme.ink2, ga));
         let is_vert = self.config.candidate_layout == "vertical";
         let pv = RectF::new(
             hero_r.x + 18.0 * s,
-            hero_r.y + if is_vert { 40.0 } else { 52.0 } * s,
+            hero_r.y + if is_vert { 46.0 } else { 60.0 } * s,
             hero_r.w - 36.0 * s,
-            if is_vert { 106.0 } else { 70.0 } * s,
+            if is_vert { 108.0 } else { 70.0 } * s,
         );
         draw_candidate_preview(
             &self.gfx.d2d_factory,
@@ -2772,16 +2960,16 @@ impl PanelApp {
             false,
             ga,
         );
-        let meta_y = hero_r.y + 158.0 * s;
+        let meta_y = hero_r.y + 174.0 * s;
         draw_text(
             ctx,
             &self.gfx.dwrite,
             &fmt_xs,
             &format!(
                 "{}  ·  {}  ·  {}",
-                self.skin.display_name(),
-                if is_vert { "竖向" } else { "横向" },
-                scheme_short_name(self.config.scheme),
+                self.skin.display_name_for(en),
+                if is_vert { tr(en, "竖向", "Vertical") } else { tr(en, "横向", "Horizontal") },
+                scheme_short_name_for(self.config.scheme, en),
             ),
             (hero_r.x + 18.0 * s, meta_y),
             hero_r.w - 36.0 * s,
@@ -2789,24 +2977,47 @@ impl PanelApp {
             fade(self.theme.ink2, ga),
         );
 
-        let mut ry = y + hero_h + 10.0 * s;
+        let mut ry = y + hero_h + 12.0 * s;
         let row_h = 56.0 * s;
         let dict_n = self.stats.as_ref().map(|st| st.dict_entries).unwrap_or(0);
         let learned_n = self.stats.as_ref().map(|st| st.learned_words).unwrap_or(0);
-        let dict_lbl = if dict_n >= 10_000 {
+        let dict_lbl = if en {
+            if dict_n >= 10_000 {
+                format!("{:.1}K entries · Snapshot {:.1} MB · {learned_n} habits", dict_n as f64 / 1_000.0, self.snapshot_size_mb)
+            } else {
+                format!("{dict_n} entries · Snapshot {:.1} MB · {learned_n} habits", self.snapshot_size_mb)
+            }
+        } else if dict_n >= 10_000 {
             format!("{:.1}W 词条 · 快照 {:.1} MB · 习惯 {learned_n} 条", dict_n as f64 / 10_000.0, self.snapshot_size_mb)
         } else {
             format!("{dict_n} 词条 · 快照 {:.1} MB · 习惯 {learned_n} 条", self.snapshot_size_mb)
         };
-        let (r0, ra0) = self.draw_row_shell(x, ry, w, row_h, 0, "词库与习惯", &dict_lbl, s, ga, dt, now, mouse);
-        let sb = RectF::new(x + w - 108.0 * s, r0.y + (row_h - 30.0 * s) * 0.5, 108.0 * s, 30.0 * s);
+        let (r0, ra0) = self.draw_row_shell(
+            x,
+            ry,
+            w,
+            row_h,
+            0,
+            tr(en, "词库与习惯", "Lexicon & Habits"),
+            &dict_lbl,
+            s,
+            ga,
+            dt,
+            now,
+            mouse,
+        );
+        let sb = RectF::new(x + w - 114.0 * s, r0.y + (row_h - 30.0 * s) * 0.5, 114.0 * s, 30.0 * s);
         draw_glass_button(
             &self.gfx.d2d_factory,
             &self.gfx.d2d_ctx,
             &self.gfx.dwrite,
             &fmt_sm,
             sb,
-            if self.sync_running { "同步中..." } else { "同步词库" },
+            if self.sync_running {
+                tr(en, "同步中...", "Syncing...")
+            } else {
+                tr(en, "同步词库", "Sync Now")
+            },
             false,
             sb.contains(mouse.0, mouse.1),
             &self.theme,
@@ -2817,8 +3028,21 @@ impl PanelApp {
 
         let preset = find_preset(&self.config.ai_provider);
         let ai_ok = !preset.requires_key || self.config.has_api_key();
-        let ai_name = if ai_ok { preset.display_name } else { "未接入" };
-        let (r1, ra1) = self.draw_row_shell(x, ry, w, row_h, 1, "已接入 AI", "点击进入配置预设与密钥", s, ga, dt, now, mouse);
+        let ai_name = if ai_ok { preset.display_name } else { tr(en, "未接入", "Not Configured") };
+        let (r1, ra1) = self.draw_row_shell(
+            x,
+            ry,
+            w,
+            row_h,
+            1,
+            tr(en, "已接入 AI", "Active AI"),
+            tr(en, "点击进入配置预设与密钥", "Open AI Settings to manage presets & key"),
+            s,
+            ga,
+            dt,
+            now,
+            mouse,
+        );
         let fmt_ai = self.gfx.font(0, 13.0 * s, true, false).unwrap();
         let (ai_w, _) = self.gfx.measure_text(&fmt_ai, ai_name);
         draw_text(
@@ -2834,29 +3058,61 @@ impl PanelApp {
         self.hits.push(HitItem { rect: r1, action: HitAction::GoSection(5), hand: true });
         ry += row_h;
 
-        self.draw_toggle_row(x, ry, w, row_h, 2, "离线模式", "禁止任何后台联网请求", ToggleKey::OfflineOnly, s, ga, dt, now, mouse);
-        ry += row_h;
-        self.draw_toggle_row(x, ry, w, row_h, 3, "默认中文", "新窗口初始使用中文模式", ToggleKey::DefaultChinese, s, ga, dt, now, mouse);
+        self.draw_toggle_row(
+            x,
+            ry,
+            w,
+            row_h,
+            2,
+            tr(en, "离线模式", "Offline Mode"),
+            tr(en, "禁止任何后台联网请求", "Block all background network requests"),
+            ToggleKey::OfflineOnly,
+            s,
+            ga,
+            dt,
+            now,
+            mouse,
+        );
         ry += row_h;
 
-        let (r4, ra4) = self.draw_row_shell(x, ry, w, row_h, 4, "开屏动画", "栖月灵徽原生 Direct2D 标识动效", s, ga, dt, now, mouse);
-        let rb = RectF::new(x + w - 108.0 * s, r4.y + (row_h - 30.0 * s) * 0.5, 108.0 * s, 30.0 * s);
-        draw_glass_button(
-            &self.gfx.d2d_factory,
-            &self.gfx.d2d_ctx,
-            &self.gfx.dwrite,
-            &fmt_sm,
-            rb,
-            "重播开屏",
-            false,
-            rb.contains(mouse.0, mouse.1),
-            &self.theme,
-            ga * ra4,
+        // Interface language switcher (replaces Default Chinese row on Overview)
+        let (r3, ra3) = self.draw_row_shell(
+            x,
+            ry,
+            w,
+            row_h,
+            3,
+            tr(en, "修改语言", "Language"),
+            tr(en, "切换控制中心显示语言（中文 / English）", "Switch Control Center interface language"),
+            s,
+            ga,
+            dt,
+            now,
+            mouse,
         );
-        self.hits.push(HitItem { rect: rb, action: HitAction::ReplaySplash, hand: true });
+        for (i, (lang, lbl)) in [(UiLang::Zh, "中文"), (UiLang::En, "English")].into_iter().enumerate() {
+            let pr = RectF::new(
+                x + w - 168.0 * s + i as f32 * 86.0 * s,
+                r3.y + (row_h - 28.0 * s) * 0.5,
+                82.0 * s,
+                28.0 * s,
+            );
+            draw_pill_button(
+                &self.gfx.d2d_ctx,
+                &self.gfx.dwrite,
+                &fmt_sm,
+                pr,
+                lbl,
+                self.prefs.ui_lang == lang,
+                pr.contains(mouse.0, mouse.1),
+                &self.theme,
+                ga * ra3,
+            );
+            self.hits.push(HitItem { rect: pr, action: HitAction::SetUiLang(lang), hand: true });
+        }
     }
 
-    // ------------------------------------------------------------------ 1 输入
+    // ------------------------------------------------------------------ 1 输入 / Input
     #[allow(clippy::too_many_arguments)]
     fn paint_input(
         &mut self,
@@ -2869,19 +3125,33 @@ impl PanelApp {
         now: f64,
         mouse: (f32, f32),
     ) {
+        let en = self.prefs.ui_lang.is_en();
         let row_h = 56.0 * s;
         let fmt_sm = self.gfx.font(0, 11.2 * s, false, false).unwrap();
 
         // Scheme selector pills
-        let (r0, ra0) = self.draw_row_shell(x, y, w, row_h * 1.45, 0, "输入方案", "支持全拼、双拼、五笔 86 与日韩直输", s, ga, dt, now, mouse);
+        let (r0, ra0) = self.draw_row_shell(
+            x,
+            y,
+            w,
+            row_h * 1.45,
+            0,
+            tr(en, "输入方案", "Input Scheme"),
+            tr(en, "支持全拼、双拼、五笔 86 与日韩直输", "Full Pinyin, Shuangpin, Wubi 86, Japanese & Korean"),
+            s,
+            ga,
+            dt,
+            now,
+            mouse,
+        );
         let schemes = [
-            (PinyinScheme::FullPinyin, "全拼"),
-            (PinyinScheme::Xiaohe, "小鹤"),
-            (PinyinScheme::Ziranma, "自然码"),
-            (PinyinScheme::Microsoft, "微软"),
-            (PinyinScheme::Wubi86, "五笔86"),
-            (PinyinScheme::JapaneseRomaji, "日语"),
-            (PinyinScheme::Korean2Set, "韩语"),
+            (PinyinScheme::FullPinyin, tr(en, "全拼", "Pinyin")),
+            (PinyinScheme::Xiaohe, tr(en, "小鹤", "Xiaohe")),
+            (PinyinScheme::Ziranma, tr(en, "自然码", "Ziranma")),
+            (PinyinScheme::Microsoft, tr(en, "微软", "MS SP")),
+            (PinyinScheme::Wubi86, tr(en, "五笔86", "Wubi 86")),
+            (PinyinScheme::JapaneseRomaji, tr(en, "日语", "Japanese")),
+            (PinyinScheme::Korean2Set, tr(en, "韩语", "Korean")),
         ];
         let px0 = x + w - 4.0 * 74.0 * s - 3.0 * 6.0 * s;
         for (i, (sc, lbl)) in schemes.into_iter().enumerate() {
@@ -2894,42 +3164,57 @@ impl PanelApp {
         y += row_h * 1.45;
 
         // Candidate layout
-        let (r1, ra1) = self.draw_row_shell(x, y, w, row_h, 1, "候选排布", "横向候选条或竖向列表", s, ga, dt, now, mouse);
-        for (i, (id, lbl)) in [("horizontal", "横向"), ("vertical", "竖向")].into_iter().enumerate() {
-            let pr = RectF::new(x + w - 166.0 * s + i as f32 * 86.0 * s, r1.y + (row_h - 27.0 * s) * 0.5, 80.0 * s, 27.0 * s);
+        let (r1, ra1) = self.draw_row_shell(
+            x,
+            y,
+            w,
+            row_h,
+            1,
+            tr(en, "候选排布", "Candidate Layout"),
+            tr(en, "横向候选条或竖向列表", "Horizontal bar or vertical list"),
+            s,
+            ga,
+            dt,
+            now,
+            mouse,
+        );
+        for (i, (id, lbl)) in [("horizontal", tr(en, "横向", "Horizontal")), ("vertical", tr(en, "竖向", "Vertical"))].into_iter().enumerate() {
+            let pr = RectF::new(x + w - 186.0 * s + i as f32 * 96.0 * s, r1.y + (row_h - 27.0 * s) * 0.5, 90.0 * s, 27.0 * s);
             draw_pill_button(&self.gfx.d2d_ctx, &self.gfx.dwrite, &fmt_sm, pr, lbl, self.config.candidate_layout == id, pr.contains(mouse.0, mouse.1), &self.theme, ga * ra1);
             self.hits.push(HitItem { rect: pr, action: HitAction::SetLayout(id), hand: true });
         }
         y += row_h;
 
-        let ps_lbl = format!("{} 项", self.config.page_size);
-        self.draw_slider_row(x, y, w, row_h, 2, "每页候选数", "候选栏每页显示条目数", SliderKey::PageSize, 5.0, 9.0, 2.0, &ps_lbl, s, ga, dt, now, mouse);
+        let ps_lbl = if en { format!("{}", self.config.page_size) } else { format!("{} 项", self.config.page_size) };
+        self.draw_slider_row(x, y, w, row_h, 2, tr(en, "每页候选数", "Candidates / Page"), tr(en, "候选栏每页显示条目数", "Items shown per candidate page"), SliderKey::PageSize, 5.0, 9.0, 1.0, &ps_lbl, s, ga, dt, now, mouse);
         y += row_h;
 
         let fs_lbl = format!("{} px", self.config.candidate_font_size);
-        self.draw_slider_row(x, y, w, row_h, 3, "候选字号", "调整候选文字大小", SliderKey::CandFontSize, 14.0, 20.0, 1.0, &fs_lbl, s, ga, dt, now, mouse);
+        self.draw_slider_row(x, y, w, row_h, 3, tr(en, "候选字号", "Candidate Font Size"), tr(en, "调整候选文字大小", "Adjust candidate text size"), SliderKey::CandFontSize, 14.0, 20.0, 1.0, &fs_lbl, s, ga, dt, now, mouse);
         y += row_h;
 
         let rad_lbl = format!("{} px", self.config.candidate_radius);
-        self.draw_slider_row(x, y, w, row_h, 4, "候选圆角", "调节候选栏圆角弧度", SliderKey::CandRadius, 6.0, 20.0, 1.0, &rad_lbl, s, ga, dt, now, mouse);
+        self.draw_slider_row(x, y, w, row_h, 4, tr(en, "候选圆角", "Candidate Corner Radius"), tr(en, "调节候选栏圆角弧度", "Adjust candidate window roundness"), SliderKey::CandRadius, 6.0, 20.0, 1.0, &rad_lbl, s, ga, dt, now, mouse);
         y += row_h;
 
-        let (r5, ra5) = self.draw_row_shell(x, y, w, row_h, 5, "光标阻尼", "输入光标滑动手感", s, ga, dt, now, mouse);
-        for (i, (lv, lbl)) in [(1u8, "极速"), (2, "标准"), (3, "柔和")].into_iter().enumerate() {
-            let pr = RectF::new(x + w - 216.0 * s + i as f32 * 74.0 * s, r5.y + (row_h - 27.0 * s) * 0.5, 68.0 * s, 27.0 * s);
+        let (r5, ra5) = self.draw_row_shell(x, y, w, row_h, 5, tr(en, "光标阻尼", "Caret Glide"), tr(en, "输入光标滑动手感", "Preedit caret motion feel"), s, ga, dt, now, mouse);
+        for (i, (lv, lbl)) in [(1u8, tr(en, "极速", "Snappy")), (2, tr(en, "标准", "Balanced")), (3, tr(en, "柔和", "Silky"))].into_iter().enumerate() {
+            let pr = RectF::new(x + w - 234.0 * s + i as f32 * 80.0 * s, r5.y + (row_h - 27.0 * s) * 0.5, 74.0 * s, 27.0 * s);
             draw_pill_button(&self.gfx.d2d_ctx, &self.gfx.dwrite, &fmt_sm, pr, lbl, self.config.caret_smoothness == lv, pr.contains(mouse.0, mouse.1), &self.theme, ga * ra5);
             self.hits.push(HitItem { rect: pr, action: HitAction::SetSmoothness(lv), hand: true });
         }
         y += row_h;
 
-        self.draw_toggle_row(x, y, w, row_h, 6, "中英混输", "防止 what / GitHub 被误拆", ToggleKey::MixedEnglish, s, ga, dt, now, mouse);
+        self.draw_toggle_row(x, y, w, row_h, 6, tr(en, "默认中文", "Default Chinese Mode"), tr(en, "新窗口初始使用中文输入", "Start new windows in Chinese mode"), ToggleKey::DefaultChinese, s, ga, dt, now, mouse);
         y += row_h;
-        self.draw_toggle_row(x, y, w, row_h, 7, "模糊音", "z/zh · c/ch · s/sh · l/n", ToggleKey::FuzzyPinyin, s, ga, dt, now, mouse);
+        self.draw_toggle_row(x, y, w, row_h, 7, tr(en, "中英混输", "Mixed English"), tr(en, "防止 what / GitHub 被误拆", "Keep English words like what / GitHub intact"), ToggleKey::MixedEnglish, s, ga, dt, now, mouse);
         y += row_h;
-        self.draw_toggle_row(x, y, w, row_h, 8, "拼音纠错", "邻键容错 · 换位 · 漏 g", ToggleKey::TypoCorrection, s, ga, dt, now, mouse);
+        self.draw_toggle_row(x, y, w, row_h, 8, tr(en, "模糊音", "Fuzzy Pinyin"), "z/zh · c/ch · s/sh · l/n", ToggleKey::FuzzyPinyin, s, ga, dt, now, mouse);
+        y += row_h;
+        self.draw_toggle_row(x, y, w, row_h, 9, tr(en, "拼音纠错", "Typo Correction"), tr(en, "邻键容错 · 换位 · 漏 g", "Adjacent-key tolerance · swap · missing g"), ToggleKey::TypoCorrection, s, ga, dt, now, mouse);
     }
 
-    // ------------------------------------------------------------------ 2 外观
+    // ------------------------------------------------------------------ 2 外观 / Appearance
     #[allow(clippy::too_many_arguments)]
     fn paint_look(
         &mut self,
@@ -2942,6 +3227,7 @@ impl PanelApp {
         now: f64,
         mouse: (f32, f32),
     ) {
+        let en = self.prefs.ui_lang.is_en();
         let fmt_sm = self.gfx.font(0, 11.2 * s, false, false).unwrap();
         let fmt_xs = self.gfx.font(0, 10.0 * s, false, false).unwrap();
 
@@ -2950,33 +3236,30 @@ impl PanelApp {
         let gap = 12.0 * s;
         let tw = (w - gap * 2.0) / 3.0;
         let skins = [
-            (UiSkin::CrimsonObsidian, "绯黑 · 血月"),
-            (UiSkin::AmethystNight, "紫黑 · 幽月"),
-            (UiSkin::IvoryGold, "白金 · 圣月"),
+            (UiSkin::CrimsonObsidian, tr(en, "绯黑 · 血月", "Crimson Moon")),
+            (UiSkin::AmethystNight, tr(en, "紫黑 · 幽月", "Amethyst Night")),
+            (UiSkin::IvoryGold, tr(en, "白金 · 圣月", "Ivory Gold")),
         ];
         for (i, (sk, name)) in skins.into_iter().enumerate() {
-            let tr = RectF::new(x + i as f32 * (tw + gap), y, tw, card_h);
+            let tr_r = RectF::new(x + i as f32 * (tw + gap), y, tw, card_h);
             let sel = self.skin == sk;
             fill_round_rect(
                 &self.gfx.d2d_ctx,
-                tr,
-                12.0 * s,
+                tr_r,
+                14.0 * s,
                 if sel { fade(self.theme.accent_soft, ga) } else { fade(self.theme.chip_bg, ga) },
             );
-            stroke_round_rect(
-                &self.gfx.d2d_ctx,
-                tr,
-                12.0 * s,
-                if sel { fade(self.theme.accent_rim, ga) } else { fade(self.theme.hair, ga) },
-                if sel { 1.35 } else { 1.0 },
-            );
+            draw_crystal_border(&self.gfx.d2d_factory, &self.gfx.d2d_ctx, tr_r, 14.0 * s, &self.theme, self.prefs.color_refract, mouse, ga);
+            if sel {
+                stroke_round_rect(&self.gfx.d2d_ctx, tr_r, 14.0 * s, fade(self.theme.accent_rim, ga), 1.5);
+            }
             draw_candidate_preview(
                 &self.gfx.d2d_factory,
                 &self.gfx.d2d_ctx,
                 &self.gfx.dwrite,
                 &fmt_sm,
                 &fmt_xs,
-                RectF::new(tr.x + 8.0 * s, tr.y + 8.0 * s, tr.w - 16.0 * s, 68.0 * s),
+                RectF::new(tr_r.x + 8.0 * s, tr_r.y + 8.0 * s, tr_r.w - 16.0 * s, 68.0 * s),
                 sk,
                 self.config.glass_opacity,
                 self.config.candidate_radius,
@@ -2989,39 +3272,40 @@ impl PanelApp {
                 &self.gfx.dwrite,
                 &fmt_sm,
                 name,
-                RectF::new(tr.x, tr.y + 82.0 * s, tr.w, 22.0 * s),
+                RectF::new(tr_r.x, tr_r.y + 82.0 * s, tr_r.w, 22.0 * s),
                 fade(if sel { self.theme.gold } else { self.theme.ink }, ga),
             );
-            self.hits.push(HitItem { rect: tr, action: HitAction::SetSkin(sk), hand: true });
+            self.hits.push(HitItem { rect: tr_r, action: HitAction::SetSkin(sk), hand: true });
         }
         y += card_h + 14.0 * s;
 
         let row_h = 56.0 * s;
-        self.draw_toggle_row(x, y, w, row_h, 0, "高斯模糊", "实时柔化面板背后的桌面内容", ToggleKey::BlurEnabled, s, ga, dt, now, mouse);
+        self.draw_toggle_row(x, y, w, row_h, 0, tr(en, "高斯模糊", "Gaussian Blur"), tr(en, "实时柔化面板背后的桌面内容", "Soften desktop backdrop behind glass panel"), ToggleKey::BlurEnabled, s, ga, dt, now, mouse);
         y += row_h;
 
         let bl_lbl = format!("{:.0} px", self.prefs.blur_radius);
-        self.draw_slider_row(x, y, w, row_h, 1, "模糊半径", "实时调整桌面背景虚化强度", SliderKey::BlurRadius, 0.0, 100.0, 1.0, &bl_lbl, s, ga, dt, now, mouse);
+        self.draw_slider_row(x, y, w, row_h, 1, tr(en, "模糊半径", "Blur Radius"), tr(en, "实时调整桌面背景虚化强度", "Adjust live desktop backdrop blur radius"), SliderKey::BlurRadius, 0.0, 100.0, 1.0, &bl_lbl, s, ga, dt, now, mouse);
         y += row_h;
 
         let op_lbl = format!("{}%", self.config.glass_opacity);
-        self.draw_slider_row(x, y, w, row_h, 2, "面板不透明度", "同步控制控制中心与候选栏烟色", SliderKey::GlassOpacity, 50.0, 95.0, 1.0, &op_lbl, s, ga, dt, now, mouse);
+        self.draw_slider_row(x, y, w, row_h, 2, tr(en, "面板不透明度", "Glass Opacity"), tr(en, "同步控制控制中心与候选栏烟色", "Sync tint density across panel & candidate bar"), SliderKey::GlassOpacity, 50.0, 95.0, 1.0, &op_lbl, s, ga, dt, now, mouse);
         y += row_h;
 
-        self.draw_toggle_row(x, y, w, row_h, 3, "高光描边", "顶边及圆角一像素细腻高光", ToggleKey::TopHighlight, s, ga, dt, now, mouse);
+        self.draw_toggle_row(x, y, w, row_h, 3, tr(en, "高光描边", "Specular Rim"), tr(en, "顶边及圆角一像素细腻高光", "Crisp inner crystal edge highlight along top"), ToggleKey::TopHighlight, s, ga, dt, now, mouse);
         y += row_h;
-        self.draw_toggle_row(x, y, w, row_h, 4, "彩色折射", "玻璃透出微弱环境色彩", ToggleKey::ColorRefract, s, ga, dt, now, mouse);
+        self.draw_toggle_row(x, y, w, row_h, 4, tr(en, "彩色折射", "Chromatic Refraction"), tr(en, "玻璃边缘随光标产生折射光泽", "Cursor-reactive prismatic glint on crystal edges"), ToggleKey::ColorRefract, s, ga, dt, now, mouse);
         y += row_h;
-        self.draw_toggle_row(x, y, w, row_h, 5, "细颗粒噪点", "叠加 512px 胶片颗粒质感", ToggleKey::FilmGrain, s, ga, dt, now, mouse);
+        self.draw_toggle_row(x, y, w, row_h, 5, tr(en, "细颗粒噪点", "Film Grain"), tr(en, "叠加 512px 胶片颗粒质感", "Subtle 512px frosted surface micro-grain"), ToggleKey::FilmGrain, s, ga, dt, now, mouse);
         y += row_h;
 
         let rad_lbl = format!("{:.0} px", self.prefs.panel_radius);
-        self.draw_slider_row(x, y, w, row_h, 6, "面板圆角", "同步更新窗口裁切与模糊蒙版", SliderKey::PanelRadius, 0.0, 34.0, 1.0, &rad_lbl, s, ga, dt, now, mouse);
+        self.draw_slider_row(x, y, w, row_h, 6, tr(en, "面板圆角", "Panel Radius"), tr(en, "同步更新窗口裁切与模糊蒙版", "Sync window clipping & blur mask roundness"), SliderKey::PanelRadius, 0.0, 34.0, 1.0, &rad_lbl, s, ga, dt, now, mouse);
         y += row_h;
-        self.draw_toggle_row(x, y, w, row_h, 7, "开发者选项", "开启后显示「动效」高级调试页", ToggleKey::DevMode, s, ga, dt, now, mouse);
+        // Developer Mode subtitle intentionally hidden; enabling opens confirmation modal.
+        self.draw_toggle_row(x, y, w, row_h, 7, tr(en, "开发者选项", "Developer Mode"), "", ToggleKey::DevMode, s, ga, dt, now, mouse);
     }
 
-    // ------------------------------------------------------------------ 3 动效
+    // ------------------------------------------------------------------ 3 动效 / Motion
     #[allow(clippy::too_many_arguments)]
     fn paint_motion(
         &mut self,
@@ -3034,56 +3318,48 @@ impl PanelApp {
         now: f64,
         mouse: (f32, f32),
     ) {
+        let en = self.prefs.ui_lang.is_en();
         let row_h = 56.0 * s;
-        self.draw_toggle_row(x, y, w, row_h, 0, "倾斜感应", "面板随光标产生 3D 透视与倒角高光", ToggleKey::TiltEnabled, s, ga, dt, now, mouse);
+        self.draw_toggle_row(x, y, w, row_h, 0, tr(en, "倾斜感应", "3D Perspective Tilt"), tr(en, "面板随光标产生丝滑 3D 透视与柔光倒角", "Smooth cursor-proximity 3D tilt & soft bevel"), ToggleKey::TiltEnabled, s, ga, dt, now, mouse);
         y += row_h;
         let ts_lbl = format!("{:.0}%", self.prefs.tilt_strength);
-        self.draw_slider_row(x, y, w, row_h, 1, "倾斜程度", "靠近边框时的透视倾斜幅度", SliderKey::TiltStrength, 0.0, 100.0, 1.0, &ts_lbl, s, ga, dt, now, mouse);
+        self.draw_slider_row(x, y, w, row_h, 1, tr(en, "倾斜程度", "Tilt Intensity"), tr(en, "靠近边框时的透视倾斜幅度", "Perspective tilt amplitude near edges"), SliderKey::TiltStrength, 0.0, 100.0, 1.0, &ts_lbl, s, ga, dt, now, mouse);
         y += row_h;
-        self.draw_toggle_row(x, y, w, row_h, 2, "雪花特效", "面板内柔和飘落的微光粒子", ToggleKey::SnowOn, s, ga, dt, now, mouse);
+        self.draw_toggle_row(x, y, w, row_h, 2, tr(en, "过渡动画", "Transitions"), tr(en, "切换分组光掠与主题扩散波纹", "Tab light sweep & theme iris wave"), ToggleKey::TransitionsOn, s, ga, dt, now, mouse);
         y += row_h;
-        let sd_lbl = format!("{:.0}%", self.prefs.snow_density);
-        self.draw_slider_row(x, y, w, row_h, 3, "雪花密度", "单位面积内的雪花数量", SliderKey::SnowDensity, 0.0, 100.0, 1.0, &sd_lbl, s, ga, dt, now, mouse);
-        y += row_h;
-        let sp_lbl = format!("{:.0} px/s", self.prefs.snow_speed);
-        self.draw_slider_row(x, y, w, row_h, 4, "飘落速度", "雪花下落快慢", SliderKey::SnowSpeed, 4.0, 40.0, 1.0, &sp_lbl, s, ga, dt, now, mouse);
-        y += row_h;
-        self.draw_toggle_row(x, y, w, row_h, 5, "过渡动画", "切换分组淡入与主题扩散波纹", ToggleKey::TransitionsOn, s, ga, dt, now, mouse);
-        y += row_h;
-        self.draw_toggle_row(x, y, w, row_h, 6, "弹性曲线", "开关与切换带自然回弹", ToggleKey::SpringOn, s, ga, dt, now, mouse);
+        self.draw_toggle_row(x, y, w, row_h, 3, tr(en, "弹性曲线", "Spring Physics"), tr(en, "开关与切换带自然回弹", "Harmonic overshoot on switches & indicators"), ToggleKey::SpringOn, s, ga, dt, now, mouse);
         y += row_h;
         let tm_lbl = format!("{:.0} ms", self.prefs.transition_ms);
-        self.draw_slider_row(x, y, w, row_h, 7, "过渡时长", "主题扩散波纹持续时间", SliderKey::TransitionMs, 80.0, 800.0, 10.0, &tm_lbl, s, ga, dt, now, mouse);
+        self.draw_slider_row(x, y, w, row_h, 4, tr(en, "过渡时长", "Reveal Duration"), tr(en, "主题扩散波纹持续时间", "Iris wave skin reveal duration"), SliderKey::TransitionMs, 80.0, 800.0, 10.0, &tm_lbl, s, ga, dt, now, mouse);
         y += row_h;
-        self.draw_toggle_row(x, y, w, row_h, 8, "减弱动态效果", "暂停雪花、倾斜与过渡动画", ToggleKey::ReduceMotion, s, ga, dt, now, mouse);
-        y += row_h;
-        self.draw_toggle_row(x, y, w, row_h, 9, "图标栏横向", "横排时可在顶部与底部之间切换", ToggleKey::RailHoriz, s, ga, dt, now, mouse);
+        self.draw_toggle_row(x, y, w, row_h, 5, tr(en, "减弱动态效果", "Reduce Motion"), tr(en, "暂停倾斜与过渡动画", "Pause 3D tilt and transition animations"), ToggleKey::ReduceMotion, s, ga, dt, now, mouse);
         y += row_h;
         let sc_lbl = format!("{:.0}%", self.prefs.ui_scale);
-        self.draw_slider_row(x, y, w, row_h, 10, "界面缩放", "整体等比缩放面板", SliderKey::UiScale, 80.0, 130.0, 1.0, &sc_lbl, s, ga, dt, now, mouse);
+        self.draw_slider_row(x, y, w, row_h, 6, tr(en, "界面缩放", "UI Scale"), tr(en, "整体等比缩放面板", "Scale control center proportionally"), SliderKey::UiScale, 80.0, 130.0, 1.0, &sc_lbl, s, ga, dt, now, mouse);
         y += row_h;
-        self.draw_toggle_row(x, y, w, row_h, 11, "记住窗口位置", "下次打开恢复至上次屏幕坐标", ToggleKey::RememberPos, s, ga, dt, now, mouse);
+        self.draw_toggle_row(x, y, w, row_h, 7, tr(en, "记住窗口位置", "Remember Position"), tr(en, "下次打开恢复至上次屏幕坐标", "Restore previous window position on launch"), ToggleKey::RememberPos, s, ga, dt, now, mouse);
     }
 
-    // ------------------------------------------------------------------ 4 词库
+    // ------------------------------------------------------------------ 4 词库 / Lexicon
     #[allow(clippy::too_many_arguments)]
     fn paint_lexicon(&mut self, x: f32, mut y: f32, w: f32, s: f32, ga: f32, now: f64, mouse: (f32, f32)) {
+        let en = self.prefs.ui_lang.is_en();
         let dict_n = self.stats.as_ref().map(|st| st.dict_entries).unwrap_or(0);
         let learned_n = self.stats.as_ref().map(|st| st.learned_words).unwrap_or(0);
 
         let bar = RectF::new(x, y, w, 92.0 * s);
-        fill_round_rect_vgrad(&self.gfx.d2d_ctx, bar, 14.0 * s, fade(self.theme.card_top, ga), fade(self.theme.card_bot, ga));
-        draw_glass_sheen(&self.gfx.d2d_factory, &self.gfx.d2d_ctx, bar, 14.0 * s, self.theme.night, ga * 0.8);
-        stroke_round_rect(&self.gfx.d2d_ctx, bar, 14.0 * s, fade(self.theme.glass_line, ga), 1.0);
+        fill_round_rect_vgrad(&self.gfx.d2d_ctx, bar, 16.0 * s, fade(self.theme.card_top, ga), fade(self.theme.card_bot, ga));
+        draw_glass_sheen(&self.gfx.d2d_factory, &self.gfx.d2d_ctx, bar, 16.0 * s, self.theme.night, ga * 0.85);
+        draw_crystal_border(&self.gfx.d2d_factory, &self.gfx.d2d_ctx, bar, 16.0 * s, &self.theme, self.prefs.color_refract, mouse, ga);
         let fmt_xs = self.gfx.font(0, 10.2 * s, false, false).unwrap();
         let fmt_kpi = self.gfx.font(1, 20.0 * s, true, false).unwrap();
         let fmt_sm = self.gfx.font(0, 11.2 * s, false, false).unwrap();
         let seg_w = w / 4.0;
         let kpis = [
-            ("总词条", format!("{dict_n}"), "≤6 音节精简索引"),
-            ("快照体积", format!("{:.1} MB", self.snapshot_size_mb), "OS 共享只读页"),
-            ("个人习惯", format!("{learned_n} 条"), "实时记录 · 防压制"),
-            ("加载方式", "OS mmap".to_owned(), "低常驻 · 零拷贝"),
+            (tr(en, "总词条", "Entries"), format!("{dict_n}"), tr(en, "≤6 音节精简索引", "≤6-syllable compact index")),
+            (tr(en, "快照体积", "Snapshot"), format!("{:.1} MB", self.snapshot_size_mb), tr(en, "OS 共享只读页", "Shared read-only pages")),
+            (tr(en, "个人习惯", "Habits"), if en { format!("{learned_n}") } else { format!("{learned_n} 条") }, tr(en, "实时记录 · 防压制", "Auto-learned & balanced")),
+            (tr(en, "加载方式", "Loader"), "OS mmap".to_owned(), tr(en, "低常驻 · 零拷贝", "Zero-copy low RAM")),
         ];
         for (i, (k, v, sub)) in kpis.iter().enumerate() {
             let sx = bar.x + i as f32 * seg_w;
@@ -3100,16 +3376,19 @@ impl PanelApp {
         }
         y += 108.0 * s;
 
-        // Action row: Sync all enabled sources + Import custom dictionary + live glass shimmer bar
         let sb = RectF::new(x, y, 168.0 * s, 34.0 * s);
-        let ib = RectF::new(x + 180.0 * s, y, 152.0 * s, 34.0 * s);
+        let ib = RectF::new(x + 180.0 * s, y, 160.0 * s, 34.0 * s);
         draw_glass_button(
             &self.gfx.d2d_factory,
             &self.gfx.d2d_ctx,
             &self.gfx.dwrite,
             &fmt_sm,
             sb,
-            if self.sync_running { "正在同步..." } else { "立即同步大词库" },
+            if self.sync_running {
+                tr(en, "正在同步...", "Syncing...")
+            } else {
+                tr(en, "立即同步大词库", "Sync Preset Dicts")
+            },
             true,
             sb.contains(mouse.0, mouse.1),
             &self.theme,
@@ -3121,7 +3400,7 @@ impl PanelApp {
             &self.gfx.dwrite,
             &fmt_sm,
             ib,
-            "导入自定义词库",
+            tr(en, "导入自定义词库", "Import Custom Dict"),
             false,
             ib.contains(mouse.0, mouse.1),
             &self.theme,
@@ -3151,7 +3430,7 @@ impl PanelApp {
                 &self.gfx.d2d_ctx,
                 &self.gfx.dwrite,
                 &fmt_xs,
-                "支持 Rime / 搜狗 txt / csv / 纯词表",
+                tr(en, "支持 Rime / 搜狗 txt / csv / 纯词表", "Supports Rime / Sougou txt / csv / wordlist"),
                 (ib.x + ib.w + 14.0 * s, y + 10.0 * s),
                 (w - (ib.x + ib.w - x) - 16.0 * s).max(40.0),
                 18.0 * s,
@@ -3160,10 +3439,9 @@ impl PanelApp {
         }
         y += 50.0 * s;
 
-        // Preset remote sources (persisted directly to sync_sources.toml)
         let sources_snapshot = self.dict_sources.clone();
         for (i, src) in sources_snapshot.iter().enumerate() {
-            let (title, desc) = dict_source_meta(&src.name);
+            let (title, desc) = dict_source_meta_for(&src.name, en);
             let (r, ra) = self.draw_row_shell(x, y, w, 56.0 * s, i, title, desc, s, ga, 1.0 / 60.0, now, mouse);
             let sw = 46.0 * s;
             let sh = 24.0 * s;
@@ -3176,14 +3454,22 @@ impl PanelApp {
             y += 56.0 * s;
         }
 
-        // Imported custom dictionaries list
         y += 10.0 * s;
-        draw_text(&self.gfx.d2d_ctx, &self.gfx.dwrite, &fmt_sm, "已导入自定义词库", (x, y), 240.0 * s, 18.0 * s, fade(self.theme.ink2, ga));
+        draw_text(&self.gfx.d2d_ctx, &self.gfx.dwrite, &fmt_sm, tr(en, "已导入自定义词库", "Imported Custom Dictionaries"), (x, y), 260.0 * s, 18.0 * s, fade(self.theme.ink2, ga));
         y += 24.0 * s;
         if self.custom_dicts.is_empty() {
             let empty_r = RectF::new(x, y, w, 38.0 * s);
             fill_round_rect(&self.gfx.d2d_ctx, empty_r, 9.0 * s, fade(self.theme.chip_bg, ga));
-            draw_text(&self.gfx.d2d_ctx, &self.gfx.dwrite, &fmt_xs, "暂无自定义词库 · 点击上方「导入自定义词库」添加本地词表", (empty_r.x + 12.0 * s, empty_r.y + 12.0 * s), w - 24.0 * s, 16.0 * s, fade(self.theme.ink3, ga));
+            draw_text(
+                &self.gfx.d2d_ctx,
+                &self.gfx.dwrite,
+                &fmt_xs,
+                tr(en, "暂无自定义词库 · 点击上方「导入自定义词库」添加本地词表", "No custom dictionaries · Click Import Custom Dict above"),
+                (empty_r.x + 12.0 * s, empty_r.y + 12.0 * s),
+                w - 24.0 * s,
+                16.0 * s,
+                fade(self.theme.ink3, ga),
+            );
         } else {
             let custom_list = self.custom_dicts.clone();
             for (name, bytes) in custom_list {
@@ -3219,12 +3505,12 @@ impl PanelApp {
         now: f64,
         mouse: (f32, f32),
     ) {
+        let en = self.prefs.ui_lang.is_en();
         let fmt_sm = self.gfx.font(0, 11.2 * s, false, false).unwrap();
         let fmt_xs = self.gfx.font(0, 10.2 * s, false, false).unwrap();
         let fmt_in = self.gfx.font(0, 12.0 * s, false, false).unwrap();
         let ctx = &self.gfx.d2d_ctx;
 
-        // 11 AI presets compact grid (2 rows x 6 cols)
         let cols = 6usize;
         let gap = 7.0 * s;
         let pw = (w - gap * (cols as f32 - 1.0)) / cols as f32;
@@ -3239,9 +3525,8 @@ impl PanelApp {
         }
         y += 80.0 * s;
 
-        // Action row: preset description + test + save
         let preset = find_preset(&self.config.ai_provider);
-        draw_text(ctx, &self.gfx.dwrite, &fmt_sm, preset.note, (x, y + 8.0 * s), w - 236.0 * s, 18.0 * s, fade(self.theme.ink2, ga));
+        draw_text(ctx, &self.gfx.dwrite, &fmt_sm, preset.note_for(en), (x, y + 8.0 * s), w - 236.0 * s, 18.0 * s, fade(self.theme.ink2, ga));
         let btn_t = RectF::new(x + w - 222.0 * s, y, 102.0 * s, 32.0 * s);
         let btn_s = RectF::new(x + w - 112.0 * s, y, 112.0 * s, 32.0 * s);
         draw_glass_button(
@@ -3250,7 +3535,11 @@ impl PanelApp {
             &self.gfx.dwrite,
             &fmt_sm,
             btn_t,
-            if matches!(self.ai_test_status, TestStatus::Testing) { "测试中..." } else { "测试连接" },
+            if matches!(self.ai_test_status, TestStatus::Testing) {
+                tr(en, "测试中...", "Testing...")
+            } else {
+                tr(en, "测试连接", "Test API")
+            },
             false,
             btn_t.contains(mouse.0, mouse.1),
             &self.theme,
@@ -3262,7 +3551,7 @@ impl PanelApp {
             &self.gfx.dwrite,
             &fmt_sm,
             btn_s,
-            "保存并生效",
+            tr(en, "保存并生效", "Save & Apply"),
             true,
             btn_s.contains(mouse.0, mouse.1),
             &self.theme,
@@ -3272,14 +3561,13 @@ impl PanelApp {
         self.hits.push(HitItem { rect: btn_s, action: HitAction::SaveAi, hand: true });
         y += 46.0 * s;
 
-        // 3 pure-Direct2D theme-matched inputs
         let field_specs = [
-            (0usize, "Endpoint 接口地址", RectF::new(x, y + 18.0 * s, w, 34.0 * s)),
-            (1usize, "Model 模型名称", RectF::new(x, y + 78.0 * s, w, 34.0 * s)),
-            (2usize, "API Key（DPAPI 本机加密 · 不回显明文）", RectF::new(x, y + 138.0 * s, w - 102.0 * s, 34.0 * s)),
+            (0usize, tr(en, "Endpoint 接口地址", "Endpoint URL"), RectF::new(x, y + 18.0 * s, w, 34.0 * s)),
+            (1usize, tr(en, "Model 模型名称", "Model Name"), RectF::new(x, y + 78.0 * s, w, 34.0 * s)),
+            (2usize, tr(en, "API Key（DPAPI 本机加密 · 不回显明文）", "API Key (DPAPI encrypted · never echoed)"), RectF::new(x, y + 138.0 * s, w - 102.0 * s, 34.0 * s)),
         ];
         for (idx, lbl, r) in field_specs {
-            draw_text(ctx, &self.gfx.dwrite, &fmt_xs, lbl, (r.x, r.y - 17.0 * s), 360.0 * s, 16.0 * s, fade(self.theme.ink2, ga));
+            draw_text(ctx, &self.gfx.dwrite, &fmt_xs, lbl, (r.x, r.y - 17.0 * s), 380.0 * s, 16.0 * s, fade(self.theme.ink2, ga));
             let focused = self.active_field == Some(idx);
             fill_round_rect(ctx, r, 9.0 * s, fade(self.theme.input_bg, ga));
             stroke_round_rect(
@@ -3295,7 +3583,12 @@ impl PanelApp {
             let ty = r.y + 8.0 * s;
             let tw = r.w - 22.0 * s;
             if shown.is_empty() {
-                draw_text(ctx, &self.gfx.dwrite, &fmt_in, f.placeholder, (tx, ty), tw, 20.0 * s, fade(self.theme.ink3, ga));
+                let ph = if idx == 2 && en {
+                    "Ctrl+V to paste API Key (blank keeps saved)"
+                } else {
+                    f.placeholder
+                };
+                draw_text(ctx, &self.gfx.dwrite, &fmt_in, ph, (tx, ty), tw, 20.0 * s, fade(self.theme.ink3, ga));
             } else {
                 if focused && f.select_all {
                     let (mw, _) = self.gfx.measure_text(&fmt_in, &shown);
@@ -3317,11 +3610,10 @@ impl PanelApp {
             self.hits.push(HitItem { rect: r, action: HitAction::FocusField(idx), hand: false });
         }
         let clr = RectF::new(x + w - 92.0 * s, y + 138.0 * s, 92.0 * s, 34.0 * s);
-        draw_glass_button(&self.gfx.d2d_factory, ctx, &self.gfx.dwrite, &fmt_sm, clr, "清除 Key", false, clr.contains(mouse.0, mouse.1), &self.theme, ga);
+        draw_glass_button(&self.gfx.d2d_factory, ctx, &self.gfx.dwrite, &fmt_sm, clr, tr(en, "清除 Key", "Clear Key"), false, clr.contains(mouse.0, mouse.1), &self.theme, ga);
         self.hits.push(HitItem { rect: clr, action: HitAction::ClearApiKey, hand: true });
         y += 182.0 * s;
 
-        // Test status banner
         let res_r = RectF::new(x, y, w, 32.0 * s);
         match &self.ai_test_status {
             TestStatus::Ok(msg) => {
@@ -3337,23 +3629,22 @@ impl PanelApp {
             TestStatus::Testing => {
                 fill_round_rect(ctx, res_r, 9.0 * s, fade(self.theme.chip_bg, ga));
                 stroke_round_rect(ctx, res_r, 9.0 * s, fade(self.theme.gold, ga), 1.0);
-                draw_text(ctx, &self.gfx.dwrite, &fmt_xs, "正在发送连通性测试请求...", (res_r.x + 12.0 * s, res_r.y + 9.0 * s), res_r.w - 24.0 * s, 16.0 * s, fade(self.theme.gold, ga));
+                draw_text(ctx, &self.gfx.dwrite, &fmt_xs, tr(en, "正在发送连通性测试请求...", "Sending connectivity test request..."), (res_r.x + 12.0 * s, res_r.y + 9.0 * s), res_r.w - 24.0 * s, 16.0 * s, fade(self.theme.gold, ga));
             }
             TestStatus::Idle => {
                 fill_round_rect(ctx, res_r, 9.0 * s, fade(self.theme.chip_bg, ga));
                 let tip = if !preset.requires_key {
-                    "本地 Ollama 免 Key · 打字按 Tab 翻译，Shift+Tab 续写"
+                    tr(en, "本地 Ollama 免 Key · 打字按 Tab 翻译，Shift+Tab 续写", "Local Ollama needs no key · Tab translate, Shift+Tab continue")
                 } else if self.config.has_api_key() {
-                    "✓ API Key 已加密存储（留空保存保留原密钥）· Tab 翻译 · Shift+Tab 续写"
+                    tr(en, "✓ API Key 已加密存储（留空保存保留原密钥）· Tab 翻译 · Shift+Tab 续写", "✓ API Key encrypted (blank preserves) · Tab translate · Shift+Tab continue")
                 } else {
-                    "点击 API Key 框后 Ctrl+V 粘贴 · Tab 翻译 · Shift+Tab 续写"
+                    tr(en, "点击 API Key 框后 Ctrl+V 粘贴 · Tab 翻译 · Shift+Tab 续写", "Click API Key & Ctrl+V · Tab translate · Shift+Tab continue")
                 };
                 draw_text(ctx, &self.gfx.dwrite, &fmt_xs, tip, (res_r.x + 12.0 * s, res_r.y + 9.0 * s), res_r.w - 24.0 * s, 16.0 * s, fade(if !preset.requires_key || self.config.has_api_key() { self.theme.success } else { self.theme.ink3 }, ga));
             }
         }
         y += 44.0 * s;
 
-        // Target language pills + debounce pills
         let langs = [("en", "English"), ("ja", "日本語"), ("ko", "한국어"), ("zh", "中文"), ("fr", "Français"), ("de", "Deutsch")];
         let lw = (w - 5.0 * 6.0 * s) / 6.0;
         for (i, (code, lbl)) in langs.into_iter().enumerate() {
@@ -3363,33 +3654,40 @@ impl PanelApp {
         }
         y += 38.0 * s;
 
-        for (i, (ms, lbl)) in [(0u32, "仅手动 Tab"), (400, "停顿 0.4s"), (800, "停顿 0.8s")].into_iter().enumerate() {
-            let pr = RectF::new(x + i as f32 * 96.0 * s, y, 88.0 * s, 26.0 * s);
+        for (i, (ms, lbl)) in [
+            (0u32, tr(en, "仅手动 Tab", "Manual Tab")),
+            (400, tr(en, "停顿 0.4s", "Pause 0.4s")),
+            (800, tr(en, "停顿 0.8s", "Pause 0.8s")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pr = RectF::new(x + i as f32 * 102.0 * s, y, 94.0 * s, 26.0 * s);
             draw_pill_button(ctx, &self.gfx.dwrite, &fmt_xs, pr, lbl, self.config.aux_auto_debounce_ms == ms, pr.contains(mouse.0, mouse.1), &self.theme, ga);
             self.hits.push(HitItem { rect: pr, action: HitAction::SetDebounce(ms), hand: true });
         }
         y += 34.0 * s;
 
         let t_lbl = format!("{} s", self.config.ai_timeout_ms / 1000);
-        self.draw_slider_row(x, y, w, 46.0 * s, 0, "请求超时", "AI 请求超时上限", SliderKey::AiTimeoutSec, 2.0, 15.0, 1.0, &t_lbl, s, ga, dt, now, mouse);
+        self.draw_slider_row(x, y, w, 46.0 * s, 0, tr(en, "请求超时", "Request Timeout"), tr(en, "AI 请求超时上限", "Maximum AI HTTP timeout"), SliderKey::AiTimeoutSec, 2.0, 15.0, 1.0, &t_lbl, s, ga, dt, now, mouse);
         y += 46.0 * s;
-        self.draw_toggle_row(x, y, w, 46.0 * s, 1, "Shift+Tab 智能续写", "候选栏按 Shift+Tab 续写后文", ToggleKey::AiContinuation, s, ga, dt, now, mouse);
+        self.draw_toggle_row(x, y, w, 46.0 * s, 1, tr(en, "Shift+Tab 智能续写", "Shift+Tab Continuation"), tr(en, "候选栏按 Shift+Tab 续写后文", "Continue sentence with Shift+Tab"), ToggleKey::AiContinuation, s, ga, dt, now, mouse);
         y += 46.0 * s;
-        self.draw_toggle_row(x, y, w, 46.0 * s, 2, "翻译结果本地缓存", "重复词秒回结果，减少额度消耗", ToggleKey::AiCache, s, ga, dt, now, mouse);
+        self.draw_toggle_row(x, y, w, 46.0 * s, 2, tr(en, "翻译结果本地缓存", "Local Translation Cache"), tr(en, "重复词秒回结果，减少额度消耗", "Instant replay for repeated queries"), ToggleKey::AiCache, s, ga, dt, now, mouse);
     }
 
-    // ------------------------------------------------------------------ 6 快捷键
+    // ------------------------------------------------------------------ 6 快捷键 / Shortcuts
     fn paint_keys(&mut self, x: f32, mut y: f32, w: f32, s: f32, ga: f32, now: f64) {
+        let en = self.prefs.ui_lang.is_en();
         let fmt_mono = self.gfx.font(2, 11.2 * s, false, false).unwrap();
-        let rows: [(&str, &str, &[&str]); 8] = [
-            ("中英切换", "打字时快速切换中文 / 英文模式", &["Shift"]),
-            ("候选翻译", "翻译当前选中候选词，再按上屏", &["Tab"]),
-            ("智能续写", "依据上下文预测后续句子", &["Shift", "Tab"]),
-            ("切换分组", "在控制中心左侧分组之间循环", &["Tab"]),
-            ("切换皮肤", "循环切换三款主题（带扩散波纹）", &["Ctrl", "Shift", "T"]),
-            ("切换雪花", "开启或关闭面板飘雪特效", &["Ctrl", "Shift", "S"]),
-            ("重置外观", "恢复默认玻璃参数与布局", &["Ctrl", "Shift", "R"]),
-            ("关闭面板", "退出控制中心（内存归零）", &["Esc"]),
+        let rows: [(&str, &str, &[&str]); 7] = [
+            (tr(en, "中英切换", "Toggle Zh / En"), tr(en, "打字时快速切换中文 / 英文模式", "Quickly switch Chinese / English while typing"), &["Shift"]),
+            (tr(en, "候选翻译", "Translate Candidate"), tr(en, "翻译当前选中候选词，再按上屏", "Translate active candidate; press again to commit"), &["Tab"]),
+            (tr(en, "智能续写", "Smart Continuation"), tr(en, "依据上下文预测后续句子", "Predict follow-up text from context"), &["Shift", "Tab"]),
+            (tr(en, "切换分组", "Cycle Tabs"), tr(en, "在控制中心顶部分组之间循环", "Cycle between control center tabs"), &["Tab"]),
+            (tr(en, "切换皮肤", "Cycle Skin"), tr(en, "循环切换三款主题（带扩散波纹）", "Switch across 3 crystal skins with iris wave"), &["Ctrl", "Shift", "T"]),
+            (tr(en, "重置外观", "Reset Appearance"), tr(en, "恢复默认玻璃参数与布局", "Restore default glass parameters & layout"), &["Ctrl", "Shift", "R"]),
+            (tr(en, "关闭面板", "Close Panel"), tr(en, "退出控制中心（内存归零）", "Close control center (0 MB steady RAM)"), &["Esc"]),
         ];
         let row_h = 54.0 * s;
         for (i, (name, desc, keys)) in rows.iter().enumerate() {
@@ -3407,6 +3705,7 @@ impl PanelApp {
     }
 
     fn draw_footer(&mut self, p_rect: RectF, pad_x: f32, foot_h: f32, radius: f32, s: f32, ga: f32) {
+        let en = self.prefs.ui_lang.is_en();
         let top = p_rect.y + p_rect.h - foot_h;
         let fmt_xs = self.gfx.font(0, 10.6 * s, false, false).unwrap();
         let ctx = &self.gfx.d2d_ctx;
@@ -3434,11 +3733,15 @@ impl PanelApp {
                 );
             }
         }
-        // Bottom-left status hint intentionally omitted for clean glass footer.
         let _ = &self.status_text;
         let right_txt = match &self.stats {
-            Some(st) => format!("守护在线 · {:.1} MB · {} us", st.working_set_kb as f64 / 1024.0, st.avg_key_latency_us),
-            None => "守护离线".to_owned(),
+            Some(st) => format!(
+                "{} · {:.1} MB · {} us",
+                tr(en, "守护在线", "Online"),
+                st.working_set_kb as f64 / 1024.0,
+                st.avg_key_latency_us,
+            ),
+            None => tr(en, "守护离线", "Offline").to_owned(),
         };
         let (rw, _) = self.gfx.measure_text(&fmt_xs, &right_txt);
         draw_text(
@@ -3451,287 +3754,6 @@ impl PanelApp {
             18.0 * s,
             fade(self.theme.ink3, ga),
         );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_rail_and_overlays(
-        &mut self,
-        r_rect: RectF,
-        rr: f32,
-        metrics: RailMetrics,
-        dock: RailEdge,
-        s: f32,
-        ga: f32,
-        dt: f32,
-        now: f64,
-        blur_mix: f32,
-        has_host_blur: bool,
-        fallback_blur: Option<&ID2D1Bitmap1>,
-        hover_bmp: Option<&ID2D1Bitmap1>,
-        prox_cursor: Option<(f32, f32)>,
-        shape: &mut WindowShape,
-    ) {
-        let rail_horiz = self.prefs.rail_horiz;
-        self.draw_glass_rect(r_rect, rr, ga, blur_mix, has_host_blur, fallback_blur);
-        draw_glass_sheen(&self.gfx.d2d_factory, &self.gfx.d2d_ctx, r_rect, rr, self.theme.night, ga * 0.8);
-        self.paint_hover_light(
-            r_rect,
-            rr,
-            44.0 * s,
-            if self.theme.night { 0.18 } else { 0.24 },
-            ga,
-            hover_bmp,
-            self.light_pos,
-        );
-        stroke_round_rect(&self.gfx.d2d_ctx, r_rect, rr, fade(self.theme.rail_line, ga), 1.0);
-
-        let on_rail = |along: f32, across: f32| {
-            if rail_horiz {
-                (r_rect.x + along, r_rect.y + r_rect.h * 0.5 + across)
-            } else {
-                (r_rect.x + r_rect.w * 0.5 + across, r_rect.y + along)
-            }
-        };
-
-        let vis = self.visible_sections();
-        let vis_len = vis.len();
-        let total_btns = vis_len + 2;
-        let theme_slot = vis_len;
-        let side_slot = vis_len + 1;
-
-        let sep = (metrics.end_padding
-            + vis_len as f32 * (metrics.button + metrics.gap)
-            + (metrics.group_gap - metrics.gap) * 0.5)
-            * s;
-        let (sa, sb) = (on_rail(sep, -7.0 * s), on_rail(sep, 7.0 * s));
-        if let Ok(hbr) = unsafe { self.gfx.d2d_ctx.CreateSolidColorBrush(&fade(self.theme.hair, ga), None) } {
-            unsafe {
-                self.gfx.d2d_ctx.DrawLine(D2D_POINT_2F { x: sa.0, y: sa.1 }, D2D_POINT_2F { x: sb.0, y: sb.1 }, &hbr, s.max(1.0), None);
-            }
-        }
-
-        let btn_s = metrics.button * s;
-        let animate = self.animations_enabled();
-        let mut hover_rail: i32 = -1;
-        let mut btn_rects = [RectF::default(); RAIL_BTN_COUNT];
-
-        for i in 0..total_btns {
-            let is_theme = i == theme_slot;
-            let is_side = i == side_slot;
-            let sec_opt = if i < vis_len { Some(vis[i]) } else { None };
-            let active = sec_opt == Some(self.section);
-            let along = metrics.end_padding
-                + metrics.button * 0.5
-                + i as f32 * (metrics.button + metrics.gap)
-                + if i >= vis_len { metrics.group_gap } else { 0.0 };
-            let c0 = on_rail(along * s, 0.0);
-            let br = RectF::new(c0.0 - btn_s * 0.5, c0.1 - btn_s * 0.5, btn_s, btn_s);
-            btn_rects[i] = br;
-
-            let hovered = self.mouse_valid && br.contains(self.mouse_pos.0, self.mouse_pos.1);
-            if hovered {
-                hover_rail = i as i32;
-            }
-            let mut light = if rail_horiz && hovered && !active { 1.0 } else { 0.0 };
-            if !rail_horiz {
-                if let Some(cur) = prox_cursor {
-                    let dist = (cur.0 - c0.0).hypot(cur.1 - c0.1);
-                    let t = saturate(1.0 - dist / (56.0 * s));
-                    light = t * t * (3.0 - 2.0 * t);
-                }
-            }
-            let hv = &mut self.rail_hover[i];
-            *hv = if animate {
-                approach(*hv, light, if rail_horiz { 14.0 } else if light > *hv { 11.0 } else { 9.0 }, dt)
-            } else {
-                light
-            };
-            let hvv = *hv;
-
-            let mut scale = 1.0f32;
-            if let Some(si) = sec_opt {
-                if self.rail_pop[si] > 0.0 {
-                    let p = 1.0 - self.rail_pop[si];
-                    scale = if p < 0.6 {
-                        0.86 + 0.20 * ease_spring(p / 0.6)
-                    } else {
-                        1.06 - 0.06 * ((p - 0.6) / 0.4)
-                    };
-                    self.rail_pop[si] = (self.rail_pop[si] - dt / 0.45).max(0.0);
-                }
-            }
-            let bw = btn_s * scale;
-            let b_draw = RectF::new(c0.0 - bw * 0.5, c0.1 - bw * 0.5, bw, bw);
-
-            if active {
-                fill_round_rect(&self.gfx.d2d_ctx, b_draw, 10.0 * s, fade(self.theme.rail_active, ga));
-            }
-            if hvv > 0.01 && (!active || !rail_horiz) {
-                fill_round_rect(
-                    &self.gfx.d2d_ctx,
-                    b_draw,
-                    10.0 * s,
-                    fade(self.theme.rail_hover, ga * hvv * if active { 0.55 } else { 1.0 }),
-                );
-            }
-            if active && !rail_horiz {
-                let bx = if dock == RailEdge::Right {
-                    r_rect.x + r_rect.w - 5.0 * s
-                } else {
-                    r_rect.x + 2.0 * s
-                };
-                crate::panel_widgets::soft_blob(
-                    &self.gfx.d2d_ctx,
-                    c0,
-                    14.0 * s,
-                    fade(self.theme.accent, 0.28 * ga),
-                    8,
-                );
-                fill_round_rect_vgrad(
-                    &self.gfx.d2d_ctx,
-                    RectF::new(bx, c0.1 - 8.0 * s, 3.0 * s, 16.0 * s),
-                    1.5 * s,
-                    fade(self.theme.accent_a, ga),
-                    fade(self.theme.accent_b, ga),
-                );
-            } else if active && rail_horiz {
-                let iy = if dock == RailEdge::Bottom {
-                    b_draw.y + s
-                } else {
-                    b_draw.y + b_draw.h - 3.0 * s
-                };
-                fill_round_rect(
-                    &self.gfx.d2d_ctx,
-                    RectF::new(c0.0 - 5.0 * s, iy, 10.0 * s, 2.0 * s),
-                    s,
-                    fade(self.theme.accent_a, ga),
-                );
-            }
-
-            let icon = if is_theme {
-                if self.theme.night { IconId::Sun } else { IconId::Moon }
-            } else if is_side {
-                if rail_horiz { IconId::ArrowsVertical } else { IconId::ArrowsHorizontal }
-            } else {
-                SECTIONS[sec_opt.unwrap_or(0)].icon
-            };
-            let icon_col = if active {
-                fade(self.theme.ink, ga)
-            } else {
-                fade(lerp_color(self.theme.rail_icon, self.theme.ink, hvv), ga)
-            };
-            draw_icon(
-                &self.gfx.d2d_factory,
-                &self.gfx.d2d_ctx,
-                self.gfx.round_stroke.as_ref(),
-                icon,
-                c0,
-                17.0 * s * scale,
-                icon_col,
-            );
-
-            self.rail_hits.push(HitItem {
-                rect: br,
-                action: HitAction::RailBtn(i),
-                hand: true,
-            });
-        }
-
-        // Click ripples
-        for rp in &mut self.ripples {
-            if !rp.used {
-                continue;
-            }
-            let t = ((now - rp.start) / 0.62) as f32;
-            if !(0.0..=1.0).contains(&t) {
-                rp.used = false;
-                continue;
-            }
-            unsafe {
-                self.gfx.d2d_ctx.PushAxisAlignedClip(
-                    &rp.host.to_d2d(),
-                    windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                );
-            }
-            draw_ripple(&self.gfx.d2d_ctx, rp.pos, rp.host, t, &self.theme);
-            unsafe {
-                self.gfx.d2d_ctx.PopAxisAlignedClip();
-            }
-        }
-
-        // Floating tooltip pills outside rail (`shape.hints`)
-        if hover_rail != self.hint_candidate {
-            self.hint_candidate = hover_rail;
-            self.hint_since = now;
-        }
-        let fmt_tip = self.gfx.font(0, 11.5 * s, false, false).unwrap();
-        for i in 0..total_btns {
-            let hint = &mut self.rail_hints[i];
-            let over = i as i32 == hover_rail;
-            if over {
-                hint.last_hover = now;
-            }
-            if !animate {
-                hint.progress = if over { 1.0 } else { 0.0 };
-            } else if over && (hint.progress > 0.0 || now - self.hint_since >= 0.055) {
-                hint.progress = saturate(hint.progress + dt / 0.14);
-            } else if !over && now - hint.last_hover >= 0.065 {
-                hint.progress = saturate(hint.progress - dt / 0.18);
-            }
-        }
-
-        let draw_order: Vec<usize> = (0..total_btns)
-            .filter(|&i| i as i32 != hover_rail)
-            .chain(if hover_rail >= 0 && (hover_rail as usize) < total_btns { Some(hover_rail as usize) } else { None })
-            .collect();
-        for i in draw_order {
-            let t = self.rail_hints[i].progress;
-            if t <= 0.005 {
-                continue;
-            }
-            let a = t * t * (3.0 - 2.0 * t);
-            let br = btn_rects[i];
-            let label = if i == theme_slot {
-                if self.gfx.reveal.is_active() {
-                    "主题切换中".to_owned()
-                } else {
-                    format!("切换：{}", self.skin.next().display_name())
-                }
-            } else if i == side_slot {
-                if rail_horiz {
-                    if dock == RailEdge::Top { "移到底部" } else { "移到顶部" }.to_owned()
-                } else {
-                    if dock == RailEdge::Left { "移到右侧" } else { "移到左侧" }.to_owned()
-                }
-            } else {
-                SECTIONS[vis[i]].label.to_owned()
-            };
-            let (tw, _) = self.gfx.measure_text(&fmt_tip, &label);
-            let hw = tw + 20.0 * s;
-            let hh = 28.0 * s;
-            let gap = (6.0 + 3.0 * a) * s;
-            let (mut hx, mut hy) = (br.x + (br.w - hw) * 0.5, br.y + (br.h - hh) * 0.5);
-            match dock {
-                RailEdge::Left => hx = r_rect.x + r_rect.w + gap,
-                RailEdge::Right => hx = r_rect.x - gap - hw,
-                RailEdge::Top => hy = r_rect.y + r_rect.h + gap,
-                RailEdge::Bottom => hy = r_rect.y - gap - hh,
-            }
-            let edge = 3.0 * s;
-            hx = hx.clamp(edge, (self.scr_w - hw - edge).max(edge));
-            hy = hy.clamp(edge, (self.scr_h - hh - edge).max(edge));
-            let hr = RectF::new(hx, hy, hw, hh);
-            let rad = 8.0 * s;
-            shape.hints[i] = pixel_bounds(hr.min(), hr.max(), rad);
-            let bg = if self.theme.night {
-                D2D1_COLOR_F { r: 0.14, g: 0.12, b: 0.16, a: 0.96 * a * ga }
-            } else {
-                D2D1_COLOR_F { r: 0.99, g: 0.98, b: 0.96, a: 0.96 * a * ga }
-            };
-            fill_round_rect(&self.gfx.d2d_ctx, hr, rad, bg);
-            stroke_round_rect(&self.gfx.d2d_ctx, hr, rad, fade(self.theme.rail_line, a * ga), 1.0);
-            draw_text_centered(&self.gfx.d2d_ctx, &self.gfx.dwrite, &fmt_tip, &label, hr, fade(self.theme.ink, a * ga));
-        }
     }
 
     fn save_placement(&self) {
@@ -3789,15 +3811,22 @@ fn scheme_display_name(s: PinyinScheme) -> &'static str {
     }
 }
 
-fn scheme_short_name(s: PinyinScheme) -> &'static str {
-    match s {
-        PinyinScheme::FullPinyin => "全拼",
-        PinyinScheme::Xiaohe => "小鹤",
-        PinyinScheme::Ziranma => "自然码",
-        PinyinScheme::Microsoft => "微软",
-        PinyinScheme::Wubi86 => "五笔",
-        PinyinScheme::JapaneseRomaji => "日语",
-        PinyinScheme::Korean2Set => "韩语",
+fn scheme_short_name_for(s: PinyinScheme, en: bool) -> &'static str {
+    match (s, en) {
+        (PinyinScheme::FullPinyin, false) => "全拼",
+        (PinyinScheme::Xiaohe, false) => "小鹤",
+        (PinyinScheme::Ziranma, false) => "自然码",
+        (PinyinScheme::Microsoft, false) => "微软",
+        (PinyinScheme::Wubi86, false) => "五笔",
+        (PinyinScheme::JapaneseRomaji, false) => "日语",
+        (PinyinScheme::Korean2Set, false) => "韩语",
+        (PinyinScheme::FullPinyin, true) => "Pinyin",
+        (PinyinScheme::Xiaohe, true) => "Xiaohe",
+        (PinyinScheme::Ziranma, true) => "Ziranma",
+        (PinyinScheme::Microsoft, true) => "MS SP",
+        (PinyinScheme::Wubi86, true) => "Wubi 86",
+        (PinyinScheme::JapaneseRomaji, true) => "Japanese",
+        (PinyinScheme::Korean2Set, true) => "Korean",
     }
 }
 
@@ -3984,15 +4013,22 @@ fn default_preset_sources() -> Vec<DictSourceEntry> {
     ]
 }
 
-fn dict_source_meta(name: &str) -> (&'static str, &'static str) {
-    match name {
-        "rime_ice_8105" => ("8105 常用字表", "通用规范常用汉字全字表（约 8,100+ 字）"),
-        "rime_ice_base" => ("base 核心词库", "高频现代汉语基础词库（约 54 万词条）"),
-        "rime_ice_ext" => ("ext 热门扩展词库", "流行词汇与专业扩展词库（约 34 万词条）"),
-        "rime_ice_others" => ("others 杂项容错词库", "网络口语、高频俗语与读音容错补充"),
-        "rime_ice_tencent" => ("tencent 腾讯大词库", "超大词向量词库（可选，自动注音合并）"),
-        "rime_ice_41448" => ("41448 全字表", "生僻字与繁体扩展字表（按需启用）"),
-        _ => ("自定义远程词源", "sync_sources.toml 配置的 HTTPS 词库源"),
+fn dict_source_meta_for(name: &str, en: bool) -> (&'static str, &'static str) {
+    match (name, en) {
+        ("rime_ice_8105", false) => ("8105 常用字表", "通用规范常用汉字全字表（约 8,100+ 字）"),
+        ("rime_ice_base", false) => ("base 核心词库", "高频现代汉语基础词库（约 54 万词条）"),
+        ("rime_ice_ext", false) => ("ext 热门扩展词库", "流行词汇与专业扩展词库（约 34 万词条）"),
+        ("rime_ice_others", false) => ("others 杂项容错词库", "网络口语、高频俗语与读音容错补充"),
+        ("rime_ice_tencent", false) => ("tencent 腾讯大词库", "超大词向量词库（可选，自动注音合并）"),
+        ("rime_ice_41448", false) => ("41448 全字表", "生僻字与繁体扩展字表（按需启用）"),
+        (_, false) => ("自定义远程词源", "sync_sources.toml 配置的 HTTPS 词库源"),
+        ("rime_ice_8105", true) => ("8105 Core Characters", "Standard simplified Hanzi set (~8,100 chars)"),
+        ("rime_ice_base", true) => ("base Core Lexicon", "High-frequency modern Chinese base (~540K entries)"),
+        ("rime_ice_ext", true) => ("ext Extended Lexicon", "Popular & domain vocabulary (~340K entries)"),
+        ("rime_ice_others", true) => ("others Slang & Variants", "Colloquial phrases & pronunciation aliases"),
+        ("rime_ice_tencent", true) => ("tencent Mega Dict", "Optional large wordlist (auto-annotated)"),
+        ("rime_ice_41448", true) => ("41448 Full Hanzi Set", "Rare & traditional characters (opt-in)"),
+        (_, true) => ("Custom Remote Source", "HTTPS source configured in sync_sources.toml"),
     }
 }
 
@@ -4577,7 +4613,6 @@ pub fn run_window(data_dir: PathBuf, explicit_data_dir: bool, pipe_name: String)
         hwnd,
         gfx,
         window_blur,
-        snow: Snow::new(),
         data_dir,
         explicit_data_dir,
         pipe_name,
@@ -4601,19 +4636,19 @@ pub fn run_window(data_dir: PathBuf, explicit_data_dir: bool, pipe_name: String)
         section: 0,
         section_t: 0.0,
         displayed_scale: prefs.ui_scale,
-        previous_edge: if prefs.rail_horiz { prefs.horizontal_edge } else { prefs.vertical_edge },
-        rail_hover: [0.0; RAIL_BTN_COUNT],
-        rail_pop: [0.0; SECTION_COUNT],
-        rail_hints: [RailHint::default(); RAIL_BTN_COUNT],
-        hint_candidate: -1,
-        hint_since: 0.0,
+        tab_pill_x: 0.0,
+        tab_pill_w: 80.0,
+        tab_pill_ready: false,
+        tab_sweep_t: -10.0,
+        dev_confirm_open: false,
+        dev_confirm_anim: 0.0,
         light_pos: (0.0, 0.0),
         light_alpha: 0.0,
         tilt: (0.0, 0.0),
         scroll: [0.0; SECTION_COUNT],
         scroll_target: [0.0; SECTION_COUNT],
-        toggle_anims: [ToggleAnim::default(); 19],
-        slider_anims: [SliderAnim::default(); 12],
+        toggle_anims: [ToggleAnim::default(); 17],
+        slider_anims: [SliderAnim::default(); 10],
         row_hover: [0.0; 16],
         ripples: [Ripple::default(); 8],
         dict_sources,
@@ -4626,7 +4661,6 @@ pub fn run_window(data_dir: PathBuf, explicit_data_dir: bool, pipe_name: String)
         hover_slider: None,
         hover_toggle: None,
         hits: Vec::new(),
-        rail_hits: Vec::new(),
         shape: WindowShape::default(),
         header_bottom: 0.0,
         panel_visibility: 0.0,
@@ -4634,11 +4668,7 @@ pub fn run_window(data_dir: PathBuf, explicit_data_dir: bool, pipe_name: String)
         mark_bmp: None,
         fields,
         active_field: None,
-        status_text: if true {
-            "就绪 · 桌面高斯模糊与 3D 倾斜玻璃面板".to_owned()
-        } else {
-            String::new()
-        },
+        status_text: String::new(),
         sync_running: false,
         ai_test_status: TestStatus::Idle,
         ai_test_result_shared: Arc::new(Mutex::new(None)),

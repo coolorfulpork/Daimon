@@ -13,36 +13,6 @@ pub const SECTION_COUNT: usize = 7;
 pub const RAIL_BTN_COUNT: usize = SECTION_COUNT + 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RailEdge {
-    #[default]
-    Left,
-    Right,
-    Top,
-    Bottom,
-}
-
-impl RailEdge {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Right => "right",
-            Self::Top => "top",
-            Self::Bottom => "bottom",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "left" => Some(Self::Left),
-            "right" => Some(Self::Right),
-            "top" => Some(Self::Top),
-            "bottom" => Some(Self::Bottom),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RoundedBounds {
     pub left: i32,
     pub top: i32,
@@ -168,14 +138,6 @@ impl RectF {
             w: (mx.0 - mn.0).max(0.0),
             h: (mx.1 - mn.1).max(0.0),
         }
-    }
-
-    pub fn min(&self) -> (f32, f32) {
-        (self.x, self.y)
-    }
-
-    pub fn max(&self) -> (f32, f32) {
-        (self.x + self.w, self.y + self.h)
     }
 
     pub fn contains(&self, px: f32, py: f32) -> bool {

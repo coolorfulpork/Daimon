@@ -562,6 +562,11 @@ fn is_snapshot_visible(snap: &UiSnapshot) -> bool {
     matches!(&snap.composition, Some(c) if snap.has_focus && !snap.uiless && !c.preedit.is_empty())
 }
 
+#[inline]
+fn badge_effective_alpha(content_alpha: f32) -> f32 {
+    content_alpha.clamp(0.0, 1.0)
+}
+
 fn should_skip_present(
     last_visible: bool,
     last_rendered: Option<&RenderSnapshotKey>,
@@ -1247,7 +1252,7 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
             .unwrap_or(28.0);
         let tag_extra = match item.comment.as_deref() {
             Some("荐") => 19.0,
-            Some("EN") => 26.0,
+            Some("EN") => 22.0,
             _ => 0.0,
         };
         let item_w = ITEM_PAD_X * 2.0 + idx_w + 3.0 + txt_w + tag_extra;
@@ -1647,6 +1652,8 @@ fn paint_window(
         Some(aux_lbl_brush),
         Some(aux_loading_lbl_brush),
         Some(aux_shimmer_brush),
+        Some(badge_accent_brush),
+        Some(en_tag_fg_brush),
     ) = (
         make_brush(bg_color),
         make_brush(border_color),
@@ -1684,6 +1691,8 @@ fn paint_window(
         make_brush(aux_lbl_color),
         make_brush(aux_loading_lbl_color),
         make_brush(scale_alpha(pal.aux_shimmer, content_alpha)),
+        make_brush(scale_alpha(pal.aux_label, badge_effective_alpha(content_alpha))),
+        make_brush(scale_alpha(pal.mode_en_fg, badge_effective_alpha(content_alpha))),
     ) else {
         return false;
     };
@@ -2056,7 +2065,7 @@ fn paint_window(
                 };
                 let tag_w = match tag_kind {
                     Some(0) => 16.0,
-                    Some(1) => 22.0,
+                    Some(1) => 18.0,
                     _ => 0.0,
                 };
                 let item_w = ITEM_PAD_X * 2.0 + idx_w + 3.0 + cand_w + if tag_kind.is_some() { tag_w + 4.0 } else { 0.0 };
@@ -2096,7 +2105,7 @@ fn paint_window(
                         ix + idx_w + 3.0 + cand_w + 4.0
                     };
                     if kind == 0 {
-                        // Crisp vector 4-point sparkle stars (zero tofu / missing-glyph squares).
+                        // Crisp vector 4-point sparkle stars (strictly content_alpha, zero tofu squares).
                         let scx = bx + 6.5;
                         let scy = ty + 10.6;
                         fill_sparkle_star4(
@@ -2106,7 +2115,7 @@ fn paint_window(
                             scy,
                             5.6,
                             1.8,
-                            &aux_lbl_brush,
+                            &badge_accent_brush,
                         );
                         if !is_game_mode {
                             fill_sparkle_star4(
@@ -2126,23 +2135,12 @@ fn paint_window(
                             ty + 5.8,
                             2.6,
                             0.9,
-                            &aux_lbl_brush,
+                            &badge_accent_brush,
                         );
                     } else {
+                        // Crisp borderless EN micro-label (strictly content_alpha, never an empty box).
                         let by = ty + 3.0;
                         let bh = 15.0;
-                        let brr = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: bx,
-                                top: by,
-                                right: bx + tag_w,
-                                bottom: by + bh,
-                            },
-                            radiusX: 4.0,
-                            radiusY: 4.0,
-                        };
-                        rt.FillRoundedRectangle(&brr, &mode_bg_brush);
-                        rt.DrawRoundedRectangle(&brr, &mode_rim_brush, 0.7, None);
                         if let Some((tl, tm)) = ws.resources.create_layout("EN", &ws.resources.mode_format, tag_w) {
                             rt.DrawTextLayout(
                                 D2D_POINT_2F {
@@ -2150,7 +2148,7 @@ fn paint_window(
                                     y: by + (bh - tm.height) * 0.5 - 0.5,
                                 },
                                 &tl,
-                                &aux_lbl_brush,
+                                &en_tag_fg_brush,
                                 D2D1_DRAW_TEXT_OPTIONS_NONE,
                             );
                         }
@@ -2791,5 +2789,15 @@ mod tests {
         assert!(needs_animation_timer(true, false, true, false, false, true));
         // Settled window kills timer (always-on caret uses zero timer ticks!).
         assert!(!needs_animation_timer(true, false, true, false, false, false));
+    }
+
+    #[test]
+    fn candidate_badge_alpha_stays_visible_when_aux_slot_is_closed() {
+        let content_alpha = 0.92f32;
+        let aux_progress = 0.0f32;
+        let badge_alpha = badge_effective_alpha(content_alpha);
+        let aux_alpha = (aux_progress * content_alpha).clamp(0.0, 1.0);
+        assert_eq!(aux_alpha, 0.0);
+        assert!((badge_alpha - content_alpha).abs() < 1e-6);
     }
 }

@@ -14,6 +14,17 @@ pub struct AiPreset {
     pub default_model: &'static str,
     pub requires_key: bool,
     pub note: &'static str,
+    pub note_en: &'static str,
+}
+
+impl AiPreset {
+    pub fn note_for(self, en: bool) -> &'static str {
+        if en {
+            self.note_en
+        } else {
+            self.note
+        }
+    }
 }
 
 /// Curated list of 11 popular cloud and local AI providers.
@@ -26,6 +37,7 @@ pub const AI_PRESETS: &[AiPreset] = &[
         default_model: "deepseek-chat",
         requires_key: true,
         note: "性价比极高，中英互译与续写自然",
+        note_en: "High value, natural bilingual translation & continuation",
     },
     AiPreset {
         id: "openai",
@@ -35,6 +47,7 @@ pub const AI_PRESETS: &[AiPreset] = &[
         default_model: "gpt-4o-mini",
         requires_key: true,
         note: "全球通用，响应快且稳定",
+        note_en: "Global standard, fast and reliable",
     },
     AiPreset {
         id: "gemini",
@@ -44,6 +57,7 @@ pub const AI_PRESETS: &[AiPreset] = &[
         default_model: "gemini-2.5-flash",
         requires_key: true,
         note: "多语言能力强，兼容 OpenAI 接口",
+        note_en: "Strong multilingual quality, OpenAI-compatible API",
     },
     AiPreset {
         id: "kimi",
@@ -53,6 +67,7 @@ pub const AI_PRESETS: &[AiPreset] = &[
         default_model: "moonshot-v1-8k",
         requires_key: true,
         note: "国内直连稳定，中文语感优秀",
+        note_en: "Stable CN access, great Chinese fluency",
     },
     AiPreset {
         id: "qwen",
@@ -62,6 +77,7 @@ pub const AI_PRESETS: &[AiPreset] = &[
         default_model: "qwen-turbo",
         requires_key: true,
         note: "国内低延迟，轻量模型响应快",
+        note_en: "Low CN latency, fast lightweight model",
     },
     AiPreset {
         id: "glm",
@@ -71,6 +87,7 @@ pub const AI_PRESETS: &[AiPreset] = &[
         default_model: "glm-4-flash",
         requires_key: true,
         note: "提供免费额度，国内直连",
+        note_en: "Free quota available, direct CN access",
     },
     AiPreset {
         id: "doubao",
@@ -80,6 +97,7 @@ pub const AI_PRESETS: &[AiPreset] = &[
         default_model: "doubao-1-5-lite-32k-250115",
         requires_key: true,
         note: "字节火山引擎，也可填推理接入点 ID",
+        note_en: "Volcengine Ark; also accepts endpoint ID",
     },
     AiPreset {
         id: "siliconflow",
@@ -89,6 +107,7 @@ pub const AI_PRESETS: &[AiPreset] = &[
         default_model: "Qwen/Qwen2.5-7B-Instruct",
         requires_key: true,
         note: "汇聚开源小模型，速度快费用低",
+        note_en: "Fast, low-cost open-weight models",
     },
     AiPreset {
         id: "openrouter",
@@ -98,6 +117,7 @@ pub const AI_PRESETS: &[AiPreset] = &[
         default_model: "openai/gpt-4o-mini",
         requires_key: true,
         note: "统一聚合多家模型，一 Key 通用",
+        note_en: "Unified multi-provider gateway with one key",
     },
     AiPreset {
         id: "ollama",
@@ -107,6 +127,7 @@ pub const AI_PRESETS: &[AiPreset] = &[
         default_model: "qwen2.5:7b",
         requires_key: false,
         note: "纯本地推理，无需 API Key 零数据外发",
+        note_en: "Local inference, no API key, zero egress",
     },
     AiPreset {
         id: "custom",
@@ -116,6 +137,7 @@ pub const AI_PRESETS: &[AiPreset] = &[
         default_model: "",
         requires_key: true,
         note: "任意兼容 OpenAI Chat Completions 的端点",
+        note_en: "Any OpenAI Chat Completions compatible endpoint",
     },
 ];
 

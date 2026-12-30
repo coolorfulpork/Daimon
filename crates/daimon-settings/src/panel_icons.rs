@@ -26,8 +26,6 @@ pub enum IconId {
     Keys,
     Sun,
     Moon,
-    ArrowsHorizontal,
-    ArrowsVertical,
 }
 
 struct IconSpace {
@@ -281,28 +279,6 @@ pub fn draw_icon(
                     ctx.DrawLine(sp.p(x, 10.0), sp.p(x + 1.0, 10.0), &brush, sp.thick, style);
                 }
                 ctx.DrawLine(sp.p(8.0, 14.0), sp.p(16.0, 14.0), &brush, sp.thick, style);
-            }
-            IconId::ArrowsHorizontal | IconId::ArrowsVertical => {
-                let pt = |along: f32, across: f32| {
-                    if id == IconId::ArrowsHorizontal {
-                        sp.p(along, across)
-                    } else {
-                        sp.p(across, along)
-                    }
-                };
-                ctx.DrawLine(pt(3.0, 12.0), pt(21.0, 12.0), &brush, sp.thick, style);
-                let p_left = if id == IconId::ArrowsHorizontal {
-                    vec![(8.0, 7.0), (3.0, 12.0), (8.0, 17.0)]
-                } else {
-                    vec![(7.0, 8.0), (12.0, 3.0), (17.0, 8.0)]
-                };
-                let p_right = if id == IconId::ArrowsHorizontal {
-                    vec![(16.0, 7.0), (21.0, 12.0), (16.0, 17.0)]
-                } else {
-                    vec![(7.0, 16.0), (12.0, 21.0), (17.0, 16.0)]
-                };
-                stroke_poly(factory, ctx, style, &sp, &p_left, &brush, false);
-                stroke_poly(factory, ctx, style, &sp, &p_right, &brush, false);
             }
             IconId::Sun => {
                 ctx.DrawEllipse(

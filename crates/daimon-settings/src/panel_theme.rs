@@ -29,11 +29,14 @@ impl UiSkin {
         }
     }
 
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::CrimsonObsidian => "绯黑·血月",
-            Self::AmethystNight => "紫黑·幽月",
-            Self::IvoryGold => "白金·圣月",
+    pub fn display_name_for(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::CrimsonObsidian, false) => "绯黑·血月",
+            (Self::AmethystNight, false) => "紫黑·幽月",
+            (Self::IvoryGold, false) => "白金·圣月",
+            (Self::CrimsonObsidian, true) => "Crimson Moon",
+            (Self::AmethystNight, true) => "Amethyst Night",
+            (Self::IvoryGold, true) => "Ivory Gold",
         }
     }
 
@@ -127,10 +130,7 @@ pub struct PanelTheme {
     pub glass_bot: D2D1_COLOR_F,
     pub glass_line: D2D1_COLOR_F,
 
-    pub rail_line: D2D1_COLOR_F,
-    pub rail_icon: D2D1_COLOR_F,
     pub rail_hover: D2D1_COLOR_F,
-    pub rail_active: D2D1_COLOR_F,
 
     pub accent: D2D1_COLOR_F,
     pub accent_ink: D2D1_COLOR_F,
@@ -151,7 +151,6 @@ pub struct PanelTheme {
     pub card_bot: D2D1_COLOR_F,
 
     pub ripple: D2D1_COLOR_F,
-    pub snow: D2D1_COLOR_F,
     pub hover_light_tint: D2D1_COLOR_F,
 
     pub success: D2D1_COLOR_F,
@@ -175,14 +174,11 @@ impl PanelTheme {
                 ink3: hex_rgba(0x847882, 1.0),
                 hair: rgba(255, 232, 240, 0.09),
 
-                glass_top: rgba(22, 14, 24, 0.50),
-                glass_bot: rgba(9, 6, 13, 0.38),
-                glass_line: rgba(255, 234, 242, 0.26),
+                glass_top: rgba(20, 14, 24, 0.56),
+                glass_bot: rgba(8, 6, 13, 0.44),
+                glass_line: rgba(255, 240, 246, 0.36),
 
-                rail_line: rgba(255, 234, 242, 0.24),
-                rail_icon: rgba(248, 226, 236, 0.54),
                 rail_hover: rgba(255, 228, 238, 0.11),
-                rail_active: rgba(232, 62, 92, 0.22),
 
                 accent: hex_rgba(0xE83E5C, 1.0),
                 accent_ink: hex_rgba(0xFFDCE4, 1.0),
@@ -203,7 +199,6 @@ impl PanelTheme {
                 card_bot: rgba(16, 11, 20, 0.44),
 
                 ripple: rgba(255, 214, 226, 0.52),
-                snow: rgba(255, 244, 248, 1.0),
                 hover_light_tint: rgba(255, 228, 238, 1.0),
 
                 success: hex_rgba(0x2ACC6E, 1.0),
@@ -223,14 +218,11 @@ impl PanelTheme {
                 ink3: hex_rgba(0x7E7498, 1.0),
                 hair: rgba(224, 210, 255, 0.09),
 
-                glass_top: rgba(20, 15, 34, 0.50),
-                glass_bot: rgba(8, 6, 17, 0.38),
-                glass_line: rgba(232, 220, 255, 0.26),
+                glass_top: rgba(18, 14, 34, 0.56),
+                glass_bot: rgba(7, 5, 16, 0.44),
+                glass_line: rgba(238, 228, 255, 0.36),
 
-                rail_line: rgba(232, 220, 255, 0.24),
-                rail_icon: rgba(232, 222, 255, 0.54),
                 rail_hover: rgba(226, 214, 255, 0.11),
-                rail_active: rgba(166, 124, 255, 0.22),
 
                 accent: hex_rgba(0xA67CFF, 1.0),
                 accent_ink: hex_rgba(0xEAE0FF, 1.0),
@@ -251,7 +243,6 @@ impl PanelTheme {
                 card_bot: rgba(14, 10, 26, 0.44),
 
                 ripple: rgba(224, 210, 255, 0.52),
-                snow: rgba(242, 238, 255, 1.0),
                 hover_light_tint: rgba(228, 218, 255, 1.0),
 
                 success: hex_rgba(0x36D486, 1.0),
@@ -271,14 +262,11 @@ impl PanelTheme {
                 ink3: hex_rgba(0x685E60, 1.0),
                 hair: rgba(34, 24, 20, 0.085),
 
-                glass_top: rgba(255, 253, 248, 0.82),
-                glass_bot: rgba(246, 239, 228, 0.62),
-                glass_line: rgba(255, 255, 255, 0.90),
+                glass_top: rgba(255, 253, 248, 0.85),
+                glass_bot: rgba(246, 239, 228, 0.68),
+                glass_line: rgba(176, 138, 72, 0.44),
 
-                rail_line: rgba(255, 255, 255, 0.88),
-                rail_icon: rgba(52, 40, 44, 0.78),
                 rail_hover: rgba(164, 118, 56, 0.10),
-                rail_active: rgba(194, 40, 70, 0.14),
 
                 accent: hex_rgba(0xC22846, 1.0),
                 accent_ink: hex_rgba(0x8E1A32, 1.0),
@@ -299,7 +287,6 @@ impl PanelTheme {
                 card_bot: rgba(244, 236, 224, 0.62),
 
                 ripple: rgba(60, 40, 46, 0.28),
-                snow: rgba(38, 44, 52, 1.0),
                 hover_light_tint: rgba(255, 255, 255, 1.0),
 
                 success: hex_rgba(0x168A4A, 1.0),

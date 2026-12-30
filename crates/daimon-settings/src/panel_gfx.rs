@@ -156,19 +156,25 @@ float4 PS(float4 position : SV_POSITION) : SV_TARGET {
     float w = plane.x*plane.z - plane.y*plane.y - dot(depth, local);
     if (w <= 0) return 0;
     local /= w;
-    float4 color = panel.SampleLevel(linearBorder, (center + local) * invSize, 0);
     float2 inset = halfSize - abs(local);
-    if (min(inset.x, inset.y) < cornerRadius + bevelWidth && color.a > 0) {
+    float edgeDist = min(inset.x, inset.y);
+    float4 color = panel.SampleLevel(linearBorder, (center + local) * invSize, 0);
+    if (edgeDist < cornerRadius + bevelWidth + 2.0f) {
         float2 q = cornerRadius - inset;
         float2 corner = max(q, 0);
         float arc = length(corner);
         float distanceInside = cornerRadius - arc - min(max(q.x, q.y), 0);
-        float rim = 1 - smoothstep(0, bevelWidth, max(distanceInside, 0));
-        float2 normal = arc > 0.001f ? corner / max(arc, 0.001f) :
-                        (q.x > q.y ? float2(1,0) : float2(0,1));
-        float light = dot(normal * sign(local), lighting) * rim;
-        color.rgb = lerp(color.rgb, color.a * float3(0.95,0.97,1), saturate(light) * 0.74f);
-        color.rgb *= 1 - saturate(-light) * 0.44f;
+        float edgeAA = smoothstep(-0.85f, 0.85f, distanceInside);
+        color *= edgeAA;
+        if (color.a > 0) {
+            float rim = 1 - smoothstep(0, bevelWidth, max(distanceInside, 0));
+            rim = pow(saturate(rim), 1.35f);
+            float2 normal = arc > 0.001f ? corner / max(arc, 0.001f) :
+                            (q.x > q.y ? float2(1,0) : float2(0,1));
+            float light = dot(normal * sign(local), lighting) * rim;
+            color.rgb = lerp(color.rgb, color.a * float3(0.92,0.96,1), saturate(light) * 0.36f);
+            color.rgb *= 1 - saturate(-light) * 0.24f;
+        }
     }
     return color;
 }
@@ -727,8 +733,8 @@ impl TiltPipeline {
         let plane = shape.projection;
         let half_w = ((shape.panel.right - shape.panel.left) as f32 * 0.5).max(1.0);
         let half_h = ((shape.panel.bottom - shape.panel.top) as f32 * 0.5).max(1.0);
-        let light_scale = (3.0 / 0.258_819_05) * half_w.max(half_h);
-        let bevel = 4.2 * (half_w / 415.0).min(half_h / 280.0);
+        let light_scale = (1.45 / 0.258_819_05) * half_w.max(half_h);
+        let bevel = 6.8 * (half_w / 415.0).min(half_h / 280.0);
         let params: [f32; 16] = [
             center.0,
             center.1,
@@ -1407,7 +1413,14 @@ pub fn apply_window_shape(hwnd: HWND, shape: &WindowShape) -> bool {
             return true;
         }
         let part = unsafe {
-            CreateRoundRectRgn(b.left, b.top, b.right + 1, b.bottom + 1, b.diameter, b.diameter)
+            CreateRoundRectRgn(
+                b.left - 2,
+                b.top - 2,
+                b.right + 3,
+                b.bottom + 3,
+                b.diameter + 4,
+                b.diameter + 4,
+            )
         };
         if part.is_invalid() {
             return false;
@@ -1430,15 +1443,19 @@ pub fn apply_window_shape(hwnd: HWND, shape: &WindowShape) -> bool {
             (b.left as f32 + r, b.bottom as f32 - r),
             (b.left as f32 + r, b.top as f32 + r),
         ];
-        const STEPS: usize = 12;
+        const STEPS: usize = 24;
+        let center = shape.center();
         let mut pts = Vec::with_capacity(4 * (STEPS + 1));
         for (corner, &(cx, cy)) in centers.iter().enumerate() {
             for i in 0..=STEPS {
                 let angle = (corner as f32 - 1.0 + i as f32 / STEPS as f32) * (PI * 0.5);
                 let p = shape.map((cx + r * angle.cos(), cy + r * angle.sin()), false);
+                let dx = p.0 - center.0;
+                let dy = p.1 - center.1;
+                let len = dx.hypot(dy).max(1.0);
                 pts.push(POINT {
-                    x: p.0.round() as i32,
-                    y: p.1.round() as i32,
+                    x: (p.0 + dx / len * 2.5).round() as i32,
+                    y: (p.1 + dy / len * 2.5).round() as i32,
                 });
             }
         }
