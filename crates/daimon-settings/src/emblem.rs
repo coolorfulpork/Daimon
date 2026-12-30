@@ -6,13 +6,13 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Brush, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RadialGradientBrush,
+    ID2D1Brush, ID2D1Factory, ID2D1RadialGradientBrush, ID2D1RenderTarget,
     ID2D1SolidColorBrush, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
 };
 
 pub fn make_radial_aura(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     center: D2D_POINT_2F,
     radius: f32,
     stops: &[D2D1_GRADIENT_STOP],
@@ -33,7 +33,7 @@ pub fn make_radial_aura(
 
 pub fn fill_diamond(
     factory: &ID2D1Factory,
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     cx: f32,
     cy: f32,
     rx: f32,
@@ -69,7 +69,7 @@ pub fn fill_diamond(
 #[allow(clippy::too_many_arguments)]
 pub fn draw_star_divider(
     factory: &ID2D1Factory,
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     x0: f32,
     x1: f32,
     y: f32,

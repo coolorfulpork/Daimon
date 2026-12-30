@@ -5,9 +5,16 @@ mod ai_presets;
 mod assets_v15;
 mod emblem;
 mod ipc_client;
+mod panel_gfx;
+mod panel_icons;
+mod panel_math;
+mod panel_snow;
+mod panel_theme;
+mod panel_widgets;
 mod settings_store;
 mod splash;
 mod ui;
+mod window_blur;
 
 use daimon_engine::GameProfileRegistry;
 use daimon_ipc::guids::IPC_PROTOCOL_VERSION;

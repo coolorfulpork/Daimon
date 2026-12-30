@@ -1,0 +1,11 @@
+Daimon IME
+Copyright 2026 Daimon Contributors
+
+This product includes software developed under the Apache License, Version 2.0.
+
+Third-Party Design / Code Port Notices:
+- Control center glass UI architecture, HLSL tilt/reveal/backdrop shaders,
+  vector icon paths, and spring widget motion math in `crates/daimon-settings/`
+  were ported to pure Rust from Panel UI (MIT License).
+  Original UI design author: 万宸舟; C++ optimization reference: LNate (LNate.cn).
+  No proprietary fonts (e.g., OPPO Sans) or C++/ImGui binaries are included.

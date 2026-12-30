@@ -29,15 +29,20 @@ function Assert-NoReparsePoint {
     }
 }
 
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public static class DaimonUninstallMove {
-    public const int MOVEFILE_DELAY_UNTIL_REBOOT = 0x4;
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, int dwFlags);
+function Register-PendingDelete {
+    param([string]$FilePath)
+    try {
+        $regPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager"
+        $existing = @()
+        try {
+            $val = (Get-ItemProperty -Path $regPath -Name "PendingFileRenameOperations" -ErrorAction Stop).PendingFileRenameOperations
+            if ($val) { $existing = @($val) }
+        } catch {}
+        $entry = "\??\$FilePath"
+        $updated = $existing + @($entry, "")
+        Set-ItemProperty -Path $regPath -Name "PendingFileRenameOperations" -Value ([string[]]$updated) -Type MultiString
+    } catch {}
 }
-"@
 
 if (-not (Test-IsAdmin)) {
     throw "Administrator privileges are required to unregister and uninstall Daimon IME."
@@ -102,7 +107,7 @@ if (Test-Path -LiteralPath $InstallDir) {
             $stamp = Get-Date -Format "yyyyMMddHHmmss"
             $backup = "$target.del.$stamp"
             Rename-Item -LiteralPath $target -NewName (Split-Path -Leaf $backup) -Force -ErrorAction SilentlyContinue
-            [void][DaimonUninstallMove]::MoveFileExW($backup, $null, [DaimonUninstallMove]::MOVEFILE_DELAY_UNTIL_REBOOT)
+            Register-PendingDelete -FilePath $backup
             $RebootRecommended = $true
         }
     }
