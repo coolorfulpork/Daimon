@@ -43,13 +43,24 @@ impl fmt::Display for CompileError {
 
 impl std::error::Error for CompileError {}
 
-/// Parsed single record from Rime plain-text or `.dict.yaml` input.
+/// Parsed single record from Rime plain-text, `.dict.yaml`, Sougou `.txt`, or CSV input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RimeRecord {
     pub word: String,
     pub pinyin: String,
     pub freq: i32,
 }
+
+/// A Chinese word line lacking explicit pinyin (e.g. `tencent.dict.yaml` or simple
+/// custom `.txt` wordlists), annotated from single-character readings during compile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingUnannotated {
+    word: String,
+    freq: i32,
+}
+
+/// Conservative cap applied to auto-annotated entries so explicit-pinyin entries win.
+const AUTO_ANNOTATED_FREQ_CAP: i32 = 50_000;
 
 /// Statistics returned after compiling and writing `active.ddict`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,17 +88,17 @@ pub enum NotifyOutcome {
     ProtocolMismatch,
 }
 
-/// Parses Rime `.dict.yaml` or plain tab-separated `word\tpinyin[\tfreq]` text.
-///
-/// Tolerates:
-/// - UTF-8 BOM prefix
-/// - Optional YAML front-matter delimited by `---` and `...`
-/// - `#` comment lines and blank lines
-/// - Missing or non-integer frequency values (defaults to `100`)
-/// - Malformed lines without a valid word or pinyin column (skipped safely)
+/// Parses Rime `.dict.yaml`, tab-separated `word\tpinyin[\tfreq]`, Sougou exported
+/// `.txt` (`'ni'hao 你好`), and CSV (`word,pinyin[,freq]`) text.
+#[cfg(test)]
 pub fn parse_rime_text(text: &str) -> Vec<RimeRecord> {
+    parse_dict_lines(text).0
+}
+
+fn parse_dict_lines(text: &str) -> (Vec<RimeRecord>, Vec<PendingUnannotated>) {
     let trimmed_bom = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let mut records = Vec::new();
+    let mut unannotated = Vec::new();
     let mut in_yaml_header = false;
 
     for raw_line in trimmed_bom.lines() {
@@ -107,38 +118,109 @@ pub fn parse_rime_text(text: &str) -> Vec<RimeRecord> {
             continue;
         }
 
-        let mut cols = line.split('\t');
-        let Some(word) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let Some(pinyin) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        if !has_pinyin_letters(pinyin) {
+        // Format 1: Sougou exported text (`'ni'hao 你好` or `'da'zi'xi'guan\t打字习惯`).
+        if let Some(rest) = line.strip_prefix('\'') {
+            if let Some(split_at) = rest.find(|c: char| c.is_whitespace()) {
+                let raw_py = rest[..split_at].trim();
+                let word = rest[split_at..].trim();
+                let pinyin = raw_py.replace('\'', " ");
+                if !word.is_empty() && has_pinyin_letters(&pinyin) {
+                    records.push(RimeRecord {
+                        word: word.to_owned(),
+                        pinyin,
+                        freq: DEFAULT_RIME_FREQ,
+                    });
+                }
+            }
             continue;
         }
 
-        let freq = cols
-            .next()
-            .map(str::trim)
-            .and_then(|s| {
-                if s.ends_with('%') {
-                    None
-                } else {
-                    s.parse::<u64>().ok()
+        // Format 2: Rime `.dict.yaml` / tab-separated (`word\tpinyin[\tfreq]` or `word[\tfreq]`).
+        if line.contains('\t') {
+            let mut cols = line.split('\t');
+            let Some(word) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(col2) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if has_pinyin_letters(col2) {
+                let freq = cols
+                    .next()
+                    .map(str::trim)
+                    .and_then(parse_freq_token)
+                    .unwrap_or(DEFAULT_RIME_FREQ);
+                records.push(RimeRecord {
+                    word: word.to_owned(),
+                    pinyin: col2.to_owned(),
+                    freq,
+                });
+            } else if is_pure_cjk_phrase(word) {
+                if let Some(freq) = parse_freq_token(col2) {
+                    unannotated.push(PendingUnannotated {
+                        word: word.to_owned(),
+                        freq,
+                    });
                 }
-            })
-            .map(|v| v.min(i32::MAX as u64) as i32)
-            .unwrap_or(DEFAULT_RIME_FREQ);
+            }
+            continue;
+        }
 
-        records.push(RimeRecord {
-            word: word.to_owned(),
-            pinyin: pinyin.to_owned(),
-            freq,
-        });
+        // Format 3: CSV (`word,pinyin[,freq]`).
+        if line.contains(',') {
+            let mut cols = line.split(',');
+            let Some(word) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(pinyin) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if has_pinyin_letters(pinyin) {
+                let freq = cols
+                    .next()
+                    .map(str::trim)
+                    .and_then(parse_freq_token)
+                    .unwrap_or(DEFAULT_RIME_FREQ);
+                records.push(RimeRecord {
+                    word: word.to_owned(),
+                    pinyin: pinyin.to_owned(),
+                    freq,
+                });
+            }
+            continue;
+        }
+
+        // Format 4: Pinyin-less single Chinese word line (e.g. `tencent.dict.yaml` or plain wordlist).
+        if is_pure_cjk_phrase(line) {
+            unannotated.push(PendingUnannotated {
+                word: line.to_owned(),
+                freq: DEFAULT_RIME_FREQ,
+            });
+        }
     }
 
-    records
+    (records, unannotated)
+}
+
+fn parse_freq_token(s: &str) -> Option<i32> {
+    if s.ends_with('%') {
+        None
+    } else {
+        s.parse::<u64>()
+            .ok()
+            .map(|v| v.min(i32::MAX as u64) as i32)
+    }
+}
+
+fn is_pure_cjk_phrase(s: &str) -> bool {
+    let mut len = 0usize;
+    for ch in s.chars() {
+        if !('\u{4E00}'..='\u{9FFF}').contains(&ch) && !('\u{3400}'..='\u{4DBF}').contains(&ch) {
+            return false;
+        }
+        len += 1;
+    }
+    (2..=6).contains(&len)
 }
 
 /// Merges `Lexicon::starter()` base entries with all external Rime texts,
@@ -156,12 +238,62 @@ pub fn compile_and_write_snapshot(
     let starter_entries = starter.len();
 
     let mut external_records: Vec<RimeRecord> = Vec::new();
+    let mut pending_unannotated: Vec<PendingUnannotated> = Vec::new();
     for text in extra_rime_texts {
-        for rec in parse_rime_text(text) {
+        let (recs, unann) = parse_dict_lines(text);
+        for rec in recs {
             // Decoder matches up to 6 syllables per word edge; drop ultra-long phrases to save RAM.
             let syl_count = rec.pinyin.split_whitespace().count();
             if syl_count <= 6 && !rec.word.is_empty() {
                 external_records.push(rec);
+            }
+        }
+        pending_unannotated.extend(unann);
+    }
+
+    // Build highest-frequency single-char reading map from starter + explicit single-char entries
+    // to auto-annotate pinyin-less wordlists (e.g. tencent.dict.yaml or custom user .txt lists).
+    if !pending_unannotated.is_empty() {
+        let mut char_readings: std::collections::HashMap<char, (String, i32)> =
+            std::collections::HashMap::new();
+        for (py, word, score) in starter.iter_entries() {
+            if word.chars().count() == 1 && !py.contains(' ') {
+                let ch = word.chars().next().unwrap();
+                let entry = char_readings.entry(ch).or_insert_with(|| (py.to_owned(), score));
+                if score > entry.1 {
+                    *entry = (py.to_owned(), score);
+                }
+            }
+        }
+        for rec in &external_records {
+            if rec.word.chars().count() == 1 && rec.pinyin.split_whitespace().count() == 1 {
+                let ch = rec.word.chars().next().unwrap();
+                let py = rec.pinyin.trim().to_ascii_lowercase();
+                let entry = char_readings
+                    .entry(ch)
+                    .or_insert_with(|| (py.clone(), rec.freq));
+                if rec.freq > entry.1 {
+                    *entry = (py, rec.freq);
+                }
+            }
+        }
+        for item in pending_unannotated {
+            let mut syls = Vec::with_capacity(item.word.chars().count());
+            let mut all_found = true;
+            for ch in item.word.chars() {
+                if let Some((py, _)) = char_readings.get(&ch) {
+                    syls.push(py.as_str());
+                } else {
+                    all_found = false;
+                    break;
+                }
+            }
+            if all_found && (2..=6).contains(&syls.len()) {
+                external_records.push(RimeRecord {
+                    word: item.word,
+                    pinyin: syls.join(" "),
+                    freq: item.freq.min(AUTO_ANNOTATED_FREQ_CAP),
+                });
             }
         }
     }
@@ -636,6 +768,37 @@ CORRUPTED_LINE_WITHOUT_FIELDS\n";
                 found.len()
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_sougou_csv_and_auto_annotates_unannotated_wordlist() {
+        let dir = temp_dir("multi_format");
+        let char_table = "\
+星\txing\t50000\n\
+河\the\t50000\n\
+舰\tjian\t30000\n\
+队\tdui\t40000\n";
+        let sougou = "'da'mo'wang 大魔王\n";
+        let csv = "星云图,xing yun tu,2200\n";
+        let plain = "星河舰队\n";
+
+        let report = compile_and_write_snapshot(
+            &dir,
+            &[
+                char_table.to_owned(),
+                sougou.to_owned(),
+                csv.to_owned(),
+                plain.to_owned(),
+            ],
+        )
+        .expect("compile multi format");
+        let dict = CompiledDict::from_file(&report.snapshot_path).expect("load compiled");
+        let view = dict.view();
+        assert!(view.lookup_exact("damowang").iter().any(|e| e.word == "大魔王"));
+        assert!(view.lookup_exact("xingyuntu").iter().any(|e| e.word == "星云图" && e.freq == 2200));
+        assert!(view.lookup_exact("xinghejiandui").iter().any(|e| e.word == "星河舰队"));
 
         let _ = fs::remove_dir_all(&dir);
     }

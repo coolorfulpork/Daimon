@@ -26,7 +26,7 @@ const AUTO_WORD_BURST_WINDOW_SECS: u64 = 30;
 /// Maximum time window (seconds) for a trailing Backspace to retract the previous commit.
 const RETRACTION_WINDOW_SECS: u64 = 4;
 /// Minimum repeated observations required to promote an auto-formed phrase.
-const AUTO_WORD_THRESHOLD: u32 = 1;
+const AUTO_WORD_THRESHOLD: u32 = 2;
 
 static HABIT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -249,13 +249,13 @@ impl HabitStore {
             });
         let factor = decay_factor(uni.last_ts, now_secs, self.half_life_secs);
         uni.count = uni.count * factor + 1.0;
-        uni.penalty *= factor;
+        uni.penalty *= 0.35 * factor;
         uni.last_ts = now_secs;
 
-        // 2. Instant personal word promotion for 2..=8 char CJK words/phrases on first commit.
+        // 2. Instant personal word promotion for 2..=8 char CJK words/phrases on commit.
         let cjk_len = text.chars().count();
         if (2..=8).contains(&cjk_len) && !self.is_suppressed(&compact_key, text) {
-            self.promote_learned_word_with_base(&compact_key, &norm_syllables, text, 920, now_secs);
+            self.promote_learned_word_with_base(&compact_key, &norm_syllables, text, 80_000, now_secs);
         }
 
         // 3. Update bigram context (`prev_word -> text`) with decay.
@@ -388,7 +388,7 @@ impl HabitStore {
         // without killing normal high-frequency words.
         let uni = self
             .unigrams
-            .entry((pinyin, text.clone()))
+            .entry((pinyin.clone(), text.clone()))
             .or_insert(UnigramRecord {
                 count: 0.0,
                 last_ts: now_secs,
@@ -398,6 +398,9 @@ impl HabitStore {
         uni.count = (uni.count * factor - 1.0).max(0.0);
         uni.penalty = uni.penalty * factor + 0.6;
         uni.last_ts = now_secs;
+        if uni.count <= 0.01 {
+            self.learned_words.remove(&(pinyin, text.clone()));
+        }
 
         // Revert bigram increment if applicable.
         if let Some(prev) = prev_word {
@@ -456,8 +459,8 @@ impl HabitStore {
     }
 
     /// Computes the time-decayed unigram score adjustment for `(pinyin, text)` at `now_secs`.
-    /// Single-character CJK boosts are strictly capped below `WORD_BOUNDARY_COST` (350) so a
-    /// 1-time single-char habit can never overpower multi-char dictionary words (e.g. `显示`).
+    /// Single-character CJK boosts and penalties are tightly capped so accidental backspaces
+    /// or one-off selections never displace everyday high-frequency characters or multi-char words.
     pub fn unigram_boost(&self, pinyin: &str, text: &str, now_secs: u64) -> i32 {
         let compact = normalize_pinyin(pinyin)
             .map(|(c, _)| c)
@@ -468,13 +471,15 @@ impl HabitStore {
         let factor = decay_factor(rec.last_ts, now_secs, self.half_life_secs);
         let eff_count = rec.count * factor;
         let eff_penalty = rec.penalty * factor;
-        let pos = if text.chars().count() == 1 && contains_cjk(text) {
-            ((eff_count.ln_1p() * 95.0).round() as i32).min(150)
+        if text.chars().count() == 1 && contains_cjk(text) {
+            let pos = ((eff_count.ln_1p() * 55.0).round() as i32).min(90);
+            let neg = ((eff_penalty * 40.0).round() as i32).min(55);
+            pos - neg
         } else {
-            ((eff_count.ln_1p() * 420.0).round() as i32).min(950)
-        };
-        let neg = (eff_penalty * 240.0).round() as i32;
-        pos - neg
+            let pos = ((eff_count.ln_1p() * 190.0).round() as i32).min(450);
+            let neg = ((eff_penalty * 140.0).round() as i32).min(260);
+            pos - neg
+        }
     }
 
     /// Computes the time-decayed bigram contextual boost for `prev_word -> next_word`.
@@ -503,6 +508,11 @@ impl HabitStore {
         if prev_word.is_empty() || limit == 0 {
             return Vec::new();
         }
+        let min_eff = if prev_word.chars().count() == 1 {
+            1.15
+        } else {
+            0.65
+        };
         let mut items: Vec<(String, i32)> = self
             .bigrams
             .iter()
@@ -512,7 +522,7 @@ impl HabitStore {
             .filter_map(|((_, next), rec)| {
                 let factor = decay_factor(rec.last_ts, now_secs, self.half_life_secs);
                 let eff = rec.count * factor;
-                if eff < 0.35 {
+                if eff < min_eff {
                     None
                 } else {
                     Some((next.clone(), (eff.ln_1p() * 340.0).round() as i32))
@@ -647,7 +657,7 @@ impl HabitStore {
         word: &str,
         now_secs: u64,
     ) {
-        self.promote_learned_word_with_base(compact_key, syllables, word, 480, now_secs);
+        self.promote_learned_word_with_base(compact_key, syllables, word, 60_000, now_secs);
         let uni = self
             .unigrams
             .entry((compact_key.to_owned(), word.to_owned()))
@@ -680,7 +690,7 @@ impl HabitStore {
                 freq: base_freq,
             });
         entry.freq = entry.freq.max(base_freq);
-        entry.freq = (entry.freq + 60).min(1100);
+        entry.freq = entry.freq.saturating_add(60_000).min(2_500_000);
     }
 
     fn serialize(&self) -> String {
@@ -827,6 +837,29 @@ impl HabitStore {
                 self.load_report.skipped_corrupted_lines += 1;
             }
         }
+
+        // Self-heal legacy habits.dat entries on load:
+        // 1) Clamp single-char CJK retraction penalty so old backspaces never bury common chars.
+        // 2) Re-scale legacy 0..1500 learned_word frequencies to the log10 corpus scale only when
+        //    backed by a positive unigram count; keep unbacked accidental phrases conservative.
+        for ((_, word), rec) in &mut self.unigrams {
+            if word.chars().count() == 1 && contains_cjk(word) && rec.penalty > 0.6 {
+                rec.penalty = 0.6;
+            }
+        }
+        for ((compact, word), lw) in &mut self.learned_words {
+            if lw.freq <= 1_500 {
+                let backed = self
+                    .unigrams
+                    .get(&(compact.clone(), word.clone()))
+                    .is_some_and(|u| u.count >= 1.0);
+                lw.freq = if backed {
+                    ((lw.freq.max(100) as i64) * 80).min(120_000) as i32
+                } else {
+                    2_000
+                };
+            }
+        }
     }
 }
 
@@ -895,11 +928,18 @@ mod tests {
     }
 
     #[test]
-    fn auto_word_formation_promotes_immediately_and_boosts_repeats() {
+    fn auto_word_formation_requires_two_observations_and_boosts_repeats() {
         let mut store = HabitStore::in_memory();
-        // First time typing "大" + "明" consecutively promotes immediately.
+        // First time typing "大" + "明" consecutively arms pending phrase without polluting learned_words.
         store.record_commit_at("da", "da", "大", None, 1_000);
         store.record_commit_at("ming", "ming", "明", Some("大"), 1_002);
+        assert!(store.lookup_learned_exact("daming").is_empty());
+
+        store.break_composition_chain();
+
+        // Second time promotes it into learned_words on the corpus scale.
+        store.record_commit_at("da", "da", "大", None, 2_000);
+        store.record_commit_at("ming", "ming", "明", Some("大"), 2_002);
         let learned = store.lookup_learned_exact("daming");
         assert_eq!(learned.len(), 1);
         assert_eq!(learned[0].word, "大明");
@@ -908,12 +948,24 @@ mod tests {
 
         store.break_composition_chain();
 
-        // Second time boosts frequency further.
-        store.record_commit_at("da", "da", "大", None, 2_000);
-        store.record_commit_at("ming", "ming", "明", Some("大"), 2_002);
+        // Third time boosts frequency further.
+        store.record_commit_at("da", "da", "大", None, 3_000);
+        store.record_commit_at("ming", "ming", "明", Some("大"), 3_002);
         let learned2 = store.lookup_learned_exact("daming");
         assert_eq!(learned2.len(), 1);
         assert!(learned2[0].freq > freq1);
+    }
+
+    #[test]
+    fn single_char_penalty_is_capped_and_legacy_habits_self_heal() {
+        let mut store = HabitStore::in_memory();
+        store.load_from_bytes(
+            b"DMNHABIT1\nU\tshi\t\xe6\x98\xaf\t2.0\t1000\t5.0\nW\tdazi\tda zi\t\xe6\x89\x93\xe5\xad\x97\t980\nU\tdazi\t\xe6\x89\x93\xe5\xad\x97\t2.0\t1000\t0.0\nW\tacc\ta c\t\xe5\x81\xb6\xe5\x8f\x91\t540\n",
+        );
+        let boost = store.unigram_boost("shi", "是", 1001);
+        assert!(boost > -55, "single-char penalty must stay capped, got {boost}");
+        assert_eq!(store.lookup_learned_exact("dazi")[0].freq, 78_400);
+        assert_eq!(store.lookup_learned_exact("acc")[0].freq, 2_000);
     }
 
     #[test]
@@ -927,7 +979,8 @@ mod tests {
     #[test]
     fn demote_or_delete_suppresses_and_removes_learned_word() {
         let mut store = HabitStore::in_memory();
-        assert!(store.record_custom_phrase("da ming", "大明", 100));
+        assert!(!store.record_custom_phrase("da ming", "大明", 100));
+        assert!(store.record_custom_phrase("da ming", "大明", 101));
         assert_eq!(store.lookup_learned_exact("daming").len(), 1);
 
         store.demote_or_delete("daming", "大明");

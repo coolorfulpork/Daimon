@@ -58,8 +58,11 @@ const SYNC_SOURCES_FILE_NAME: &str = "sync_sources.toml";
 const SYNC_STATE_FILE_NAME: &str = "sync_state.toml";
 const CACHE_DIR_NAME: &str = "sync_cache";
 
-/// Maximum payload size accepted per remote dictionary source (64 MiB).
-const MAX_REMOTE_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum payload size accepted per remote dictionary source (128 MiB).
+const MAX_REMOTE_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum payload size accepted per local custom dictionary file (32 MiB).
+const MAX_CUSTOM_DICT_BYTES: u64 = 32 * 1024 * 1024;
+const CUSTOM_DICTS_DIR_NAME: &str = "custom_dicts";
 const WINHTTP_USER_AGENT: &str = "DaimonImeSync/0.1";
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -86,17 +89,72 @@ enabled = true\n\
 name = \"rime_ice_ext\"\n\
 url = \"https://cdn.jsdelivr.net/gh/iDvel/rime-ice@main/cn_dicts/ext.dict.yaml\"\n\
 fallback_url = \"https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/ext.dict.yaml\"\n\
+enabled = true\n\
+\n\
+[[sources]]\n\
+name = \"rime_ice_others\"\n\
+url = \"https://cdn.jsdelivr.net/gh/iDvel/rime-ice@main/cn_dicts/others.dict.yaml\"\n\
+fallback_url = \"https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/others.dict.yaml\"\n\
+enabled = true\n\
+\n\
+[[sources]]\n\
+name = \"rime_ice_tencent\"\n\
+url = \"https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/tencent.dict.yaml\"\n\
+fallback_url = \"https://cdn.jsdelivr.net/gh/iDvel/rime-ice@main/cn_dicts/tencent.dict.yaml\"\n\
+enabled = false\n\
+\n\
+[[sources]]\n\
+name = \"rime_ice_41448\"\n\
+url = \"https://cdn.jsdelivr.net/gh/iDvel/rime-ice@main/cn_dicts/41448.dict.yaml\"\n\
+fallback_url = \"https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/41448.dict.yaml\"\n\
 enabled = false\n";
 
-/// Ensures `<data_dir>/sync_sources.toml` contains the open-source preset URLs
-/// when the file is missing or has zero enabled sources.
+/// Ensures `<data_dir>/sync_sources.toml` contains all open-source preset URLs,
+/// upgrading legacy 3-source files cleanly while preserving user toggles.
 pub fn ensure_default_sources(data_dir: &Path) -> Result<PathBuf, FetchError> {
     let path = data_dir.join(SYNC_SOURCES_FILE_NAME);
-    let existing = SyncSourcesConfig::load_or_default(data_dir);
-    if existing.enabled_sources().next().is_some() {
+    let mut existing = SyncSourcesConfig::load_or_default(data_dir);
+    if existing.sources.is_empty() {
+        atomic_write(&path, DEFAULT_SYNC_SOURCES_TEMPLATE.as_bytes())?;
         return Ok(path);
     }
-    atomic_write(&path, DEFAULT_SYNC_SOURCES_TEMPLATE.as_bytes())?;
+
+    let is_legacy_3 = !existing.sources.iter().any(|s| s.name == "rime_ice_others");
+    let defaults = SyncSourcesConfig::parse_toml(DEFAULT_SYNC_SOURCES_TEMPLATE);
+    let mut changed = false;
+
+    if is_legacy_3 {
+        if let Some(ext) = existing
+            .sources
+            .iter_mut()
+            .find(|s| s.name == "rime_ice_ext" && !s.enabled)
+        {
+            ext.enabled = true;
+            changed = true;
+        }
+    }
+    for def in defaults.sources {
+        if !existing.sources.iter().any(|s| s.name == def.name) {
+            existing.sources.push(def);
+            changed = true;
+        }
+    }
+    if changed {
+        let mut out = String::from(
+            "# Daimon IME open-source dictionary sync sources (runtime fetch only)\n\
+             # Primary: jsDelivr CDN (China-friendly) | Fallback: GitHub Raw\n",
+        );
+        for src in &existing.sources {
+            out.push_str("\n[[sources]]\n");
+            out.push_str(&format!("name = \"{}\"\n", escape_toml_str(&src.name)));
+            out.push_str(&format!("url = \"{}\"\n", escape_toml_str(&src.url)));
+            if let Some(ref fb) = src.fallback_url {
+                out.push_str(&format!("fallback_url = \"{}\"\n", escape_toml_str(fb)));
+            }
+            out.push_str(&format!("enabled = {}\n", src.enabled));
+        }
+        atomic_write(&path, out.as_bytes())?;
+    }
     Ok(path)
 }
 
@@ -453,6 +511,102 @@ pub fn mark_splash_shown(data_dir: &Path) -> Result<PathBuf, FetchError> {
     let mut state = SyncState::load_or_default(data_dir);
     state.splash_shown = true;
     state.save(data_dir)
+}
+
+/// Reads `(theme, glass_opacity)` from `<data_dir>/config.toml` so `SyncCard`
+/// matches the user's active Daimon skin and glass opacity.
+pub fn read_theme_and_opacity(data_dir: &Path) -> (String, u8) {
+    let path = data_dir.join(CONFIG_FILE_NAME);
+    let Ok(content) = fs::read_to_string(&path) else {
+        return ("crimson_obsidian".to_owned(), 82);
+    };
+    let mut theme = "crimson_obsidian".to_owned();
+    let mut opacity = 82u8;
+    for raw_line in content.lines() {
+        let line = strip_comment(raw_line).trim();
+        if line.is_empty() || line.starts_with('[') {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        match raw_key.trim() {
+            "theme" => {
+                let v = unquote(raw_val.trim()).trim();
+                if !v.is_empty() {
+                    theme = v.to_owned();
+                }
+            }
+            "glass_opacity" => {
+                if let Ok(v) = unquote(raw_val.trim()).trim().parse::<u8>() {
+                    opacity = v.clamp(50, 95);
+                }
+            }
+            _ => {}
+        }
+    }
+    (theme, opacity)
+}
+
+/// Loads cached remote dictionary texts referenced by `sync_state.toml` for all
+/// currently enabled sources without performing any network request.
+pub fn load_cached_enabled_sources(data_dir: &Path) -> Vec<String> {
+    let config = SyncSourcesConfig::load_or_default(data_dir);
+    let state = SyncState::load_or_default(data_dir);
+    let mut out = Vec::new();
+    for src in config.enabled_sources() {
+        if let Some(entry) = state.sources.get(&src.name) {
+            if let Some(ref rel) = entry.cached_file {
+                let path = data_dir.join(rel);
+                if let Ok(text) = fs::read_to_string(&path) {
+                    out.push(text);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Loads all user-imported dictionary files from `<data_dir>/custom_dicts/`
+/// (`.txt`, `.dict.yaml`, `.yaml`, `.csv`), skipping files larger than 32 MiB.
+pub fn load_custom_dicts(data_dir: &Path) -> Vec<String> {
+    let dir = data_dir.join(CUSTOM_DICTS_DIR_NAME);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            if !p.is_file() {
+                return false;
+            }
+            let lower = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            lower.ends_with(".txt")
+                || lower.ends_with(".dict.yaml")
+                || lower.ends_with(".yaml")
+                || lower.ends_with(".csv")
+        })
+        .collect();
+    paths.sort();
+
+    let mut texts = Vec::new();
+    for p in paths {
+        let Ok(meta) = fs::metadata(&p) else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > MAX_CUSTOM_DICT_BYTES {
+            continue;
+        }
+        if let Ok(raw) = fs::read(&p) {
+            texts.push(String::from_utf8_lossy(&raw).into_owned());
+        }
+    }
+    texts
 }
 
 /// Reads a local Rime dictionary text file directly without network activity.

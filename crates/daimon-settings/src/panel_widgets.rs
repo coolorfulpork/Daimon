@@ -14,10 +14,10 @@ use windows::core::{Interface, HSTRING};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
-    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_SIZE_F,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Brush, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1LinearGradientBrush,
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1LinearGradientBrush,
     ID2D1RenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
     D2D1_ARC_SIZE_SMALL, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
@@ -608,7 +608,160 @@ pub fn draw_glass_button(
     }
 }
 
-/// Real-time translucent blood-crimson glass memory vial (safe `ManuallyDrop` layer cleanup).
+/// Glossy crystal glass sheen overlay: angled diagonal specular ribbon,
+/// top crown gloss band, and subtle lower inner bounce rim clipped inside `r`.
+pub fn draw_glass_sheen(
+    factory: &ID2D1Factory1,
+    ctx: &ID2D1DeviceContext,
+    r: RectF,
+    radius: f32,
+    night: bool,
+    ga: f32,
+) {
+    if r.w < 16.0 || r.h < 16.0 || ga <= 0.01 {
+        return;
+    }
+    let rt: &ID2D1RenderTarget = ctx;
+    unsafe {
+        let Ok(clip_geom) = factory.CreateRoundedRectangleGeometry(&r.rounded(radius)) else {
+            return;
+        };
+        let mut lp = D2D1_LAYER_PARAMETERS {
+            contentBounds: r.to_d2d(),
+            geometricMask: ManuallyDrop::new(clip_geom.cast::<ID2D1Geometry>().ok()),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        };
+        if let Ok(layer) = ctx.CreateLayer(None) {
+            ID2D1RenderTarget::PushLayer(ctx, &lp, &layer);
+
+            // 1. Top crown gloss band (22% height)
+            let top_h = (r.h * 0.24).clamp(14.0, 92.0);
+            if let Some(tg) = make_vgrad(
+                ctx,
+                r.y,
+                r.y + top_h,
+                D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 0.99,
+                    b: 1.0,
+                    a: (if night { 0.095 } else { 0.34 }) * ga,
+                },
+                D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 },
+            ) {
+                ctx.FillRectangle(
+                    &windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                        left: r.x,
+                        top: r.y,
+                        right: r.x + r.w,
+                        bottom: r.y + top_h,
+                    },
+                    &tg,
+                );
+            }
+
+            // 2. Angled crystal diagonal specular band
+            let stops = if night {
+                [
+                    D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
+                    D2D1_GRADIENT_STOP { position: 0.22, color: D2D1_COLOR_F { r: 1.0, g: 0.98, b: 1.0, a: 0.085 * ga } },
+                    D2D1_GRADIENT_STOP { position: 0.36, color: D2D1_COLOR_F { r: 1.0, g: 0.98, b: 1.0, a: 0.015 * ga } },
+                    D2D1_GRADIENT_STOP { position: 0.62, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
+                    D2D1_GRADIENT_STOP { position: 0.78, color: D2D1_COLOR_F { r: 0.96, g: 0.98, b: 1.0, a: 0.042 * ga } },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
+                ]
+            } else {
+                [
+                    D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
+                    D2D1_GRADIENT_STOP { position: 0.24, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.28 * ga } },
+                    D2D1_GRADIENT_STOP { position: 0.38, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.06 * ga } },
+                    D2D1_GRADIENT_STOP { position: 0.62, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
+                    D2D1_GRADIENT_STOP { position: 0.78, color: D2D1_COLOR_F { r: 1.0, g: 0.98, b: 0.95, a: 0.14 * ga } },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
+                ]
+            };
+            if let Ok(col) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F { x: r.x, y: r.y },
+                    endPoint: D2D_POINT_2F { x: r.x + r.w * 0.85, y: r.y + r.h },
+                };
+                if let Ok(grad) = ctx.CreateLinearGradientBrush(&props, None, &col) {
+                    ctx.FillRectangle(&r.to_d2d(), &grad);
+                }
+            }
+
+            // 3. Lower subtle inner bounce highlight
+            if let Ok(bb) = ctx.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 0.94,
+                    b: 0.97,
+                    a: (if night { 0.085 } else { 0.36 }) * ga,
+                },
+                None,
+            ) {
+                ctx.DrawLine(
+                    D2D_POINT_2F { x: r.x + radius, y: r.y + r.h - 1.2 },
+                    D2D_POINT_2F { x: r.x + r.w - radius, y: r.y + r.h - 1.2 },
+                    &bb,
+                    1.0,
+                    None,
+                );
+            }
+
+            ctx.PopLayer();
+        }
+        ManuallyDrop::drop(&mut lp.geometricMask);
+        ManuallyDrop::drop(&mut lp.opacityBrush);
+    }
+}
+
+/// Crisp vector 4-point concave sparkle star (zero font glyph dependency).
+pub fn fill_sparkle_star4(
+    factory: &ID2D1Factory1,
+    ctx: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    r_outer: f32,
+    r_inner: f32,
+    col: D2D1_COLOR_F,
+) {
+    if r_outer <= 0.4 || col.a <= 0.002 {
+        return;
+    }
+    let diag = r_inner * std::f32::consts::FRAC_1_SQRT_2;
+    let pts = [
+        D2D_POINT_2F { x: cx, y: cy - r_outer },
+        D2D_POINT_2F { x: cx + diag, y: cy - diag },
+        D2D_POINT_2F { x: cx + r_outer, y: cy },
+        D2D_POINT_2F { x: cx + diag, y: cy + diag },
+        D2D_POINT_2F { x: cx, y: cy + r_outer },
+        D2D_POINT_2F { x: cx - diag, y: cy + diag },
+        D2D_POINT_2F { x: cx - r_outer, y: cy },
+        D2D_POINT_2F { x: cx - diag, y: cy - diag },
+    ];
+    unsafe {
+        if let (Ok(geom), Ok(br)) = (
+            factory.CreatePathGeometry(),
+            ctx.CreateSolidColorBrush(&col, None),
+        ) {
+            if let Ok(sink) = geom.Open() {
+                sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLines(&pts[1..]);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                let _ = sink.Close();
+                ctx.FillGeometry(&geom, &br, None);
+            }
+        }
+    }
+}
+
+/// 3D faceted crystal glass jar with dark obsidian diamond-cut stopper, narrow
+/// neck, crystal-clear volumetric ruby liquid, internal geometric facets, and
+/// prismatic rainbow dispersion edge glints.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_crimson_glass_vial(
     factory: &ID2D1Factory1,
@@ -621,261 +774,292 @@ pub fn draw_crimson_glass_vial(
     ga: f32,
 ) {
     let rt: &ID2D1RenderTarget = ctx;
-    let body = RectF::new(r.x + 6.0, r.y + r.h * 0.08, r.w - 12.0, r.h * 0.89);
-    let neck_w = (r.w * 0.34).max(20.0);
-    let neck = RectF::new(r.x + (r.w - neck_w) * 0.5, r.y + 1.0, neck_w, r.h * 0.085);
-    let body_rad = (body.w * 0.28).min(38.0);
+    let pt = |nx: f32, ny: f32| D2D_POINT_2F {
+        x: r.x + r.w * nx,
+        y: r.y + r.h * ny,
+    };
+    let fill_poly = |pts: &[D2D_POINT_2F], col: D2D1_COLOR_F| unsafe {
+        if pts.len() < 3 || col.a <= 0.002 {
+            return;
+        }
+        if let (Ok(geom), Ok(br)) = (factory.CreatePathGeometry(), ctx.CreateSolidColorBrush(&col, None)) {
+            if let Ok(sink) = geom.Open() {
+                sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLines(&pts[1..]);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                let _ = sink.Close();
+                ctx.FillGeometry(&geom, &br, None);
+            }
+        }
+    };
+    let draw_line_c = |a: D2D_POINT_2F, b: D2D_POINT_2F, col: D2D1_COLOR_F, w: f32| unsafe {
+        if let Ok(br) = ctx.CreateSolidColorBrush(&col, None) {
+            ctx.DrawLine(a, b, &br, w, None);
+        }
+    };
+    let draw_prism_line = |a: D2D_POINT_2F, b: D2D_POINT_2F, w: f32, alpha: f32| unsafe {
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 0.65, g: 0.94, b: 1.00, a: 0.85 * alpha } },
+            D2D1_GRADIENT_STOP { position: 0.35, color: D2D1_COLOR_F { r: 1.00, g: 1.00, b: 1.00, a: 0.95 * alpha } },
+            D2D1_GRADIENT_STOP { position: 0.68, color: D2D1_COLOR_F { r: 1.00, g: 0.84, b: 0.56, a: 0.85 * alpha } },
+            D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 0.96, g: 0.58, b: 0.98, a: 0.80 * alpha } },
+        ];
+        if let Ok(col) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: a, endPoint: b };
+            if let Ok(br) = ctx.CreateLinearGradientBrush(&props, None, &col) {
+                ctx.DrawLine(a, b, &br, w, None);
+            }
+        }
+    };
+
+    // Faceted wide-body, narrow-neck silhouette vertices (normalized to `r`)
+    let body_outer = [
+        pt(0.32, 0.255),
+        pt(0.68, 0.255),
+        pt(0.68, 0.330),
+        pt(0.90, 0.435),
+        pt(0.92, 0.805),
+        pt(0.75, 0.960),
+        pt(0.25, 0.960),
+        pt(0.08, 0.805),
+        pt(0.10, 0.435),
+        pt(0.32, 0.330),
+    ];
+    let body_inner = [
+        pt(0.135, 0.455),
+        pt(0.33, 0.360),
+        pt(0.67, 0.360),
+        pt(0.865, 0.455),
+        pt(0.885, 0.790),
+        pt(0.735, 0.935),
+        pt(0.265, 0.935),
+        pt(0.115, 0.790),
+    ];
 
     unsafe {
-        let aura_c = D2D_POINT_2F {
-            x: body.x + body.w * 0.5,
-            y: body.y + body.h * 0.65,
-        };
+        // 1. Soft crimson ambient glow behind jar base
+        let aura_c = pt(0.50, 0.70);
         let aura_stops = [
             D2D1_GRADIENT_STOP {
                 position: 0.0,
                 color: D2D1_COLOR_F {
-                    r: 0.91,
-                    g: 0.12,
+                    r: 0.94,
+                    g: 0.14,
                     b: 0.28,
-                    a: if online { 0.34 * ga } else { 0.10 * ga },
+                    a: if online { 0.38 * ga } else { 0.10 * ga },
                 },
             },
             D2D1_GRADIENT_STOP {
                 position: 1.0,
-                color: D2D1_COLOR_F {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.0,
-                },
+                color: D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
             },
         ];
-        if let Some(a) = emblem::make_radial_aura(rt, aura_c, body.w * 0.72, &aura_stops) {
+        if let Some(a) = emblem::make_radial_aura(rt, aura_c, r.w * 0.62, &aura_stops) {
             ctx.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: aura_c,
-                    radiusX: body.w * 0.72,
-                    radiusY: body.h * 0.42,
+                    radiusX: r.w * 0.60,
+                    radiusY: r.h * 0.36,
                 },
                 &a,
             );
         }
 
-        fill_round_rect(
-            ctx,
-            body,
-            body_rad,
-            D2D1_COLOR_F {
-                r: 1.0,
-                g: 0.91,
-                b: 0.94,
-                a: 0.08 * ga,
-            },
-        );
-        fill_round_rect(
-            ctx,
-            neck,
-            6.0,
-            D2D1_COLOR_F {
-                r: 1.0,
-                g: 0.91,
-                b: 0.94,
-                a: 0.08 * ga,
-            },
-        );
+        // 2. Translucent glass vessel back tint
+        fill_poly(&body_outer, D2D1_COLOR_F { r: 0.80, g: 0.86, b: 0.94, a: (if th.night { 0.075 } else { 0.20 }) * ga });
+        // Subtle back-wall crystal facets (behind liquid)
+        let back_col = D2D1_COLOR_F { r: 0.90, g: 0.94, b: 1.0, a: 0.14 * ga };
+        draw_line_c(pt(0.10, 0.435), pt(0.50, 0.50), back_col, 0.75);
+        draw_line_c(pt(0.90, 0.435), pt(0.50, 0.50), back_col, 0.75);
+        draw_line_c(pt(0.50, 0.36), pt(0.50, 0.93), back_col, 0.7);
+        draw_line_c(pt(0.25, 0.96), pt(0.50, 0.82), back_col, 0.75);
+        draw_line_c(pt(0.75, 0.96), pt(0.50, 0.82), back_col, 0.75);
 
-        if let Ok(clip_geom) = factory.CreateRoundedRectangleGeometry(&body.rounded(body_rad)) {
-            let mut layer_params = D2D1_LAYER_PARAMETERS {
-                contentBounds: body.to_d2d(),
-                geometricMask: ManuallyDrop::new(clip_geom.cast::<ID2D1Geometry>().ok()),
+        // 3. Clipped crystal-clear volumetric ruby liquid inside faceted cavity
+        let inner_geom = factory.CreatePathGeometry().ok().and_then(|g| {
+            let sink = g.Open().ok()?;
+            sink.BeginFigure(body_inner[0], D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLines(&body_inner[1..]);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            Some(g)
+        });
+        if let (Some(clip_g), Ok(layer)) = (inner_geom, ctx.CreateLayer(None)) {
+            let mut lp = D2D1_LAYER_PARAMETERS {
+                contentBounds: r.to_d2d(),
+                geometricMask: ManuallyDrop::new(clip_g.cast::<ID2D1Geometry>().ok()),
                 maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                 maskTransform: Matrix3x2::identity(),
                 opacity: 1.0,
                 opacityBrush: ManuallyDrop::new(None),
                 layerOptions: D2D1_LAYER_OPTIONS_NONE,
             };
-            if let Ok(layer) = ctx.CreateLayer(None) {
-                ID2D1RenderTarget::PushLayer(ctx, &layer_params, &layer);
-                let liq_top = body.y + body.h * (1.0 - fill_ratio);
-                let steps = 22usize;
-                let mut pts: Vec<D2D_POINT_2F> = Vec::with_capacity(steps + 1);
-                for i in 0..=steps {
-                    let t = i as f32 / steps as f32;
-                    let x = body.x + t * body.w;
-                    let w1 = (t * PI * 2.0 + phase * 2.1).sin() * 3.8;
-                    let w2 = (t * PI * 3.5 - phase * 1.4).sin() * 1.6;
-                    pts.push(D2D_POINT_2F {
-                        x,
-                        y: liq_top + w1 + w2,
-                    });
-                }
-                if let (Ok(geom), Ok(br_men)) = (
-                    factory.CreatePathGeometry(),
-                    ctx.CreateSolidColorBrush(
-                        &D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 0.53,
-                            b: 0.64,
-                            a: 0.85 * ga,
-                        },
-                        None,
-                    ),
-                ) {
-                    if let Ok(sink) = geom.Open() {
-                        sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
-                        sink.AddLines(&pts[1..]);
-                        sink.AddLine(D2D_POINT_2F {
-                            x: body.x + body.w,
-                            y: body.y + body.h + 4.0,
-                        });
-                        sink.AddLine(D2D_POINT_2F {
-                            x: body.x,
-                            y: body.y + body.h + 4.0,
-                        });
-                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                        let _ = sink.Close();
-                        if let Some(lg) = make_vgrad(
-                            ctx,
-                            liq_top,
-                            body.y + body.h,
-                            D2D1_COLOR_F {
-                                r: 0.96,
-                                g: 0.22,
-                                b: 0.38,
-                                a: 0.86 * ga,
-                            },
-                            D2D1_COLOR_F {
-                                r: 0.47,
-                                g: 0.04,
-                                b: 0.13,
-                                a: 0.94 * ga,
-                            },
-                        ) {
-                            if let Ok(br_i) = lg.cast::<ID2D1Brush>() {
-                                ctx.FillGeometry(&geom, &br_i, None);
-                            }
-                        }
-                    }
-                    for pair in pts.windows(2) {
-                        ctx.DrawLine(pair[0], pair[1], &br_men, 1.6, None);
-                    }
-                }
-                if online {
-                    if let Ok(br_bub) = ctx.CreateSolidColorBrush(
-                        &D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 0.80,
-                            b: 0.85,
-                            a: 0.56 * ga,
-                        },
-                        None,
-                    ) {
-                        for b in 0..5 {
-                            let bf = b as f32;
-                            let prog =
-                                ((phase * (0.28 + bf * 0.05) + bf * 0.21) % 1.0).clamp(0.0, 1.0);
-                            let bx = body.x
-                                + body.w * (0.20 + bf * 0.15)
-                                + (phase * 1.8 + bf).sin() * 3.0;
-                            let by = body.y + body.h
-                                - 8.0
-                                - prog * (body.h * fill_ratio - 12.0).max(6.0);
-                            let br_r = 1.6 + (b % 3) as f32 * 0.8;
-                            ctx.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: D2D_POINT_2F { x: bx, y: by },
-                                    radiusX: br_r,
-                                    radiusY: br_r,
-                                },
-                                &br_bub,
-                            );
-                        }
-                    }
-                }
-                ctx.PopLayer();
+            ID2D1RenderTarget::PushLayer(ctx, &lp, &layer);
+
+            let clamped = if online { fill_ratio.clamp(0.18, 0.92) } else { 0.12 };
+            let liq_top_y = r.y + r.h * (0.93 - clamped * 0.52);
+            let slosh = if online { (phase * 1.9).sin() * 1.8 } else { 0.0 };
+            let liq_rect = D2D_RECT_F {
+                left: r.x + r.w * 0.08,
+                top: liq_top_y + slosh,
+                right: r.x + r.w * 0.92,
+                bottom: r.y + r.h * 0.96,
+            };
+            if let Some(lg) = make_vgrad(
+                ctx,
+                liq_rect.top,
+                liq_rect.bottom,
+                D2D1_COLOR_F { r: 0.90, g: 0.16, b: 0.25, a: 0.78 * ga },
+                D2D1_COLOR_F { r: 0.42, g: 0.04, b: 0.10, a: 0.94 * ga },
+            ) {
+                ctx.FillRectangle(&liq_rect, &lg);
             }
-            ManuallyDrop::drop(&mut layer_params.geometricMask);
-            ManuallyDrop::drop(&mut layer_params.opacityBrush);
+
+            // Inner glowing ruby refraction core
+            let core_c = D2D_POINT_2F {
+                x: r.x + r.w * 0.50,
+                y: (liq_rect.top + liq_rect.bottom) * 0.54,
+            };
+            let core_stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 1.00, g: 0.28, b: 0.36, a: 0.62 * ga } },
+                D2D1_GRADIENT_STOP { position: 0.65, color: D2D1_COLOR_F { r: 0.78, g: 0.08, b: 0.16, a: 0.24 * ga } },
+                D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 0.30, g: 0.02, b: 0.06, a: 0.0 } },
+            ];
+            if let Some(cg) = emblem::make_radial_aura(rt, core_c, r.w * 0.38, &core_stops) {
+                ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: core_c,
+                        radiusX: r.w * 0.38,
+                        radiusY: (liq_rect.bottom - liq_rect.top).max(12.0) * 0.58,
+                    },
+                    &cg,
+                );
+            }
+
+            // Subtle faceted internal liquid refraction triangles
+            fill_poly(
+                &[pt(0.50, 0.52), pt(0.24, 0.70), pt(0.45, 0.90)],
+                D2D1_COLOR_F { r: 1.0, g: 0.35, b: 0.44, a: 0.11 * ga },
+            );
+            fill_poly(
+                &[pt(0.50, 0.52), pt(0.76, 0.70), pt(0.55, 0.90)],
+                D2D1_COLOR_F { r: 0.18, g: 0.01, b: 0.04, a: 0.16 * ga },
+            );
+
+            // 3D perspective liquid surface ellipse + crisp glowing meniscus rim
+            let men_c = D2D_POINT_2F { x: r.x + r.w * 0.50, y: liq_top_y + slosh };
+            let men_e = D2D1_ELLIPSE {
+                point: men_c,
+                radiusX: r.w * 0.41,
+                radiusY: r.h * 0.044,
+            };
+            if let Ok(mb) = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.00, g: 0.32, b: 0.40, a: 0.86 * ga }, None) {
+                ctx.FillEllipse(&men_e, &mb);
+            }
+            if let Ok(mr) = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.00, g: 0.74, b: 0.80, a: 0.92 * ga }, None) {
+                ctx.DrawEllipse(&men_e, &mr, 1.05, None);
+            }
+
+            // Rising translucent micro-bubbles when online
+            if online {
+                if let Ok(bb) = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 0.88, b: 0.92, a: 0.62 * ga }, None) {
+                    let span = (liq_rect.bottom - liq_rect.top - 10.0).max(8.0);
+                    for i in 0..5 {
+                        let fi = i as f32;
+                        let prog = ((phase * (0.24 + fi * 0.05) + fi * 0.19) % 1.0).clamp(0.0, 1.0);
+                        let bx = r.x + r.w * (0.26 + fi * 0.12) + (phase * 1.6 + fi).sin() * 2.2;
+                        let by = liq_rect.bottom - 6.0 - prog * span;
+                        let br_r = 1.1 + (i % 3) as f32 * 0.55;
+                        ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: bx, y: by }, radiusX: br_r, radiusY: br_r }, &bb);
+                    }
+                }
+            }
+
+            ctx.PopLayer();
+            ManuallyDrop::drop(&mut lp.geometricMask);
+            ManuallyDrop::drop(&mut lp.opacityBrush);
         }
 
-        if let Ok(br_spec) = ctx.CreateSolidColorBrush(
-            &D2D1_COLOR_F {
-                r: 1.0,
-                g: 0.97,
-                b: 0.99,
-                a: 0.44 * ga,
-            },
-            None,
-        ) {
-            ctx.DrawLine(
-                D2D_POINT_2F {
-                    x: body.x + 11.0,
-                    y: body.y + body.h * 0.14,
-                },
-                D2D_POINT_2F {
-                    x: body.x + 11.0,
-                    y: body.y + body.h * 0.84,
-                },
-                &br_spec,
-                2.6,
-                None,
-            );
-            ctx.DrawLine(
-                D2D_POINT_2F {
-                    x: body.x + body.w - 10.0,
-                    y: body.y + body.h * 0.22,
-                },
-                D2D_POINT_2F {
-                    x: body.x + body.w - 10.0,
-                    y: body.y + body.h * 0.48,
-                },
-                &br_spec,
-                1.3,
-                None,
-            );
+        // 4. Front-wall crystal facet planes (subtle glossy highlights & refractions)
+        fill_poly(&[pt(0.10, 0.435), pt(0.32, 0.330), pt(0.50, 0.455), pt(0.24, 0.560)], D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.095 * ga });
+        fill_poly(&[pt(0.90, 0.435), pt(0.68, 0.330), pt(0.50, 0.455), pt(0.76, 0.560)], D2D1_COLOR_F { r: 0.85, g: 0.90, b: 1.0, a: 0.055 * ga });
+        fill_poly(&[pt(0.08, 0.805), pt(0.24, 0.560), pt(0.50, 0.720), pt(0.25, 0.960)], D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.045 * ga });
+        fill_poly(&[pt(0.25, 0.960), pt(0.50, 0.895), pt(0.75, 0.960)], D2D1_COLOR_F { r: 1.0, g: 0.96, b: 0.98, a: 0.16 * ga });
+
+        // 5. Front diamond/triangle crystal lattice ridges
+        let edge_col = D2D1_COLOR_F { r: 0.92, g: 0.96, b: 1.0, a: (if th.night { 0.46 } else { 0.62 }) * ga };
+        let soft_edge = D2D1_COLOR_F { r: 0.88, g: 0.94, b: 1.0, a: (if th.night { 0.30 } else { 0.44 }) * ga };
+        let lattice: &[(f32, f32, f32, f32)] = &[
+            (0.32, 0.330, 0.50, 0.455), (0.68, 0.330, 0.50, 0.455),
+            (0.10, 0.435, 0.50, 0.455), (0.90, 0.435, 0.50, 0.455),
+            (0.10, 0.435, 0.24, 0.560), (0.90, 0.435, 0.76, 0.560),
+            (0.50, 0.455, 0.24, 0.560), (0.50, 0.455, 0.76, 0.560),
+            (0.24, 0.560, 0.76, 0.560),
+            (0.08, 0.805, 0.24, 0.560), (0.92, 0.805, 0.76, 0.560),
+            (0.24, 0.560, 0.50, 0.720), (0.76, 0.560, 0.50, 0.720),
+            (0.08, 0.805, 0.50, 0.720), (0.92, 0.805, 0.50, 0.720),
+            (0.25, 0.960, 0.50, 0.720), (0.75, 0.960, 0.50, 0.720),
+            (0.25, 0.960, 0.24, 0.560), (0.75, 0.960, 0.76, 0.560),
+            (0.25, 0.960, 0.50, 0.895), (0.75, 0.960, 0.50, 0.895),
+            (0.32, 0.295, 0.68, 0.295), (0.32, 0.330, 0.68, 0.330),
+        ];
+        for &(x0, y0, x1, y1) in lattice {
+            draw_line_c(pt(x0, y0), pt(x1, y1), soft_edge, 0.85);
         }
-        // 35 MB gold reference tick
-        let mark_y = body.y + body.h * (1.0 - 35.0 / 50.0);
-        if let Ok(br_mark) = ctx.CreateSolidColorBrush(&fade(th.gold, ga), None) {
+
+        // Prismatic rainbow dispersion glints on 4 key front facet edges
+        draw_prism_line(pt(0.24, 0.560), pt(0.50, 0.455), 1.35, ga);
+        draw_prism_line(pt(0.10, 0.435), pt(0.24, 0.560), 1.25, ga * 0.9);
+        draw_prism_line(pt(0.76, 0.560), pt(0.90, 0.435), 1.25, ga * 0.85);
+        draw_prism_line(pt(0.50, 0.720), pt(0.76, 0.560), 1.20, ga * 0.75);
+
+        // Crisp outer crystal silhouette stroke
+        for w in body_outer.windows(2) {
+            draw_line_c(w[0], w[1], edge_col, 1.3);
+        }
+        draw_line_c(body_outer[body_outer.len() - 1], body_outer[0], edge_col, 1.3);
+
+        // 6. Beveled narrow bottle neck collar lip
+        fill_poly(&[pt(0.27, 0.228), pt(0.73, 0.228), pt(0.70, 0.262), pt(0.30, 0.262)], D2D1_COLOR_F { r: 0.34, g: 0.38, b: 0.44, a: 0.88 * ga });
+        draw_line_c(pt(0.27, 0.228), pt(0.73, 0.228), D2D1_COLOR_F { r: 0.90, g: 0.94, b: 1.0, a: 0.78 * ga }, 1.1);
+        draw_line_c(pt(0.30, 0.262), pt(0.70, 0.262), D2D1_COLOR_F { r: 0.16, g: 0.18, b: 0.24, a: 0.90 * ga }, 1.0);
+
+        // 7. Wide dark-obsidian diamond-cut faceted crystal stopper
+        let stop_outline = [
+            pt(0.30, 0.035), pt(0.70, 0.035), pt(0.84, 0.115),
+            pt(0.70, 0.205), pt(0.30, 0.205), pt(0.16, 0.115),
+        ];
+        fill_poly(&stop_outline, D2D1_COLOR_F { r: 0.14, g: 0.16, b: 0.21, a: 0.97 * ga });
+        // Faceted crown highlights (mimicking cut obsidian jewel)
+        fill_poly(&[pt(0.30, 0.035), pt(0.50, 0.035), pt(0.41, 0.115), pt(0.16, 0.115)], D2D1_COLOR_F { r: 0.56, g: 0.62, b: 0.72, a: 0.62 * ga });
+        fill_poly(&[pt(0.50, 0.035), pt(0.70, 0.035), pt(0.59, 0.115), pt(0.41, 0.115)], D2D1_COLOR_F { r: 0.34, g: 0.38, b: 0.46, a: 0.68 * ga });
+        fill_poly(&[pt(0.70, 0.035), pt(0.84, 0.115), pt(0.59, 0.115)], D2D1_COLOR_F { r: 0.18, g: 0.21, b: 0.27, a: 0.75 * ga });
+        fill_poly(&[pt(0.16, 0.115), pt(0.41, 0.115), pt(0.30, 0.205)], D2D1_COLOR_F { r: 0.24, g: 0.27, b: 0.34, a: 0.80 * ga });
+        fill_poly(&[pt(0.41, 0.115), pt(0.59, 0.115), pt(0.50, 0.205)], D2D1_COLOR_F { r: 0.08, g: 0.10, b: 0.14, a: 0.88 * ga });
+        fill_poly(&[pt(0.59, 0.115), pt(0.84, 0.115), pt(0.70, 0.205)], D2D1_COLOR_F { r: 0.28, g: 0.32, b: 0.40, a: 0.76 * ga });
+        // Stopper facet strokes
+        let stop_hi = D2D1_COLOR_F { r: 0.78, g: 0.84, b: 0.94, a: 0.60 * ga };
+        for w in stop_outline.windows(2) {
+            draw_line_c(w[0], w[1], stop_hi, 1.0);
+        }
+        draw_line_c(stop_outline[stop_outline.len() - 1], stop_outline[0], stop_hi, 1.0);
+        draw_line_c(pt(0.16, 0.115), pt(0.84, 0.115), D2D1_COLOR_F { r: 0.90, g: 0.94, b: 1.0, a: 0.42 * ga }, 0.8);
+        draw_line_c(pt(0.30, 0.035), pt(0.41, 0.115), stop_hi, 0.7);
+        draw_line_c(pt(0.70, 0.035), pt(0.59, 0.115), stop_hi, 0.7);
+        draw_line_c(pt(0.41, 0.115), pt(0.50, 0.205), stop_hi, 0.7);
+        draw_line_c(pt(0.59, 0.115), pt(0.50, 0.205), stop_hi, 0.7);
+
+        // 8. Clean 35 MB gold reference tick neatly beside the crystal body
+        let mark_y = r.y + r.h * (0.93 - (35.0 / 50.0) * 0.52);
+        if let Ok(br_mark) = ctx.CreateSolidColorBrush(&fade(th.gold, ga * 0.88), None) {
             ctx.DrawLine(
-                D2D_POINT_2F {
-                    x: body.x + body.w - 14.0,
-                    y: mark_y,
-                },
-                D2D_POINT_2F {
-                    x: body.x + body.w + 7.0,
-                    y: mark_y,
-                },
+                D2D_POINT_2F { x: r.x + r.w * 0.90, y: mark_y },
+                D2D_POINT_2F { x: r.x + r.w * 1.02, y: mark_y },
                 &br_mark,
-                1.2,
+                1.25,
                 None,
             );
         }
-        stroke_round_rect(
-            ctx,
-            body,
-            body_rad,
-            D2D1_COLOR_F {
-                r: 1.0,
-                g: 0.91,
-                b: 0.94,
-                a: 0.50 * ga,
-            },
-            1.3,
-        );
-        stroke_round_rect(
-            ctx,
-            neck,
-            6.0,
-            D2D1_COLOR_F {
-                r: 1.0,
-                g: 0.91,
-                b: 0.94,
-                a: 0.50 * ga,
-            },
-            1.1,
-        );
     }
 }
 
@@ -1006,12 +1190,22 @@ pub fn draw_candidate_preview(
                 if i == 0 { idx_fg } else { txt_fg },
             );
             if *is_star {
-                draw_text_centered(
+                fill_sparkle_star4(
+                    factory,
                     ctx,
-                    dwrite,
-                    fmt_micro,
-                    "✦",
-                    RectF::new(row_r.x + row_r.w - 20.0, row_r.y + 2.0, 16.0, 16.0),
+                    row_r.x + row_r.w - 12.0,
+                    row_r.y + row_r.h * 0.5,
+                    4.6,
+                    1.5,
+                    badge_fg,
+                );
+                fill_sparkle_star4(
+                    factory,
+                    ctx,
+                    row_r.x + row_r.w - 6.6,
+                    row_r.y + row_r.h * 0.5 - 4.2,
+                    2.1,
+                    0.7,
                     badge_fg,
                 );
             }
@@ -1043,16 +1237,21 @@ pub fn draw_candidate_preview(
             txt_fg,
         );
         let x3 = x2 + if compact { 36.0 } else { 70.0 };
+        let txt3 = if compact { "3.刃" } else { "3.双生之刃" };
         draw_text(
             ctx,
             dwrite,
             c_fmt,
-            if compact { "3.刃 ✦" } else { "3.双生之刃 ✦" },
+            txt3,
             (x3, ty),
-            (pv.x + pv.w - 6.0 - x3).max(18.0),
+            (pv.x + pv.w - 22.0 - x3).max(18.0),
             16.0,
             if compact { txt_fg } else { badge_fg },
         );
+        let sx = (x3 + if compact { 24.0 } else { 62.0 }).min(pv.x + pv.w - 14.0);
+        let sy = ty + if compact { 7.0 } else { 8.0 };
+        fill_sparkle_star4(factory, ctx, sx, sy, if compact { 3.8 } else { 4.8 }, if compact { 1.2 } else { 1.5 }, badge_fg);
+        fill_sparkle_star4(factory, ctx, sx + 5.0, sy - 4.2, if compact { 1.8 } else { 2.2 }, 0.65, badge_fg);
     }
 }
 

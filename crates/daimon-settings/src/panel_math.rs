@@ -10,8 +10,6 @@ pub const DESIGN_HEIGHT: f32 = 700.0;
 pub const DEFAULT_BLUR_RADIUS: f32 = 54.0;
 
 pub const SECTION_COUNT: usize = 7;
-pub const THEME_BTN_IDX: usize = SECTION_COUNT;
-pub const RAIL_SIDE_BTN_IDX: usize = SECTION_COUNT + 1;
 pub const RAIL_BTN_COUNT: usize = SECTION_COUNT + 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -397,6 +397,44 @@ fn fill_diamond(
     }
 }
 
+/// Draws a crisp concave 4-point sparkle star without relying on font glyph fallback.
+fn fill_sparkle_star4(
+    factory: &ID2D1Factory,
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    r_outer: f32,
+    r_inner: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    if r_outer <= 0.4 {
+        return;
+    }
+    let diag = r_inner * std::f32::consts::FRAC_1_SQRT_2;
+    let pts = [
+        D2D_POINT_2F { x: cx, y: cy - r_outer },
+        D2D_POINT_2F { x: cx + diag, y: cy - diag },
+        D2D_POINT_2F { x: cx + r_outer, y: cy },
+        D2D_POINT_2F { x: cx + diag, y: cy + diag },
+        D2D_POINT_2F { x: cx, y: cy + r_outer },
+        D2D_POINT_2F { x: cx - diag, y: cy + diag },
+        D2D_POINT_2F { x: cx - r_outer, y: cy },
+        D2D_POINT_2F { x: cx - diag, y: cy - diag },
+    ];
+    let Ok(br) = windows::core::Interface::cast::<ID2D1Brush>(brush) else {
+        return;
+    };
+    unsafe {
+        let Ok(geom) = factory.CreatePathGeometry() else { return; };
+        let Ok(sink) = geom.Open() else { return; };
+        sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLines(&pts[1..]);
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        let _ = sink.Close();
+        rt.FillGeometry(&geom, &br, None);
+    }
+}
+
 fn draw_corner_ticks(
     rt: &ID2D1HwndRenderTarget,
     rect: D2D_RECT_F,
@@ -2011,17 +2049,17 @@ fn paint_window(
                     .as_ref()
                     .map(|(_, m)| m.widthIncludingTrailingWhitespace)
                     .unwrap_or(28.0);
-                let tag_label = match item.comment.as_deref() {
-                    Some("荐") => Some("✦"),
-                    Some("EN") => Some("EN"),
+                let tag_kind = match item.comment.as_deref() {
+                    Some("荐") => Some(0u8),
+                    Some("EN") => Some(1u8),
                     _ => None,
                 };
-                let tag_w = match tag_label {
-                    Some("✦") => 15.0,
-                    Some("EN") => 22.0,
+                let tag_w = match tag_kind {
+                    Some(0) => 16.0,
+                    Some(1) => 22.0,
                     _ => 0.0,
                 };
-                let item_w = ITEM_PAD_X * 2.0 + idx_w + 3.0 + cand_w + if tag_label.is_some() { tag_w + 4.0 } else { 0.0 };
+                let item_w = ITEM_PAD_X * 2.0 + idx_w + 3.0 + cand_w + if tag_kind.is_some() { tag_w + 4.0 } else { 0.0 };
 
                 let (ix, iy, ty) = if is_vertical {
                     let ry = row_top + i as f32 * (VERTICAL_ROW_HEIGHT + VERTICAL_ROW_GAP);
@@ -2051,36 +2089,71 @@ fn paint_window(
                     );
                 }
 
-                if let Some(tag) = tag_label {
+                if let Some(kind) = tag_kind {
                     let bx = if is_vertical {
                         dip_w - PAD_X - ITEM_PAD_X - tag_w
                     } else {
                         ix + idx_w + 3.0 + cand_w + 4.0
                     };
-                    let by = ty + 3.0;
-                    let bh = 15.0;
-                    let brr = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: bx,
-                            top: by,
-                            right: bx + tag_w,
-                            bottom: by + bh,
-                        },
-                        radiusX: 4.0,
-                        radiusY: 4.0,
-                    };
-                    rt.FillRoundedRectangle(&brr, &mode_bg_brush);
-                    rt.DrawRoundedRectangle(&brr, &mode_rim_brush, 0.7, None);
-                    if let Some((tl, tm)) = ws.resources.create_layout(tag, &ws.resources.mode_format, tag_w) {
-                        rt.DrawTextLayout(
-                            D2D_POINT_2F {
-                                x: bx + (tag_w - tm.widthIncludingTrailingWhitespace) * 0.5,
-                                y: by + (bh - tm.height) * 0.5 - 0.5,
-                            },
-                            &tl,
+                    if kind == 0 {
+                        // Crisp vector 4-point sparkle stars (zero tofu / missing-glyph squares).
+                        let scx = bx + 6.5;
+                        let scy = ty + 10.6;
+                        fill_sparkle_star4(
+                            &ws.resources.d2d_factory,
+                            &rt,
+                            scx,
+                            scy,
+                            5.6,
+                            1.8,
                             &aux_lbl_brush,
-                            D2D1_DRAW_TEXT_OPTIONS_NONE,
                         );
+                        if !is_game_mode {
+                            fill_sparkle_star4(
+                                &ws.resources.d2d_factory,
+                                &rt,
+                                scx,
+                                scy,
+                                2.4,
+                                0.85,
+                                &caret_core_brush,
+                            );
+                        }
+                        fill_sparkle_star4(
+                            &ws.resources.d2d_factory,
+                            &rt,
+                            bx + 12.8,
+                            ty + 5.8,
+                            2.6,
+                            0.9,
+                            &aux_lbl_brush,
+                        );
+                    } else {
+                        let by = ty + 3.0;
+                        let bh = 15.0;
+                        let brr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: bx,
+                                top: by,
+                                right: bx + tag_w,
+                                bottom: by + bh,
+                            },
+                            radiusX: 4.0,
+                            radiusY: 4.0,
+                        };
+                        rt.FillRoundedRectangle(&brr, &mode_bg_brush);
+                        rt.DrawRoundedRectangle(&brr, &mode_rim_brush, 0.7, None);
+                        if let Some((tl, tm)) = ws.resources.create_layout("EN", &ws.resources.mode_format, tag_w) {
+                            rt.DrawTextLayout(
+                                D2D_POINT_2F {
+                                    x: bx + (tag_w - tm.widthIncludingTrailingWhitespace) * 0.5,
+                                    y: by + (bh - tm.height) * 0.5 - 0.5,
+                                },
+                                &tl,
+                                &aux_lbl_brush,
+                                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            );
+                        }
                     }
                 }
 

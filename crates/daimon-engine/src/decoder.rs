@@ -22,10 +22,9 @@ const MAX_TOKENS_PER_POS: usize = 18;
 const MAX_ENTRIES_PER_EDGE: usize = 8;
 
 // Unified lattice negative log-cost constants (higher / less-negative is better).
-// Every emitted syllable carries a strictly negative base cost so the decoder never
-// splits a valid syllable into spurious shorter fragments.
-const SYLLABLE_BASE_COST: i32 = 700;
-const WORD_BOUNDARY_COST: i32 = 350;
+// Every word edge pays `-WORD_BOUNDARY_COST` once so true multi-char dictionary words
+// naturally beat fragmented single-char paths without squaring syllable costs.
+const WORD_BOUNDARY_COST: i32 = 960;
 const PENALTY_DIGRAPH_ABBREV: i32 = -30;
 const PENALTY_SINGLE_ABBREV: i32 = -50;
 const PENALTY_FUZZY: i32 = -220;
@@ -90,6 +89,14 @@ const NEXT_WORD_PRIORS: &[(&str, &[&str])] = &[
     ("测试", &["一下", "通过", "结果"]),
     ("翻译", &["成英文", "一下", "功能"]),
     ("词库", &["同步", "更新", "大小"]),
+    ("是", &["的", "不是", "什么"]),
+    ("打字", &["习惯", "速度", "体验"]),
+    ("习惯", &["了", "就好", "记录"]),
+    ("输入法", &["切换", "设置", "皮肤"]),
+    ("效果", &["不错", "怎么样", "更好"]),
+    ("设置", &["一下", "里面", "面板"]),
+    ("玻璃", &["效果", "质感", "罐"]),
+    ("动画", &["效果", "流畅", "重播"]),
 ];
 
 fn lookup_next_word_priors(word: &str) -> &'static [&'static str] {
@@ -532,6 +539,7 @@ impl LatticeDecoder {
             && !is_english_like
         {
             apply_slot_three_recommendation(
+                dict,
                 &mut candidates,
                 habits,
                 prev_word,
@@ -551,12 +559,47 @@ impl LatticeDecoder {
 }
 
 fn apply_slot_three_recommendation(
+    dict: &DictView<'_>,
     candidates: &mut Vec<DecodedCandidate>,
     habits: Option<&HabitStore>,
     prev_word: Option<&str>,
     now_secs: u64,
     input_len: usize,
 ) {
+    let top_text = candidates[0].text.clone();
+    let top_matched_len = candidates[0].matched_len;
+    let top_syllables = candidates[0].syllables.clone();
+    let top_compact_key = candidates[0].compact_key.clone();
+
+    let insert_rec = |candidates: &mut Vec<DecodedCandidate>,
+                      rec_text: String,
+                      syllables: String,
+                      compact_key: String| {
+        if candidates.iter().take(2).any(|c| c.text == rec_text) {
+            return false;
+        }
+        if habits.is_some_and(|h| h.is_suppressed(&compact_key, &rec_text)) {
+            return false;
+        }
+        if let Some(dup_idx) = candidates[2..].iter().position(|c| c.text == rec_text) {
+            candidates.remove(2 + dup_idx);
+        }
+        candidates.insert(
+            2,
+            DecodedCandidate {
+                text: rec_text,
+                matched_len: top_matched_len,
+                syllables,
+                compact_key,
+                score: candidates[1].score.saturating_sub(1),
+                comment: Some("荐".to_owned()),
+                has_abbrev: false,
+                is_typo: false,
+            },
+        );
+        true
+    };
+
     // Priority 1: context match from `prev_word` promoting an existing matching candidate in [2..].
     if let Some(prev) = prev_word.map(str::trim).filter(|s| !s.is_empty()) {
         let mut predicted: Vec<String> = habits
@@ -588,10 +631,7 @@ fn apply_slot_three_recommendation(
         }
     }
 
-    // Priority 2: continuation phrase extending top candidate `candidates[0].text`.
-    let top_text = candidates[0].text.clone();
-    let top_matched_len = candidates[0].matched_len;
-    let top_syllables = candidates[0].syllables.clone();
+    // Priority 2 & 3: user habit bigram suffix or curated everyday prior extending `candidates[0]`.
     let mut suffixes: Vec<String> = habits
         .map(|h| {
             h.predict_next_words(&top_text, now_secs, 3)
@@ -605,32 +645,53 @@ fn apply_slot_three_recommendation(
             suffixes.push((*prior).to_owned());
         }
     }
-
     for suf in suffixes {
         let rec_text = format!("{top_text}{suf}");
-        if candidates.iter().take(2).any(|c| c.text == rec_text) {
-            continue;
+        if insert_rec(
+            candidates,
+            rec_text,
+            top_syllables.clone(),
+            top_compact_key.clone(),
+        ) {
+            return;
         }
-        if habits.is_some_and(|h| h.is_suppressed("", &rec_text)) {
-            continue;
+    }
+
+    // Priority 4: `.ddict` O(log K) prefix associative lookup extending `candidates[0]`.
+    if !top_compact_key.is_empty() {
+        let top_char_len = top_text.chars().count();
+        let mut best_entry: Option<(String, String, String, i32)> = None;
+        for (_, entry) in dict.lookup_prefix(&top_compact_key, 24) {
+            if !entry.word.starts_with(&top_text) || entry.word.len() <= top_text.len() {
+                continue;
+            }
+            let cand_char_len = entry.word.chars().count();
+            if cand_char_len > top_char_len + 3 {
+                continue;
+            }
+            let entry_compact: String = entry.syllables.split_whitespace().collect();
+            if habits.is_some_and(|h| h.is_suppressed(&entry_compact, entry.word)) {
+                continue;
+            }
+            if candidates.iter().take(2).any(|c| c.text == entry.word) {
+                continue;
+            }
+            let replace = match best_entry {
+                Some((_, _, _, best_freq)) => entry.freq > best_freq,
+                None => true,
+            };
+            if replace {
+                best_entry = Some((
+                    entry.word.to_owned(),
+                    entry.syllables.to_owned(),
+                    entry_compact,
+                    entry.freq,
+                ));
+            }
         }
-        if let Some(dup_idx) = candidates[2..].iter().position(|c| c.text == rec_text) {
-            candidates.remove(2 + dup_idx);
+        if let Some((rec_word, rec_syls, rec_compact, _)) = best_entry {
+            let _ = insert_rec(candidates, rec_word, rec_syls, rec_compact);
         }
-        candidates.insert(
-            2,
-            DecodedCandidate {
-                text: rec_text,
-                matched_len: top_matched_len,
-                syllables: top_syllables,
-                compact_key: String::new(),
-                score: candidates[1].score.saturating_sub(1),
-                comment: Some("荐".to_owned()),
-                has_abbrev: false,
-                is_typo: false,
-            },
-        );
-        return;
     }
 }
 
@@ -746,7 +807,6 @@ fn run_single_lattice(
             if habits.is_some_and(|h| h.is_suppressed(&compact, entry.word)) {
                 return;
             }
-            let k = entry.syllables.split_whitespace().count().max(1) as i32;
             let freq_unit = normalize_freq_score(entry.freq);
             let habit_boost = habits
                 .map(|h| h.unigram_boost(&compact, entry.word, now_secs))
@@ -755,7 +815,7 @@ fn run_single_lattice(
                 .filter(|_| !prev.is_empty())
                 .map(|h| h.bigram_boost(prev, entry.word, now_secs))
                 .unwrap_or(0);
-            let score = (freq_unit - SYLLABLE_BASE_COST) * k - WORD_BOUNDARY_COST + habit_boost + bigram;
+            let score = freq_unit - WORD_BOUNDARY_COST + habit_boost + bigram;
             candidates.push(DecodedCandidate {
                 text: entry.word.to_owned(),
                 matched_len: n,
@@ -776,7 +836,6 @@ fn run_single_lattice(
                         if habits.is_some_and(|h| h.is_suppressed(&compact, entry.word)) {
                             return;
                         }
-                        let k = entry.syllables.split_whitespace().count().max(1) as i32;
                         let freq_unit = normalize_freq_score(entry.freq);
                         let habit_boost = habits
                             .map(|h| h.unigram_boost(&compact, entry.word, now_secs))
@@ -785,7 +844,7 @@ fn run_single_lattice(
                             .filter(|_| !prev.is_empty())
                             .map(|h| h.bigram_boost(prev, entry.word, now_secs))
                             .unwrap_or(0);
-                        let score = (freq_unit - SYLLABLE_BASE_COST) * k
+                        let score = freq_unit
                             - WORD_BOUNDARY_COST
                             + PENALTY_FUZZY
                             + habit_boost
@@ -841,13 +900,11 @@ fn run_single_lattice(
                     if habits.is_some_and(|h| h.is_suppressed(&compact, entry.word)) {
                         return;
                     }
-                    let k = entry.syllables.split_whitespace().count().max(1) as i32;
                     let freq_unit = normalize_freq_score(entry.freq);
                     let habit_boost = habits
                         .map(|h| h.unigram_boost(&compact, entry.word, now_secs))
                         .unwrap_or(0);
-                    let score =
-                        (freq_unit - SYLLABLE_BASE_COST) * k - WORD_BOUNDARY_COST + habit_boost;
+                    let score = freq_unit - WORD_BOUNDARY_COST + habit_boost;
                     candidates.push(DecodedCandidate {
                         text: entry.word.to_owned(),
                         matched_len: first_len,
@@ -1333,7 +1390,6 @@ fn emit_matching_words(
     now_secs: u64,
     best_for_span: &mut HashMap<(usize, String), WordEdge>,
 ) {
-    let k = chain.len();
     let all_full = chain.iter().all(|t| !t.is_abbrev);
     let has_abbrev = !all_full;
     let is_typo = chain.iter().any(|t| t.is_typo);
@@ -1350,10 +1406,7 @@ fn emit_matching_words(
             .unwrap_or(0);
 
         let freq_unit = normalize_freq_score(freq);
-        let edge_score = (freq_unit - SYLLABLE_BASE_COST) * (k as i32)
-            - WORD_BOUNDARY_COST
-            + token_penalty
-            + habit_boost;
+        let edge_score = freq_unit - WORD_BOUNDARY_COST + token_penalty + habit_boost;
 
         let key = (end, word.to_owned());
         let replace = match best_for_span.get(&key) {
@@ -1421,13 +1474,9 @@ fn normalize_freq_score(freq: i32) -> i32 {
     if freq <= 0 {
         return 0;
     }
-    if freq <= 1200 {
-        freq / 2
-    } else {
-        // Log-compress large Rime corpus weights (up to tens of millions) into 600..=1200 / 2.
-        let extra = ((freq as f64) / 1200.0).ln().max(0.0) * 62.0;
-        ((600.0 + extra).clamp(600.0, 1200.0) as i32) / 2
-    }
+    ((freq as f64).log10().max(0.0) * 90.0)
+        .round()
+        .clamp(0.0, 720.0) as i32
 }
 
 fn syllables_match_chain(syllables: &str, chain: &[&SyllableToken]) -> bool {
@@ -2139,5 +2188,81 @@ mod tests {
             elapsed_ms < 250,
             "long sentence decode took {elapsed_ms}ms (must stay well under 250ms)"
         );
+    }
+
+    #[test]
+    fn shi_ranks_common_characters_above_rare_chars() {
+        let records = [
+            ("是", "shi", 31_422_712),
+            ("时", "shi", 8_207_119),
+            ("事", "shi", 4_729_336),
+            ("实", "shi", 2_616_492),
+            ("十", "shi", 2_567_177),
+            ("使", "shi", 1_415_240),
+            ("市", "shi", 712_352),
+            ("式", "shi", 600_521),
+            ("媞", "shi", 1_080),
+        ];
+        let dict = CompiledDict::from_bytes(CompiledDict::compile_records(records.iter().copied()))
+            .expect("valid dict");
+        let res = LatticeDecoder::decode(&dict.view(), None, None, "shi", 1_000, &DecoderConfig::default());
+        assert_eq!(res.candidates[0].text, "是", "got: {:?}", res.candidates);
+        assert!(
+            !res.candidates.iter().take(7).any(|c| c.text == "媞"),
+            "rare char 媞 must not appear on page 1: {:?}",
+            res.candidates
+        );
+    }
+
+    #[test]
+    fn dazixiguan_prefers_multi_char_words_even_with_single_char_habits() {
+        let records = [
+            ("打", "da", 2_882_337),
+            ("自", "zi", 7_261_699),
+            ("字", "zi", 906_615),
+            ("吸", "xi", 431_549),
+            ("习", "xi", 487_160),
+            ("关", "guan", 1_675_433),
+            ("打字", "da zi", 70_320),
+            ("习惯", "xi guan", 500_437),
+        ];
+        let dict = CompiledDict::from_bytes(CompiledDict::compile_records(records.iter().copied()))
+            .expect("valid dict");
+        let mut habits = HabitStore::in_memory();
+        habits.record_commit_at("da", "da", "打", None, 1_000);
+        habits.record_commit_at("zi", "zi", "自", None, 1_001);
+        let res = LatticeDecoder::decode(
+            &dict.view(),
+            Some(&habits),
+            None,
+            "dazixiguan",
+            1_010,
+            &DecoderConfig::default(),
+        );
+        assert_eq!(res.candidates[0].text, "打字习惯", "got: {:?}", res.candidates);
+    }
+
+    #[test]
+    fn slot_three_uses_dict_prefix_association_when_no_prior() {
+        let records = [
+            ("星云", "xing yun", 900),
+            ("幸运", "xing yun", 850),
+            ("星云图", "xing yun tu", 12_000),
+            ("星云赏", "xing yun shang", 2_000),
+        ];
+        let dict = CompiledDict::from_bytes(CompiledDict::compile_records(records.iter().copied()))
+            .expect("valid dict");
+        let res = LatticeDecoder::decode(
+            &dict.view(),
+            None,
+            None,
+            "xingyun",
+            1_000,
+            &DecoderConfig::default(),
+        );
+        assert_eq!(res.candidates[0].text, "星云");
+        assert_eq!(res.candidates[1].text, "幸运");
+        assert_eq!(res.candidates[2].text, "星云图");
+        assert_eq!(res.candidates[2].comment.as_deref(), Some("荐"));
     }
 }

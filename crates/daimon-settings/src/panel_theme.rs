@@ -175,11 +175,11 @@ impl PanelTheme {
                 ink3: hex_rgba(0x847882, 1.0),
                 hair: rgba(255, 232, 240, 0.09),
 
-                glass_top: rgba(20, 14, 22, 0.56),
-                glass_bot: rgba(8, 6, 11, 0.46),
-                glass_line: rgba(255, 224, 236, 0.16),
+                glass_top: rgba(22, 14, 24, 0.50),
+                glass_bot: rgba(9, 6, 13, 0.38),
+                glass_line: rgba(255, 234, 242, 0.26),
 
-                rail_line: rgba(255, 224, 236, 0.14),
+                rail_line: rgba(255, 234, 242, 0.24),
                 rail_icon: rgba(248, 226, 236, 0.54),
                 rail_hover: rgba(255, 228, 238, 0.11),
                 rail_active: rgba(232, 62, 92, 0.22),
@@ -223,11 +223,11 @@ impl PanelTheme {
                 ink3: hex_rgba(0x7E7498, 1.0),
                 hair: rgba(224, 210, 255, 0.09),
 
-                glass_top: rgba(18, 14, 30, 0.56),
-                glass_bot: rgba(7, 6, 15, 0.46),
-                glass_line: rgba(224, 210, 255, 0.17),
+                glass_top: rgba(20, 15, 34, 0.50),
+                glass_bot: rgba(8, 6, 17, 0.38),
+                glass_line: rgba(232, 220, 255, 0.26),
 
-                rail_line: rgba(224, 210, 255, 0.14),
+                rail_line: rgba(232, 220, 255, 0.24),
                 rail_icon: rgba(232, 222, 255, 0.54),
                 rail_hover: rgba(226, 214, 255, 0.11),
                 rail_active: rgba(166, 124, 255, 0.22),
@@ -271,11 +271,11 @@ impl PanelTheme {
                 ink3: hex_rgba(0x685E60, 1.0),
                 hair: rgba(34, 24, 20, 0.085),
 
-                glass_top: rgba(255, 252, 247, 0.87),
-                glass_bot: rgba(248, 242, 232, 0.68),
-                glass_line: rgba(255, 255, 255, 0.82),
+                glass_top: rgba(255, 253, 248, 0.82),
+                glass_bot: rgba(246, 239, 228, 0.62),
+                glass_line: rgba(255, 255, 255, 0.90),
 
-                rail_line: rgba(255, 255, 255, 0.82),
+                rail_line: rgba(255, 255, 255, 0.88),
                 rail_icon: rgba(52, 40, 44, 0.78),
                 rail_hover: rgba(164, 118, 56, 0.10),
                 rail_active: rgba(194, 40, 70, 0.14),

@@ -11,8 +11,9 @@ use compiler::{
 };
 use daimon_ipc::guids::IPC_PROTOCOL_VERSION;
 use fetcher::{
-    ensure_default_sources, fetch_sources, read_offline_only, read_splash_mode, FetchSummary,
-    SyncSourcesConfig, SyncState, DEFAULT_SYNC_SOURCES_TEMPLATE,
+    ensure_default_sources, fetch_sources, load_cached_enabled_sources, load_custom_dicts,
+    read_offline_only, read_splash_mode, read_theme_and_opacity, FetchSummary, SyncSourcesConfig,
+    SyncState, DEFAULT_SYNC_SOURCES_TEMPLATE,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -31,6 +32,7 @@ struct CliOptions {
     show_version: bool,
     dry_run: bool,
     force_online: bool,
+    local_only: bool,
     boot_delay_secs: u64,
     silent: bool,
     demo_card: bool,
@@ -46,6 +48,7 @@ impl Default for CliOptions {
             show_version: false,
             dry_run: false,
             force_online: false,
+            local_only: false,
             boot_delay_secs: 0,
             silent: false,
             demo_card: false,
@@ -79,6 +82,7 @@ where
             "--version" => opts.show_version = true,
             "--dry-run" => opts.dry_run = true,
             "--force-online" => opts.force_online = true,
+            "--local-only" => opts.local_only = true,
             "--silent" => opts.silent = true,
             "--demo-card" => opts.demo_card = true,
             "--demo-splash" => opts.demo_splash = true,
@@ -188,10 +192,13 @@ fn run_sync_pipeline(
     pipe_name: &str,
     source_file: Option<&Path>,
     force_online: bool,
+    local_only: bool,
     card: Option<&SyncCard>,
 ) -> Result<SyncRunResult, String> {
     let started = Instant::now();
-    let offline_only = if force_online {
+    let offline_only = if local_only {
+        true
+    } else if force_online {
         let _ = ensure_default_sources(data_dir);
         false
     } else {
@@ -199,16 +206,30 @@ fn run_sync_pipeline(
     };
 
     if let Some(c) = card {
-        if source_file.is_some() {
+        if local_only {
+            c.update("正在重新编译本地与自定义词库...", 0.25);
+        } else if source_file.is_some() {
             c.update("正在读取本地词库源...", 0.22);
         } else if offline_only {
-            c.update("离线模式：跳过网络同步", 0.28);
+            c.update("离线模式：合并本地自定义词库...", 0.28);
         } else {
             c.update("正在检查 HTTPS 词库源更新...", 0.25);
         }
     }
 
-    let fetch = fetch_sources(data_dir, source_file, offline_only).map_err(|e| e.to_string())?;
+    let mut fetch = if local_only && source_file.is_none() {
+        FetchSummary {
+            texts: load_cached_enabled_sources(data_dir),
+            downloaded_count: 0,
+            not_modified_count: 0,
+            failed_count: 0,
+            offline_skipped: true,
+        }
+    } else {
+        fetch_sources(data_dir, source_file, offline_only).map_err(|e| e.to_string())?
+    };
+    let custom_texts = load_custom_dicts(data_dir);
+    fetch.texts.extend(custom_texts);
     log_diag(
         "sync.fetch",
         Some(started.elapsed().as_millis()),
@@ -341,10 +362,18 @@ fn main() -> ExitCode {
         thread::sleep(Duration::from_secs(opts.boot_delay_secs));
     }
 
+    let (theme, glass_opacity) = read_theme_and_opacity(&data_dir);
     let card = if opts.silent {
         None
     } else {
-        SyncCard::start("Daimon 词库同步", "正在初始化同步任务...", 0.08).ok()
+        SyncCard::start_themed(
+            "Daimon 词库同步",
+            "正在初始化同步任务...",
+            0.08,
+            &theme,
+            glass_opacity,
+        )
+        .ok()
     };
 
     let result = run_sync_pipeline(
@@ -352,6 +381,7 @@ fn main() -> ExitCode {
         &pipe_name,
         opts.source_file.as_deref(),
         opts.force_online,
+        opts.local_only,
         card.as_ref(),
     );
 
@@ -452,7 +482,7 @@ version: \"1.0\"\n\
                 .as_nanos()
         );
 
-        let res = run_sync_pipeline(&dir, &missing_pipe, Some(&rime_path), false, None)
+        let res = run_sync_pipeline(&dir, &missing_pipe, Some(&rime_path), false, false, None)
             .expect("e2e sync pipeline should succeed");
 
         assert_eq!(res.fetch.downloaded_count, 1);

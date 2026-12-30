@@ -62,66 +62,70 @@ pub fn moon_to_premul_bgra(alpha: &[u8], outer_r: u8, outer_g: u8, outer_b: u8) 
     bgra
 }
 
-/// Computes a 4-offset backlit outer rim alpha mask from a solid alpha plane.
-pub fn build_rim_alpha(alpha: &[u8]) -> Vec<u8> {
-    let mut rim = vec![0u8; LAYER_SIZE * LAYER_SIZE];
-    for y in 1..LAYER_SIZE - 1 {
-        let row = y * LAYER_SIZE;
-        for x in 1..LAYER_SIZE - 1 {
-            let a = alpha[row + x];
-            if a < 220 {
-                let n = alpha[row - LAYER_SIZE + x - 1]
-                    .max(alpha[row - LAYER_SIZE + x + 1])
-                    .max(alpha[row + LAYER_SIZE + x - 1])
-                    .max(alpha[row + LAYER_SIZE + x + 1])
-                    .max(alpha[row - LAYER_SIZE + x])
-                    .max(alpha[row + LAYER_SIZE + x])
-                    .max(alpha[row + x - 1])
-                    .max(alpha[row + x + 1]);
-                if n > a {
-                    rim[row + x] = n.saturating_sub(a);
-                }
-            }
-        }
-    }
-    rim
-}
-
-/// Builds a combined rest-pose trademark BGRA image for icons & dashboard hero badges.
-pub fn build_combined_mark_bgra(
+/// Area-averaged, edge-sharpened HiDPI trademark image (`target_size x target_size`)
+/// with a pure monochrome character silhouette (e.g. crimson red `(0xF0, 0x22, 0x42)`).
+pub fn build_crisp_mark_bgra(
+    target_size: usize,
     moon_tint: (u8, u8, u8),
-    rim_rgb: (u8, u8, u8),
+    sil_rgb: (u8, u8, u8),
 ) -> Vec<u8> {
+    let dst_n = target_size.max(16);
     let moon_a = decode_rle_alpha(MOON_RLE);
     let body_a = decode_rle_alpha(BODY_RLE);
     let rib_a = decode_rle_alpha(RIBBONS_RLE);
     let scythe_a = decode_rle_alpha(SCYTHE_RLE);
-    let mut sil_a = vec![0u8; LAYER_SIZE * LAYER_SIZE];
-    for i in 0..sil_a.len() {
-        sil_a[i] = body_a[i].max(rib_a[i]).max(scythe_a[i]);
-    }
-    let rim_a = build_rim_alpha(&sil_a);
-    let moon_bgra = moon_to_premul_bgra(&moon_a, moon_tint.0, moon_tint.1, moon_tint.2);
-    let mut out = moon_bgra;
-    let blend = |dst: &mut [u8], r: u8, g: u8, b: u8, a: u8| {
-        if a == 0 {
-            return;
-        }
-        let sa = a as f32 / 255.0;
-        let inv = 1.0 - sa;
-        dst[0] = (b as f32 * sa + dst[0] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-        dst[1] = (g as f32 * sa + dst[1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-        dst[2] = (r as f32 * sa + dst[2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-        dst[3] = (a as f32 + dst[3] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-    };
-    for i in 0..sil_a.len() {
-        let off = i * 4;
-        if rim_a[i] > 0 {
-            let boost = (rim_a[i] as f32 * 1.15).min(255.0) as u8;
-            blend(&mut out[off..off + 4], rim_rgb.0, rim_rgb.1, rim_rgb.2, boost);
-        }
-        if sil_a[i] > 0 {
-            blend(&mut out[off..off + 4], 10, 8, 15, sil_a[i]);
+    let src = LAYER_SIZE;
+    let scale = src as f32 / dst_n as f32;
+    let mut out = vec![0u8; dst_n * dst_n * 4];
+
+    for dy in 0..dst_n {
+        let sy0 = (dy as f32 * scale).floor() as usize;
+        let sy1 = (((dy + 1) as f32 * scale).ceil() as usize).min(src);
+        let fy = ((dy as f32 + 0.5) * scale - MOON_CY) / MOON_OUTER_R;
+        for dx in 0..dst_n {
+            let sx0 = (dx as f32 * scale).floor() as usize;
+            let sx1 = (((dx + 1) as f32 * scale).ceil() as usize).min(src);
+            let fx = ((dx as f32 + 0.5) * scale - MOON_CX) / MOON_OUTER_R;
+            let mut m_sum = 0.0f32;
+            let mut s_sum = 0.0f32;
+            let mut cnt = 0.0f32;
+            for sy in sy0..sy1 {
+                let row = sy * src;
+                for sx in sx0..sx1 {
+                    let i = row + sx;
+                    m_sum += moon_a[i] as f32;
+                    s_sum += body_a[i].max(rib_a[i]).max(scythe_a[i]) as f32;
+                    cnt += 1.0;
+                }
+            }
+            if cnt <= 0.0 {
+                continue;
+            }
+            // Mild S-curve contrast keeps horns, cloak, ribbons, and scythe razor-sharp.
+            let sharpen = |v: f32| -> f32 {
+                let n = (v / 255.0).clamp(0.0, 1.0);
+                ((n - 0.12) / 0.78).clamp(0.0, 1.0)
+            };
+            let ma = sharpen(m_sum / cnt);
+            let sa = sharpen(s_sum / cnt);
+
+            let t = (0.56 + 0.32 * fx - 0.32 * fy).clamp(0.0, 1.0);
+            let mr = moon_tint.0 as f32 * (1.0 - t) + 255.0 * t;
+            let mg = moon_tint.1 as f32 * (1.0 - t) + 248.0 * t;
+            let mb = moon_tint.2 as f32 * (1.0 - t) + 251.0 * t;
+
+            // Source-over premultiplied silhouette on top of moon.
+            let inv = 1.0 - sa;
+            let pr = sil_rgb.0 as f32 * sa + mr * ma * inv;
+            let pg = sil_rgb.1 as f32 * sa + mg * ma * inv;
+            let pb = sil_rgb.2 as f32 * sa + mb * ma * inv;
+            let pa = (sa + ma * inv).clamp(0.0, 1.0);
+
+            let off = (dy * dst_n + dx) * 4;
+            out[off] = pb.round().clamp(0.0, 255.0) as u8;
+            out[off + 1] = pg.round().clamp(0.0, 255.0) as u8;
+            out[off + 2] = pr.round().clamp(0.0, 255.0) as u8;
+            out[off + 3] = (pa * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
     out

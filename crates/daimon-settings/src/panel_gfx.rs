@@ -167,8 +167,8 @@ float4 PS(float4 position : SV_POSITION) : SV_TARGET {
         float2 normal = arc > 0.001f ? corner / max(arc, 0.001f) :
                         (q.x > q.y ? float2(1,0) : float2(0,1));
         float light = dot(normal * sign(local), lighting) * rim;
-        color.rgb = lerp(color.rgb, color.a * float3(0.92,0.96,1), saturate(light) * 0.60f);
-        color.rgb *= 1 - saturate(-light) * 0.47f;
+        color.rgb = lerp(color.rgb, color.a * float3(0.95,0.97,1), saturate(light) * 0.74f);
+        color.rgb *= 1 - saturate(-light) * 0.44f;
     }
     return color;
 }
@@ -728,7 +728,7 @@ impl TiltPipeline {
         let half_w = ((shape.panel.right - shape.panel.left) as f32 * 0.5).max(1.0);
         let half_h = ((shape.panel.bottom - shape.panel.top) as f32 * 0.5).max(1.0);
         let light_scale = (3.0 / 0.258_819_05) * half_w.max(half_h);
-        let bevel = 3.5 * (half_w / 415.0).min(half_h / 280.0);
+        let bevel = 4.2 * (half_w / 415.0).min(half_h / 280.0);
         let params: [f32; 16] = [
             center.0,
             center.1,

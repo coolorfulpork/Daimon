@@ -1120,6 +1120,17 @@ impl InputSession {
             let is_recommendation = m.comment.as_deref() == Some("荐");
             if !self.is_password {
                 if is_recommendation {
+                    if !m.syllables.is_empty() && !m.compact_key.is_empty() {
+                        if let Ok(mut h) = self.habits.lock() {
+                            h.record_commit_at(
+                                &m.compact_key,
+                                &m.syllables,
+                                &m.text,
+                                self.last_committed_word.as_deref(),
+                                now_secs,
+                            );
+                        }
+                    }
                     // Preserve chained next-word prediction across consecutive commits.
                     self.last_committed_word = Some(m.text.clone());
                 } else if !m.syllables.is_empty() && !m.compact_key.is_empty() {

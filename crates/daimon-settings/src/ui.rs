@@ -20,15 +20,15 @@ use crate::panel_icons::{draw_icon, IconId};
 use crate::panel_math::{
     approach, ease_rise, ease_spring, pixel_bounds, saturate, PanelProjection, RailEdge, RectF,
     RoundedBounds, SliderTransition, WindowShape, DEFAULT_BLUR_RADIUS, DESIGN_HEIGHT, DESIGN_WIDTH,
-    RAIL_BTN_COUNT, RAIL_SIDE_BTN_IDX, SECTION_COUNT, THEME_BTN_IDX,
+    RAIL_BTN_COUNT, SECTION_COUNT,
 };
 use crate::panel_snow::Snow;
 use crate::panel_theme::{fade, lerp_color, with_alpha, PanelTheme, UiSkin};
 use crate::panel_widgets::{
-    draw_candidate_preview, draw_crimson_glass_vial, draw_glass_button, draw_glass_slider,
-    draw_kbd, draw_pill_button, draw_ripple, draw_spring_switch, draw_text, draw_text_centered,
-    draw_text_spaced, fill_round_rect, fill_round_rect_vgrad, kbd_size, stroke_round_rect,
-    top_inner_highlight, D2dField,
+    draw_candidate_preview, draw_crimson_glass_vial, draw_glass_button, draw_glass_sheen,
+    draw_glass_slider, draw_kbd, draw_pill_button, draw_ripple, draw_spring_switch, draw_text,
+    draw_text_centered, draw_text_spaced, fill_round_rect, fill_round_rect_vgrad, kbd_size,
+    stroke_round_rect, top_inner_highlight, D2dField,
 };
 use crate::settings_store::{atomic_write, zeroize_string, SettingsConfig};
 use crate::window_blur::WindowBlur;
@@ -115,10 +115,11 @@ struct RailMetrics {
 }
 
 impl RailMetrics {
-    fn length(&self) -> f32 {
+    fn length_for(&self, btn_count: usize) -> f32 {
+        let n = btn_count.max(1) as f32;
         2.0 * self.end_padding
-            + RAIL_BTN_COUNT as f32 * self.button
-            + (RAIL_BTN_COUNT - 1) as f32 * self.gap
+            + n * self.button
+            + (n - 1.0) * self.gap
             + self.group_gap
     }
 }
@@ -180,9 +181,9 @@ const SECTIONS: [SectionMeta; SECTION_COUNT] = [
         icon: IconId::Lexicon,
     },
     SectionMeta {
-        title: "言灵 AI",
-        sub: "11 款热门预设 · DPAPI 加密密钥 · 零明文落盘",
-        label: "AI",
+        title: "AI 设置",
+        sub: "",
+        label: "AI 设置",
         icon: IconId::Ai,
     },
     SectionMeta {
@@ -215,6 +216,7 @@ struct PanelPrefs {
     reduce_motion: bool,
     transition_ms: f32,
     remember_pos: bool,
+    dev_mode: bool,
 }
 
 impl Default for PanelPrefs {
@@ -240,6 +242,7 @@ impl Default for PanelPrefs {
             reduce_motion: false,
             transition_ms: 260.0,
             remember_pos: true,
+            dev_mode: false,
         }
     }
 }
@@ -277,6 +280,7 @@ impl PanelPrefs {
                 "reduce_motion" => p.reduce_motion = pb(v),
                 "transition_ms" => if let Ok(f) = v.parse::<f32>() { p.transition_ms = f.clamp(80.0, 800.0); },
                 "remember_pos" => p.remember_pos = pb(v),
+                "dev_mode" => p.dev_mode = pb(v),
                 _ => {}
             }
         }
@@ -289,7 +293,7 @@ impl PanelPrefs {
              snow_on={}\nsnow_density={:.1}\nsnow_speed={:.1}\ntop_highlight={}\n\
              color_refract={}\nfilm_grain={}\npanel_radius={:.1}\nui_scale={:.1}\n\
              rail_horiz={}\nvertical_edge={}\nhorizontal_edge={}\ntransitions_on={}\n\
-             spring_on={}\nreduce_motion={}\ntransition_ms={:.0}\nremember_pos={}\n",
+             spring_on={}\nreduce_motion={}\ntransition_ms={:.0}\nremember_pos={}\ndev_mode={}\n",
             self.blur_enabled,
             self.blur_radius,
             self.tilt_enabled,
@@ -310,6 +314,7 @@ impl PanelPrefs {
             self.reduce_motion,
             self.transition_ms,
             self.remember_pos,
+            self.dev_mode,
         );
         let _ = atomic_write(&data_dir.join(PANEL_PREFS_FILE), content.as_bytes());
     }
@@ -393,6 +398,7 @@ enum ToggleKey {
     RememberPos,
     AiContinuation,
     AiCache,
+    DevMode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,7 +418,7 @@ enum SliderKey {
 }
 
 impl ToggleKey {
-    const ALL: [ToggleKey; 18] = [
+    const ALL: [ToggleKey; 19] = [
         ToggleKey::OfflineOnly,
         ToggleKey::DefaultChinese,
         ToggleKey::MixedEnglish,
@@ -431,6 +437,7 @@ impl ToggleKey {
         ToggleKey::RememberPos,
         ToggleKey::AiContinuation,
         ToggleKey::AiCache,
+        ToggleKey::DevMode,
     ];
 }
 
@@ -452,11 +459,22 @@ impl SliderKey {
 }
 
 #[derive(Clone, Debug)]
+struct DictSourceEntry {
+    name: String,
+    url: String,
+    fallback_url: Option<String>,
+    enabled: bool,
+}
+
+#[derive(Clone, Debug)]
 enum HitAction {
     RailBtn(usize),
     Minimize,
     Close,
     SyncDict,
+    ImportCustomDict,
+    ToggleDictSource(usize),
+    DeleteCustomDict(String),
     ReplaySplash,
     GoSection(usize),
     Toggle(ToggleKey),
@@ -545,10 +563,12 @@ struct PanelApp {
     scroll: [f32; SECTION_COUNT],
     scroll_target: [f32; SECTION_COUNT],
 
-    toggle_anims: [ToggleAnim; 18],
+    toggle_anims: [ToggleAnim; 19],
     slider_anims: [SliderAnim; 12],
     row_hover: [f32; 16],
     ripples: [Ripple; 8],
+    dict_sources: Vec<DictSourceEntry>,
+    custom_dicts: Vec<(String, u64)>,
 
     mouse_pos: (f32, f32),
     mouse_valid: bool,
@@ -599,6 +619,14 @@ impl PanelApp {
         self.prefs.transitions_on && !self.prefs.reduce_motion
     }
 
+    fn visible_sections(&self) -> Vec<usize> {
+        if self.prefs.dev_mode {
+            vec![0, 1, 2, 3, 4, 5, 6]
+        } else {
+            vec![0, 1, 2, 4, 5, 6]
+        }
+    }
+
     fn get_toggle(&self, k: ToggleKey) -> bool {
         match k {
             ToggleKey::OfflineOnly => self.config.offline_only,
@@ -619,6 +647,7 @@ impl PanelApp {
             ToggleKey::RememberPos => self.prefs.remember_pos,
             ToggleKey::AiContinuation => self.config.ai_continuation_enabled,
             ToggleKey::AiCache => self.config.ai_cache_enabled,
+            ToggleKey::DevMode => self.prefs.dev_mode,
         }
     }
 
@@ -647,6 +676,14 @@ impl PanelApp {
             ToggleKey::RememberPos => { self.prefs.remember_pos = val; save_prefs = true; }
             ToggleKey::AiContinuation => { self.config.ai_continuation_enabled = val; save_cfg = true; }
             ToggleKey::AiCache => { self.config.ai_cache_enabled = val; save_cfg = true; }
+            ToggleKey::DevMode => {
+                self.prefs.dev_mode = val;
+                if !val && self.section == 3 {
+                    self.section = 0;
+                    self.section_t = self.now_secs();
+                }
+                save_prefs = true;
+            }
         }
         if save_cfg {
             self.save_config_and_reload("已更新设置");
@@ -824,14 +861,24 @@ impl PanelApp {
     }
 
     fn trigger_sync(&mut self) {
+        self.trigger_sync_mode(false);
+    }
+
+    fn trigger_sync_mode(&mut self, local_only: bool) {
         if self.sync_running {
             return;
         }
-        self.config.offline_only = false;
-        let _ = self.config.save(&self.data_dir);
-        let _ = send_reload_config(&self.pipe_name);
+        if !local_only {
+            self.config.offline_only = false;
+            let _ = self.config.save(&self.data_dir);
+            let _ = send_reload_config(&self.pipe_name);
+        }
         self.sync_running = true;
-        self.status_text = "正在后台同步雾凇拼音词库并编译 mmap 快照...".to_owned();
+        self.status_text = if local_only {
+            "正在重新编译本地与自定义词库...".to_owned()
+        } else {
+            "正在后台同步雾凇拼音词库并编译 mmap 快照...".to_owned()
+        };
 
         let data_dir = self.data_dir.clone();
         let explicit = self.explicit_data_dir;
@@ -839,7 +886,7 @@ impl PanelApp {
         let shared = Arc::clone(&self.sync_result_shared);
         let hwnd_raw = self.hwnd.0 as isize;
         thread::spawn(move || {
-            let res = run_sync_worker(&data_dir, explicit, &pipe);
+            let res = run_sync_worker(&data_dir, explicit, &pipe, local_only);
             if let Ok(mut g) = shared.lock() {
                 *g = Some(res);
             }
@@ -852,6 +899,55 @@ impl PanelApp {
                 );
             }
         });
+    }
+
+    fn import_custom_dict(&mut self) {
+        let Some(src) = open_dict_file_dialog(self.hwnd) else {
+            return;
+        };
+        let Ok(meta) = std::fs::metadata(&src) else {
+            self.status_text = "无法读取所选词库文件".to_owned();
+            return;
+        };
+        if meta.len() == 0 || meta.len() > 32 * 1024 * 1024 {
+            self.status_text = "自定义词库文件大小须在 1B ~ 32MB 之间".to_owned();
+            return;
+        }
+        let dir = self.data_dir.join("custom_dicts");
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let raw_name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("custom.txt");
+        let safe_name: String = raw_name
+            .chars()
+            .map(|c| {
+                if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let dst = dir.join(&safe_name);
+        if std::fs::copy(&src, &dst).is_ok() {
+            self.custom_dicts = scan_custom_dicts(&self.data_dir);
+            self.trigger_sync_mode(true);
+        } else {
+            self.status_text = "复制自定义词库失败".to_owned();
+        }
+    }
+
+    fn delete_custom_dict(&mut self, name: &str) {
+        if name.contains('/') || name.contains('\\') || name.contains("..") {
+            return;
+        }
+        let path = self.data_dir.join("custom_dicts").join(name);
+        let _ = std::fs::remove_file(path);
+        self.custom_dicts = scan_custom_dicts(&self.data_dir);
+        self.trigger_sync_mode(true);
     }
 
     fn trigger_ai_test(&mut self) {
@@ -922,8 +1018,10 @@ impl PanelApp {
                 return Some(bmp.clone());
             }
         }
-        let (moon_rgb, rim_rgb) = self.skin.mark_colors();
-        let bgra = assets_v15::build_combined_mark_bgra(moon_rgb, rim_rgb);
+        let (moon_rgb, _) = self.skin.mark_colors();
+        // Crisp 96x96 area-averaged logo with pure crimson-red monochrome character silhouette.
+        const MARK_PX: usize = 96;
+        let bgra = assets_v15::build_crisp_mark_bgra(MARK_PX, moon_rgb, (0xF0, 0x22, 0x42));
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -936,11 +1034,11 @@ impl PanelApp {
             ID2D1RenderTarget::CreateBitmap(
                 &self.gfx.d2d_ctx,
                 D2D_SIZE_U {
-                    width: assets_v15::LAYER_SIZE as u32,
-                    height: assets_v15::LAYER_SIZE as u32,
+                    width: MARK_PX as u32,
+                    height: MARK_PX as u32,
                 },
                 Some(bgra.as_ptr() as *const c_void),
-                (assets_v15::LAYER_SIZE * 4) as u32,
+                (MARK_PX * 4) as u32,
                 &props,
             )
             .ok()?
@@ -1086,9 +1184,11 @@ impl PanelApp {
             }
         }
 
+        let vis = self.visible_sections();
+        let cur_pos = vis.iter().position(|&v| v == self.section).unwrap_or(0);
         match vk {
-            0x09 | 0x27 => self.select_section((self.section + 1) % SECTION_COUNT),
-            0x25 => self.select_section((self.section + SECTION_COUNT - 1) % SECTION_COUNT),
+            0x09 | 0x27 => self.select_section(vis[(cur_pos + 1) % vis.len()]),
+            0x25 => self.select_section(vis[(cur_pos + vis.len() - 1) % vis.len()]),
             0x1B => self.quit = true,
             _ => {}
         }
@@ -1131,7 +1231,10 @@ impl PanelApp {
     fn execute_action(&mut self, action: HitAction, rect: RectF, pt: (f32, f32)) {
         match action {
             HitAction::RailBtn(idx) => {
-                if idx == RAIL_SIDE_BTN_IDX {
+                let vis = self.visible_sections();
+                let theme_slot = vis.len();
+                let side_slot = vis.len() + 1;
+                if idx == side_slot {
                     if self.prefs.rail_horiz {
                         self.prefs.horizontal_edge =
                             if self.prefs.horizontal_edge == RailEdge::Top {
@@ -1147,13 +1250,13 @@ impl PanelApp {
                         };
                     }
                     self.prefs_dirty = true;
-                } else if idx == THEME_BTN_IDX {
+                } else if idx == theme_slot {
                     let next = self.skin.next();
                     self.request_skin_switch(next, self.mouse_pos);
                     self.spawn_ripple(self.mouse_pos, rect);
-                } else {
+                } else if let Some(&target_sec) = vis.get(idx) {
                     self.spawn_ripple(self.mouse_pos, rect);
-                    self.select_section(idx);
+                    self.select_section(target_sec);
                 }
             }
             HitAction::Minimize => unsafe {
@@ -1163,6 +1266,14 @@ impl PanelApp {
                 self.quit = true;
             }
             HitAction::SyncDict => self.trigger_sync(),
+            HitAction::ImportCustomDict => self.import_custom_dict(),
+            HitAction::ToggleDictSource(idx) => {
+                if let Some(entry) = self.dict_sources.get_mut(idx) {
+                    entry.enabled = !entry.enabled;
+                    save_dict_sources(&self.data_dir, &self.dict_sources);
+                }
+            }
+            HitAction::DeleteCustomDict(name) => self.delete_custom_dict(&name),
             HitAction::ReplaySplash => {
                 thread::spawn(|| {
                     let _ = crate::splash::run_dual_arc_splash();
@@ -1461,7 +1572,8 @@ impl PanelApp {
         };
         let rail_t = metrics.thickness * s;
         let rail_gap = metrics.panel_gap * s;
-        let rail_len = metrics.length() * s;
+        let vis_count = self.visible_sections().len();
+        let rail_len = metrics.length_for(vis_count + 2) * s;
         let panel_w = (self.scr_w - (DESIGN_WIDTH - 830.0) * fit) * zoom;
         let panel_h = (self.scr_h - (DESIGN_HEIGHT - 560.0) * fit) * zoom;
         let center_y = (self.scr_h
@@ -1989,7 +2101,8 @@ impl PanelApp {
             local_lp,
         );
 
-        // Outer glass border & top inner highlight arc
+        // Outer glossy glass sheen + border + brighter top inner highlight arc
+        draw_glass_sheen(&self.gfx.d2d_factory, &self.gfx.d2d_ctx, p_rect, radius, self.theme.night, ga);
         stroke_round_rect(&self.gfx.d2d_ctx, p_rect, radius, fade(self.theme.glass_line, ga), 1.0);
         if self.prefs.top_highlight {
             top_inner_highlight(
@@ -2001,7 +2114,7 @@ impl PanelApp {
                     r: 1.0,
                     g: 1.0,
                     b: 1.0,
-                    a: if self.theme.night { 0.095 } else { 0.55 } * ga,
+                    a: if self.theme.night { 0.28 } else { 0.82 } * ga,
                 },
             );
         }
@@ -2050,21 +2163,21 @@ impl PanelApp {
         let ctx = &self.gfx.d2d_ctx;
         let mut left = p_rect.x + pad_x;
 
-        // Compact high-contrast Daimon emblem medallion on left of header
-        let med_sz = 42.0 * s;
+        // Compact high-contrast crisp Daimon emblem medallion on left of header
+        let med_sz = 44.0 * s;
         let med = RectF::new(left, p_rect.y + (head_h - med_sz) * 0.5, med_sz, med_sz);
-        fill_round_rect(ctx, med, 12.0 * s, D2D1_COLOR_F { r: 0.04, g: 0.03, b: 0.06, a: 0.90 * ga });
-        stroke_round_rect(ctx, med, 12.0 * s, fade(self.theme.accent_rim, ga), 1.1);
+        fill_round_rect(ctx, med, 12.0 * s, D2D1_COLOR_F { r: 0.03, g: 0.02, b: 0.05, a: 0.94 * ga });
+        stroke_round_rect(ctx, med, 12.0 * s, fade(self.theme.accent_rim, ga), 1.15);
         if let Some(bmp) = mark_bmp {
             unsafe {
                 ID2D1RenderTarget::DrawBitmap(
                     ctx,
                     bmp,
                     Some(&D2D_RECT_F {
-                        left: med.x + 2.0 * s,
-                        top: med.y + 2.0 * s,
-                        right: med.x + med.w - 2.0 * s,
-                        bottom: med.y + med.h - 2.0 * s,
+                        left: med.x + 1.5 * s,
+                        top: med.y + 1.5 * s,
+                        right: med.x + med.w - 1.5 * s,
+                        bottom: med.y + med.h - 1.5 * s,
                     }),
                     ga,
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
@@ -2075,15 +2188,17 @@ impl PanelApp {
         left += med_sz + 14.0 * s;
 
         let ty = p_rect.y + 15.0 * s;
-        draw_text_spaced(
-            ctx,
-            &self.gfx.dwrite,
-            &fmt_eyebrow,
-            "DAIMON",
-            (left, ty),
-            fade(self.theme.ink3, ga),
-            3.2 * s,
-        );
+        if !sec.sub.is_empty() {
+            draw_text_spaced(
+                ctx,
+                &self.gfx.dwrite,
+                &fmt_eyebrow,
+                "DAIMON",
+                (left, ty),
+                fade(self.theme.ink3, ga),
+                3.2 * s,
+            );
+        }
 
         if self.section == 0 {
             if let Some((layout, _)) = self.gfx.make_layout(&fmt_wordmark, "D A I M O N", 300.0 * s, 34.0 * s) {
@@ -2105,27 +2220,34 @@ impl PanelApp {
                 }
             }
         } else {
+            let title_y = if sec.sub.is_empty() {
+                p_rect.y + (head_h - 26.0 * s) * 0.5
+            } else {
+                ty + 12.0 * s
+            };
             draw_text(
                 ctx,
                 &self.gfx.dwrite,
                 &fmt_title,
                 sec.title,
-                (left, ty + 12.0 * s),
+                (left, title_y),
                 320.0 * s,
                 30.0 * s,
                 fade(self.theme.ink, ga),
             );
         }
-        draw_text(
-            ctx,
-            &self.gfx.dwrite,
-            &fmt_sub,
-            sec.sub,
-            (left, ty + 43.0 * s),
-            440.0 * s,
-            18.0 * s,
-            fade(self.theme.ink2, ga),
-        );
+        if !sec.sub.is_empty() {
+            draw_text(
+                ctx,
+                &self.gfx.dwrite,
+                &fmt_sub,
+                sec.sub,
+                (left, ty + 43.0 * s),
+                440.0 * s,
+                18.0 * s,
+                fade(self.theme.ink2, ga),
+            );
+        }
 
         // ---- Right Header Chips (from right to left: close, min, dot, idx, clock, ver) ----
         let mut right = p_rect.x + p_rect.w - pad_x;
@@ -2189,7 +2311,9 @@ impl PanelApp {
         right -= 16.0 * s;
 
         // Section index chip
-        let idx_txt = format!("{:02} / {:02}", self.section + 1, SECTION_COUNT);
+        let vis = self.visible_sections();
+        let vis_pos = vis.iter().position(|&v| v == self.section).unwrap_or(0);
+        let idx_txt = format!("{:02} / {:02}", vis_pos + 1, vis.len());
         let (iw, ih) = self.gfx.measure_text(&fmt_mono_sm, &idx_txt);
         let cw = iw + 16.0 * s;
         let ch = ih + 8.0 * s;
@@ -2313,9 +2437,13 @@ impl PanelApp {
         match self.section {
             0 => 210.0 * s + 5.0 * row_h + 24.0 * s,
             1 => 9.0 * row_h + 28.0 * s,
-            2 => 126.0 * s + 7.0 * row_h + 24.0 * s,
+            2 => 126.0 * s + 8.0 * row_h + 28.0 * s,
             3 => 12.0 * row_h + 24.0 * s,
-            4 => 104.0 * s + 4.0 * 60.0 * s + 64.0 * s,
+            4 => {
+                let src_h = self.dict_sources.len().max(1) as f32 * 56.0 * s;
+                let cust_h = (self.custom_dicts.len().max(1) as f32) * 42.0 * s + 34.0 * s;
+                108.0 * s + 52.0 * s + src_h + cust_h + 44.0 * s
+            }
             5 => 590.0 * s,
             _ => 8.0 * row_h + 24.0 * s,
         }
@@ -2557,7 +2685,7 @@ impl PanelApp {
     ) {
         let gap = 14.0 * s;
         let hero_h = 196.0 * s;
-        let lw = ((w - gap) * 0.56).round();
+        let lw = ((w - gap) * 0.58).round();
         let rw = w - gap - lw;
         let fmt_sec = self.gfx.font(0, 12.0 * s, true, false).unwrap();
         let fmt_hero = self.gfx.font(1, 30.0 * s, true, false).unwrap();
@@ -2565,23 +2693,24 @@ impl PanelApp {
         let fmt_xs = self.gfx.font(0, 10.2 * s, false, false).unwrap();
         let ctx = &self.gfx.d2d_ctx;
 
-        // Left: Real-time crimson translucent glass memory vial
+        // Left: 3D faceted crystal glass jar showing live daemon memory
         let hero_l = RectF::new(x, y, lw, hero_h);
         fill_round_rect_vgrad(ctx, hero_l, 14.0 * s, fade(self.theme.card_top, ga), fade(self.theme.card_bot, ga));
+        draw_glass_sheen(&self.gfx.d2d_factory, ctx, hero_l, 14.0 * s, self.theme.night, ga * 0.85);
         stroke_round_rect(ctx, hero_l, 14.0 * s, fade(self.theme.glass_line, ga), 1.0);
         if self.prefs.top_highlight {
-            top_inner_highlight(&self.gfx.d2d_factory, ctx, hero_l, 14.0 * s, fade(self.theme.glass_line, 0.7 * ga));
+            top_inner_highlight(&self.gfx.d2d_factory, ctx, hero_l, 14.0 * s, fade(self.theme.glass_line, 0.85 * ga));
         }
 
         let online = self.stats.is_some();
         let mem_mb = self.stats.as_ref().map(|st| st.working_set_kb as f64 / 1024.0).unwrap_or(0.0);
         let lat_us = self.stats.as_ref().map(|st| st.avg_key_latency_us).unwrap_or(0);
         let fill_ratio = if online {
-            (self.vial_display_mb / 50.0).clamp(0.08, 0.96)
+            (self.vial_display_mb / 50.0).clamp(0.18, 0.92)
         } else {
-            0.05
+            0.12
         };
-        let vial_r = RectF::new(hero_l.x + 22.0 * s, hero_l.y + 18.0 * s, 96.0 * s, 160.0 * s);
+        let vial_r = RectF::new(hero_l.x + 16.0 * s, hero_l.y + 14.0 * s, 118.0 * s, 168.0 * s);
         draw_crimson_glass_vial(
             &self.gfx.d2d_factory,
             ctx,
@@ -2593,7 +2722,7 @@ impl PanelApp {
             ga,
         );
 
-        let info_x = vial_r.x + vial_r.w + 22.0 * s;
+        let info_x = vial_r.x + vial_r.w + 18.0 * s;
 
         draw_text(ctx, &self.gfx.dwrite, &fmt_sec, "常驻内存", (info_x, hero_l.y + 20.0 * s), 160.0 * s, 18.0 * s, fade(self.theme.ink2, ga));
         let num = if online { format!("{mem_mb:.1} MB") } else { "-- MB".to_owned() };
@@ -2616,9 +2745,10 @@ impl PanelApp {
         // Right: Live candidate preview card
         let hero_r = RectF::new(x + lw + gap, y, rw, hero_h);
         fill_round_rect_vgrad(ctx, hero_r, 14.0 * s, fade(self.theme.card_top, ga), fade(self.theme.card_bot, ga));
+        draw_glass_sheen(&self.gfx.d2d_factory, ctx, hero_r, 14.0 * s, self.theme.night, ga * 0.85);
         stroke_round_rect(ctx, hero_r, 14.0 * s, fade(self.theme.glass_line, ga), 1.0);
         if self.prefs.top_highlight {
-            top_inner_highlight(&self.gfx.d2d_factory, ctx, hero_r, 14.0 * s, fade(self.theme.glass_line, 0.7 * ga));
+            top_inner_highlight(&self.gfx.d2d_factory, ctx, hero_r, 14.0 * s, fade(self.theme.glass_line, 0.85 * ga));
         }
         draw_text(ctx, &self.gfx.dwrite, &fmt_sec, "预览", (hero_r.x + 18.0 * s, hero_r.y + 16.0 * s), 120.0 * s, 18.0 * s, fade(self.theme.ink2, ga));
         let is_vert = self.config.candidate_layout == "vertical";
@@ -2887,6 +3017,8 @@ impl PanelApp {
 
         let rad_lbl = format!("{:.0} px", self.prefs.panel_radius);
         self.draw_slider_row(x, y, w, row_h, 6, "面板圆角", "同步更新窗口裁切与模糊蒙版", SliderKey::PanelRadius, 0.0, 34.0, 1.0, &rad_lbl, s, ga, dt, now, mouse);
+        y += row_h;
+        self.draw_toggle_row(x, y, w, row_h, 7, "开发者选项", "开启后显示「动效」高级调试页", ToggleKey::DevMode, s, ga, dt, now, mouse);
     }
 
     // ------------------------------------------------------------------ 3 动效
@@ -2941,6 +3073,7 @@ impl PanelApp {
 
         let bar = RectF::new(x, y, w, 92.0 * s);
         fill_round_rect_vgrad(&self.gfx.d2d_ctx, bar, 14.0 * s, fade(self.theme.card_top, ga), fade(self.theme.card_bot, ga));
+        draw_glass_sheen(&self.gfx.d2d_factory, &self.gfx.d2d_ctx, bar, 14.0 * s, self.theme.night, ga * 0.8);
         stroke_round_rect(&self.gfx.d2d_ctx, bar, 14.0 * s, fade(self.theme.glass_line, ga), 1.0);
         let fmt_xs = self.gfx.font(0, 10.2 * s, false, false).unwrap();
         let fmt_kpi = self.gfx.font(1, 20.0 * s, true, false).unwrap();
@@ -2967,33 +3100,9 @@ impl PanelApp {
         }
         y += 108.0 * s;
 
-        let sources = [
-            ("8105.dict.yaml", "通用规范常用汉字全字表（约 8,100+ 字）", "默认启用", true),
-            ("base.dict.yaml", "高频现代汉语核心词库（精选 ≤6 音节）", "默认启用", true),
-            ("ext.dict.yaml", "冷僻扩展词库（默认关闭避免膨胀）", "默认关闭", false),
-            ("wubi86.txt", "可选五笔自定义码表（放入数据目录自动加载）", "按需加载", false),
-        ];
-        for (i, (name, desc, tag, on)) in sources.iter().enumerate() {
-            let (r, ra) = self.draw_row_shell(x, y, w, 60.0 * s, i, name, desc, s, ga, 1.0 / 60.0, now, mouse);
-            let pill = RectF::new(x + w - 88.0 * s, r.y + 18.0 * s, 88.0 * s, 24.0 * s);
-            fill_round_rect(
-                &self.gfx.d2d_ctx,
-                pill,
-                12.0 * s,
-                fade(if *on { self.theme.success_bg } else { self.theme.chip_bg }, ga * ra),
-            );
-            draw_text_centered(
-                &self.gfx.d2d_ctx,
-                &self.gfx.dwrite,
-                &fmt_xs,
-                tag,
-                pill,
-                fade(if *on { self.theme.success } else { self.theme.ink3 }, ga * ra),
-            );
-            y += 60.0 * s;
-        }
-
-        let sb = RectF::new(x, y + 18.0 * s, 186.0 * s, 36.0 * s);
+        // Action row: Sync all enabled sources + Import custom dictionary + live glass shimmer bar
+        let sb = RectF::new(x, y, 168.0 * s, 34.0 * s);
+        let ib = RectF::new(x + 180.0 * s, y, 152.0 * s, 34.0 * s);
         draw_glass_button(
             &self.gfx.d2d_factory,
             &self.gfx.d2d_ctx,
@@ -3006,17 +3115,95 @@ impl PanelApp {
             &self.theme,
             ga,
         );
-        self.hits.push(HitItem { rect: sb, action: HitAction::SyncDict, hand: true });
-        draw_text(
+        draw_glass_button(
+            &self.gfx.d2d_factory,
             &self.gfx.d2d_ctx,
             &self.gfx.dwrite,
-            &fmt_xs,
-            &format!("数据目录：{}", self.data_dir.display()),
-            (sb.x + sb.w + 16.0 * s, sb.y + 11.0 * s),
-            w - sb.w - 20.0 * s,
-            18.0 * s,
-            fade(self.theme.ink3, ga),
+            &fmt_sm,
+            ib,
+            "导入自定义词库",
+            false,
+            ib.contains(mouse.0, mouse.1),
+            &self.theme,
+            ga,
         );
+        self.hits.push(HitItem { rect: sb, action: HitAction::SyncDict, hand: true });
+        self.hits.push(HitItem { rect: ib, action: HitAction::ImportCustomDict, hand: true });
+
+        if self.sync_running {
+            let track = RectF::new(ib.x + ib.w + 16.0 * s, y + 14.0 * s, (w - (ib.x + ib.w - x) - 16.0 * s).max(48.0 * s), 6.0 * s);
+            fill_round_rect(&self.gfx.d2d_ctx, track, 3.0 * s, fade(self.theme.track, ga));
+            let seg_w = track.w * 0.36;
+            let sweep = (((now * 1.15) % 1.0) as f32) * (track.w + seg_w) - seg_w;
+            let x0 = (track.x + sweep).max(track.x);
+            let x1 = (track.x + sweep + seg_w).min(track.x + track.w);
+            if x1 > x0 + 2.0 {
+                fill_round_rect_vgrad(
+                    &self.gfx.d2d_ctx,
+                    RectF::new(x0, track.y, x1 - x0, track.h),
+                    3.0 * s,
+                    fade(self.theme.accent_a, ga),
+                    fade(self.theme.accent_b, ga),
+                );
+            }
+        } else {
+            draw_text(
+                &self.gfx.d2d_ctx,
+                &self.gfx.dwrite,
+                &fmt_xs,
+                "支持 Rime / 搜狗 txt / csv / 纯词表",
+                (ib.x + ib.w + 14.0 * s, y + 10.0 * s),
+                (w - (ib.x + ib.w - x) - 16.0 * s).max(40.0),
+                18.0 * s,
+                fade(self.theme.ink3, ga),
+            );
+        }
+        y += 50.0 * s;
+
+        // Preset remote sources (persisted directly to sync_sources.toml)
+        let sources_snapshot = self.dict_sources.clone();
+        for (i, src) in sources_snapshot.iter().enumerate() {
+            let (title, desc) = dict_source_meta(&src.name);
+            let (r, ra) = self.draw_row_shell(x, y, w, 56.0 * s, i, title, desc, s, ga, 1.0 / 60.0, now, mouse);
+            let sw = 46.0 * s;
+            let sh = 24.0 * s;
+            let sw_r = RectF::new(x + w - sw, r.y + (56.0 * s - sh) * 0.5, sw, sh);
+            let track_col = if src.enabled { self.theme.accent } else { self.theme.track };
+            fill_round_rect(&self.gfx.d2d_ctx, sw_r, sh * 0.5, fade(track_col, ga * ra));
+            let kx = if src.enabled { sw_r.x + sw_r.w - sh + 3.0 * s } else { sw_r.x + 3.0 * s };
+            fill_round_rect(&self.gfx.d2d_ctx, RectF::new(kx, sw_r.y + 3.0 * s, sh - 6.0 * s, sh - 6.0 * s), (sh - 6.0 * s) * 0.5, fade(self.theme.knob_on, ga * ra));
+            self.hits.push(HitItem { rect: sw_r, action: HitAction::ToggleDictSource(i), hand: true });
+            y += 56.0 * s;
+        }
+
+        // Imported custom dictionaries list
+        y += 10.0 * s;
+        draw_text(&self.gfx.d2d_ctx, &self.gfx.dwrite, &fmt_sm, "已导入自定义词库", (x, y), 240.0 * s, 18.0 * s, fade(self.theme.ink2, ga));
+        y += 24.0 * s;
+        if self.custom_dicts.is_empty() {
+            let empty_r = RectF::new(x, y, w, 38.0 * s);
+            fill_round_rect(&self.gfx.d2d_ctx, empty_r, 9.0 * s, fade(self.theme.chip_bg, ga));
+            draw_text(&self.gfx.d2d_ctx, &self.gfx.dwrite, &fmt_xs, "暂无自定义词库 · 点击上方「导入自定义词库」添加本地词表", (empty_r.x + 12.0 * s, empty_r.y + 12.0 * s), w - 24.0 * s, 16.0 * s, fade(self.theme.ink3, ga));
+        } else {
+            let custom_list = self.custom_dicts.clone();
+            for (name, bytes) in custom_list {
+                let cr = RectF::new(x, y, w, 36.0 * s);
+                fill_round_rect(&self.gfx.d2d_ctx, cr, 9.0 * s, fade(self.theme.chip_bg, ga));
+                stroke_round_rect(&self.gfx.d2d_ctx, cr, 9.0 * s, fade(self.theme.hair, ga), 1.0);
+                let sz_lbl = if bytes >= 1024 * 1024 {
+                    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+                } else {
+                    format!("{} KB", (bytes / 1024).max(1))
+                };
+                draw_text(&self.gfx.d2d_ctx, &self.gfx.dwrite, &fmt_sm, &name, (cr.x + 12.0 * s, cr.y + 10.0 * s), w - 130.0 * s, 18.0 * s, fade(self.theme.ink, ga));
+                draw_text(&self.gfx.d2d_ctx, &self.gfx.dwrite, &fmt_xs, &sz_lbl, (cr.x + w - 98.0 * s, cr.y + 11.0 * s), 58.0 * s, 16.0 * s, fade(self.theme.ink3, ga));
+                let del_r = RectF::new(cr.x + w - 34.0 * s, cr.y + 7.0 * s, 22.0 * s, 22.0 * s);
+                fill_round_rect(&self.gfx.d2d_ctx, del_r, 11.0 * s, if del_r.contains(mouse.0, mouse.1) { fade(self.theme.danger_bg, ga) } else { fade(self.theme.row_hover, ga) });
+                draw_text_centered(&self.gfx.d2d_ctx, &self.gfx.dwrite, &fmt_sm, "×", del_r, fade(if del_r.contains(mouse.0, mouse.1) { self.theme.danger } else { self.theme.ink2 }, ga));
+                self.hits.push(HitItem { rect: del_r, action: HitAction::DeleteCustomDict(name), hand: true });
+                y += 42.0 * s;
+            }
+        }
     }
 
     // ------------------------------------------------------------------ 5 AI
@@ -3247,16 +3434,8 @@ impl PanelApp {
                 );
             }
         }
-        draw_text(
-            ctx,
-            &self.gfx.dwrite,
-            &fmt_xs,
-            &self.status_text,
-            (p_rect.x + pad_x, top + (foot_h - 14.0 * s) * 0.5),
-            p_rect.w * 0.68,
-            18.0 * s,
-            fade(self.theme.ink2, ga),
-        );
+        // Bottom-left status hint intentionally omitted for clean glass footer.
+        let _ = &self.status_text;
         let right_txt = match &self.stats {
             Some(st) => format!("守护在线 · {:.1} MB · {} us", st.working_set_kb as f64 / 1024.0, st.avg_key_latency_us),
             None => "守护离线".to_owned(),
@@ -3294,6 +3473,7 @@ impl PanelApp {
     ) {
         let rail_horiz = self.prefs.rail_horiz;
         self.draw_glass_rect(r_rect, rr, ga, blur_mix, has_host_blur, fallback_blur);
+        draw_glass_sheen(&self.gfx.d2d_factory, &self.gfx.d2d_ctx, r_rect, rr, self.theme.night, ga * 0.8);
         self.paint_hover_light(
             r_rect,
             rr,
@@ -3313,8 +3493,14 @@ impl PanelApp {
             }
         };
 
+        let vis = self.visible_sections();
+        let vis_len = vis.len();
+        let total_btns = vis_len + 2;
+        let theme_slot = vis_len;
+        let side_slot = vis_len + 1;
+
         let sep = (metrics.end_padding
-            + SECTION_COUNT as f32 * (metrics.button + metrics.gap)
+            + vis_len as f32 * (metrics.button + metrics.gap)
             + (metrics.group_gap - metrics.gap) * 0.5)
             * s;
         let (sa, sb) = (on_rail(sep, -7.0 * s), on_rail(sep, 7.0 * s));
@@ -3329,14 +3515,15 @@ impl PanelApp {
         let mut hover_rail: i32 = -1;
         let mut btn_rects = [RectF::default(); RAIL_BTN_COUNT];
 
-        for i in 0..RAIL_BTN_COUNT {
-            let is_theme = i == THEME_BTN_IDX;
-            let is_side = i == RAIL_SIDE_BTN_IDX;
-            let active = i == self.section;
+        for i in 0..total_btns {
+            let is_theme = i == theme_slot;
+            let is_side = i == side_slot;
+            let sec_opt = if i < vis_len { Some(vis[i]) } else { None };
+            let active = sec_opt == Some(self.section);
             let along = metrics.end_padding
                 + metrics.button * 0.5
                 + i as f32 * (metrics.button + metrics.gap)
-                + if i >= SECTION_COUNT { metrics.group_gap } else { 0.0 };
+                + if i >= vis_len { metrics.group_gap } else { 0.0 };
             let c0 = on_rail(along * s, 0.0);
             let br = RectF::new(c0.0 - btn_s * 0.5, c0.1 - btn_s * 0.5, btn_s, btn_s);
             btn_rects[i] = br;
@@ -3362,14 +3549,16 @@ impl PanelApp {
             let hvv = *hv;
 
             let mut scale = 1.0f32;
-            if i < SECTION_COUNT && self.rail_pop[i] > 0.0 {
-                let p = 1.0 - self.rail_pop[i];
-                scale = if p < 0.6 {
-                    0.86 + 0.20 * ease_spring(p / 0.6)
-                } else {
-                    1.06 - 0.06 * ((p - 0.6) / 0.4)
-                };
-                self.rail_pop[i] = (self.rail_pop[i] - dt / 0.45).max(0.0);
+            if let Some(si) = sec_opt {
+                if self.rail_pop[si] > 0.0 {
+                    let p = 1.0 - self.rail_pop[si];
+                    scale = if p < 0.6 {
+                        0.86 + 0.20 * ease_spring(p / 0.6)
+                    } else {
+                        1.06 - 0.06 * ((p - 0.6) / 0.4)
+                    };
+                    self.rail_pop[si] = (self.rail_pop[si] - dt / 0.45).max(0.0);
+                }
             }
             let bw = btn_s * scale;
             let b_draw = RectF::new(c0.0 - bw * 0.5, c0.1 - bw * 0.5, bw, bw);
@@ -3424,7 +3613,7 @@ impl PanelApp {
             } else if is_side {
                 if rail_horiz { IconId::ArrowsVertical } else { IconId::ArrowsHorizontal }
             } else {
-                SECTIONS[i].icon
+                SECTIONS[sec_opt.unwrap_or(0)].icon
             };
             let icon_col = if active {
                 fade(self.theme.ink, ga)
@@ -3476,7 +3665,7 @@ impl PanelApp {
             self.hint_since = now;
         }
         let fmt_tip = self.gfx.font(0, 11.5 * s, false, false).unwrap();
-        for i in 0..RAIL_BTN_COUNT {
+        for i in 0..total_btns {
             let hint = &mut self.rail_hints[i];
             let over = i as i32 == hover_rail;
             if over {
@@ -3491,9 +3680,9 @@ impl PanelApp {
             }
         }
 
-        let draw_order: Vec<usize> = (0..RAIL_BTN_COUNT)
+        let draw_order: Vec<usize> = (0..total_btns)
             .filter(|&i| i as i32 != hover_rail)
-            .chain(if hover_rail >= 0 { Some(hover_rail as usize) } else { None })
+            .chain(if hover_rail >= 0 && (hover_rail as usize) < total_btns { Some(hover_rail as usize) } else { None })
             .collect();
         for i in draw_order {
             let t = self.rail_hints[i].progress;
@@ -3502,20 +3691,20 @@ impl PanelApp {
             }
             let a = t * t * (3.0 - 2.0 * t);
             let br = btn_rects[i];
-            let label = if i == THEME_BTN_IDX {
+            let label = if i == theme_slot {
                 if self.gfx.reveal.is_active() {
                     "主题切换中".to_owned()
                 } else {
                     format!("切换：{}", self.skin.next().display_name())
                 }
-            } else if i == RAIL_SIDE_BTN_IDX {
+            } else if i == side_slot {
                 if rail_horiz {
                     if dock == RailEdge::Top { "移到底部" } else { "移到顶部" }.to_owned()
                 } else {
                     if dock == RailEdge::Left { "移到右侧" } else { "移到左侧" }.to_owned()
                 }
             } else {
-                SECTIONS[i].label.to_owned()
+                SECTIONS[vis[i]].label.to_owned()
             };
             let (tw, _) = self.gfx.measure_text(&fmt_tip, &label);
             let hw = tw + 20.0 * s;
@@ -3698,7 +3887,12 @@ fn measure_active_dict_mb(data_dir: &Path) -> f64 {
         .unwrap_or(0.0)
 }
 
-fn run_sync_worker(data_dir: &Path, explicit_data_dir: bool, pipe_name: &str) -> Result<String, String> {
+fn run_sync_worker(
+    data_dir: &Path,
+    explicit_data_dir: bool,
+    pipe_name: &str,
+    local_only: bool,
+) -> Result<String, String> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
@@ -3707,7 +3901,8 @@ fn run_sync_worker(data_dir: &Path, explicit_data_dir: bool, pipe_name: &str) ->
     if !sync_exe.is_file() {
         return Err(format!("找不到 {}", sync_exe.display()));
     }
-    let mut cmd = format!("\"{}\" --force-online", sync_exe.display());
+    let flag = if local_only { "--local-only" } else { "--force-online" };
+    let mut cmd = format!("\"{}\" {flag}", sync_exe.display());
     if explicit_data_dir {
         cmd.push_str(&format!(" --data-dir \"{}\"", data_dir.display()));
     }
@@ -3748,6 +3943,236 @@ fn run_sync_worker(data_dir: &Path, explicit_data_dir: bool, pipe_name: &str) ->
     }
 }
 
+fn default_preset_sources() -> Vec<DictSourceEntry> {
+    vec![
+        DictSourceEntry {
+            name: "rime_ice_8105".to_owned(),
+            url: "https://cdn.jsdelivr.net/gh/iDvel/rime-ice@main/cn_dicts/8105.dict.yaml".to_owned(),
+            fallback_url: Some("https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/8105.dict.yaml".to_owned()),
+            enabled: true,
+        },
+        DictSourceEntry {
+            name: "rime_ice_base".to_owned(),
+            url: "https://cdn.jsdelivr.net/gh/iDvel/rime-ice@main/cn_dicts/base.dict.yaml".to_owned(),
+            fallback_url: Some("https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/base.dict.yaml".to_owned()),
+            enabled: true,
+        },
+        DictSourceEntry {
+            name: "rime_ice_ext".to_owned(),
+            url: "https://cdn.jsdelivr.net/gh/iDvel/rime-ice@main/cn_dicts/ext.dict.yaml".to_owned(),
+            fallback_url: Some("https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/ext.dict.yaml".to_owned()),
+            enabled: true,
+        },
+        DictSourceEntry {
+            name: "rime_ice_others".to_owned(),
+            url: "https://cdn.jsdelivr.net/gh/iDvel/rime-ice@main/cn_dicts/others.dict.yaml".to_owned(),
+            fallback_url: Some("https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/others.dict.yaml".to_owned()),
+            enabled: true,
+        },
+        DictSourceEntry {
+            name: "rime_ice_tencent".to_owned(),
+            url: "https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/tencent.dict.yaml".to_owned(),
+            fallback_url: Some("https://cdn.jsdelivr.net/gh/iDvel/rime-ice@main/cn_dicts/tencent.dict.yaml".to_owned()),
+            enabled: false,
+        },
+        DictSourceEntry {
+            name: "rime_ice_41448".to_owned(),
+            url: "https://cdn.jsdelivr.net/gh/iDvel/rime-ice@main/cn_dicts/41448.dict.yaml".to_owned(),
+            fallback_url: Some("https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/41448.dict.yaml".to_owned()),
+            enabled: false,
+        },
+    ]
+}
+
+fn dict_source_meta(name: &str) -> (&'static str, &'static str) {
+    match name {
+        "rime_ice_8105" => ("8105 常用字表", "通用规范常用汉字全字表（约 8,100+ 字）"),
+        "rime_ice_base" => ("base 核心词库", "高频现代汉语基础词库（约 54 万词条）"),
+        "rime_ice_ext" => ("ext 热门扩展词库", "流行词汇与专业扩展词库（约 34 万词条）"),
+        "rime_ice_others" => ("others 杂项容错词库", "网络口语、高频俗语与读音容错补充"),
+        "rime_ice_tencent" => ("tencent 腾讯大词库", "超大词向量词库（可选，自动注音合并）"),
+        "rime_ice_41448" => ("41448 全字表", "生僻字与繁体扩展字表（按需启用）"),
+        _ => ("自定义远程词源", "sync_sources.toml 配置的 HTTPS 词库源"),
+    }
+}
+
+fn load_dict_sources(data_dir: &Path) -> Vec<DictSourceEntry> {
+    let path = data_dir.join("sync_sources.toml");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return default_preset_sources();
+    };
+    let mut list: Vec<DictSourceEntry> = Vec::new();
+    let mut cur: Option<DictSourceEntry> = None;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t == "[[sources]]" || t == "[[source]]" {
+            if let Some(c) = cur.take() {
+                if !c.url.is_empty() {
+                    list.push(c);
+                }
+            }
+            cur = Some(DictSourceEntry {
+                name: String::new(),
+                url: String::new(),
+                fallback_url: None,
+                enabled: true,
+            });
+            continue;
+        }
+        let Some((k, v)) = t.split_once('=') else { continue; };
+        let val = v.trim().trim_matches('"').trim_matches('\'');
+        if let Some(ref mut c) = cur {
+            match k.trim() {
+                "name" => c.name = val.to_owned(),
+                "url" => c.url = val.to_owned(),
+                "fallback_url" => c.fallback_url = if val.is_empty() { None } else { Some(val.to_owned()) },
+                "enabled" => c.enabled = matches!(val.to_ascii_lowercase().as_str(), "true" | "1"),
+                _ => {}
+            }
+        }
+    }
+    if let Some(c) = cur {
+        if !c.url.is_empty() {
+            list.push(c);
+        }
+    }
+    if list.is_empty() {
+        return default_preset_sources();
+    }
+    let is_legacy = !list.iter().any(|s| s.name == "rime_ice_others");
+    if is_legacy {
+        if let Some(ext) = list.iter_mut().find(|s| s.name == "rime_ice_ext") {
+            ext.enabled = true;
+        }
+    }
+    for def in default_preset_sources() {
+        if !list.iter().any(|s| s.name == def.name) {
+            list.push(def);
+        }
+    }
+    list
+}
+
+fn save_dict_sources(data_dir: &Path, list: &[DictSourceEntry]) {
+    let mut out = String::from(
+        "# Daimon IME open-source dictionary sync sources (runtime fetch only)\n\
+         # Primary: jsDelivr CDN (China-friendly) | Fallback: GitHub Raw\n",
+    );
+    for src in list {
+        out.push_str("\n[[sources]]\n");
+        out.push_str(&format!("name = \"{}\"\n", src.name.replace('"', "")));
+        out.push_str(&format!("url = \"{}\"\n", src.url.replace('"', "")));
+        if let Some(ref fb) = src.fallback_url {
+            out.push_str(&format!("fallback_url = \"{}\"\n", fb.replace('"', "")));
+        }
+        out.push_str(&format!("enabled = {}\n", src.enabled));
+    }
+    let _ = atomic_write(&data_dir.join("sync_sources.toml"), out.as_bytes());
+}
+
+fn scan_custom_dicts(data_dir: &Path) -> Vec<(String, u64)> {
+    let dir = data_dir.join("custom_dicts");
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, u64)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            let low = name.to_ascii_lowercase();
+            if low.ends_with(".txt") || low.ends_with(".dict.yaml") || low.ends_with(".yaml") || low.ends_with(".csv") {
+                let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                Some((name, len))
+            } else {
+                None
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+#[repr(C)]
+struct OpenFileNameW {
+    l_struct_size: u32,
+    hwnd_owner: HWND,
+    h_instance: isize,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    lpstr_file_title: *mut u16,
+    n_max_file_title: u32,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: *const u16,
+    l_cust_data: isize,
+    lpfn_hook: isize,
+    lp_template_name: *const u16,
+    pv_reserved: *mut c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+}
+
+fn open_dict_file_dialog(hwnd: HWND) -> Option<PathBuf> {
+    let filter: Vec<u16> = "词库文件 (*.txt;*.yaml;*.csv)\0*.txt;*.yaml;*.csv\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "导入自定义词库".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    let mut ofn = OpenFileNameW {
+        l_struct_size: size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: hwnd,
+        h_instance: 0,
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: buf.as_mut_ptr(),
+        n_max_file: buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: std::ptr::null(),
+        lpstr_title: title.as_ptr(),
+        flags: 0x0008_0000 | 0x0000_1000 | 0x0000_0800 | 0x0000_0008, // EXPLORER | FILEMUSTEXIST | PATHMUSTEXIST | NOCHANGEDIR
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: std::ptr::null(),
+        l_cust_data: 0,
+        lpfn_hook: 0,
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    if len == 0 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+}
+
 fn create_daimon_app_icon(size: i32) -> HICON {
     if size <= 0 {
         return HICON::default();
@@ -3771,8 +4196,8 @@ fn create_daimon_app_icon(size: i32) -> HICON {
         Ok(bm) if !bits_ptr.is_null() => bm,
         _ => return HICON::default(),
     };
-    let src_sz = assets_v15::LAYER_SIZE;
-    let src = assets_v15::build_combined_mark_bgra((0xFF, 0xE2, 0xEA), (0xFF, 0x4E, 0x74));
+    let src_sz = size as usize;
+    let src = assets_v15::build_crisp_mark_bgra(src_sz, (0xFF, 0xE2, 0xEA), (0xF0, 0x22, 0x42));
     let pixels =
         unsafe { std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (size * size) as usize) };
     let s = size as f32;
@@ -4006,6 +4431,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         Err(err) => format!("同步失败：{err}"),
                     };
                     st.refresh_stats();
+                    st.dict_sources = load_dict_sources(&st.data_dir);
+                    st.custom_dicts = scan_custom_dicts(&st.data_dir);
                 }
             }
             LRESULT(0)
@@ -4144,6 +4571,8 @@ pub fn run_window(data_dir: PathBuf, explicit_data_dir: bool, pipe_name: String)
 
     let now_inst = Instant::now();
     let blur_init = if prefs.blur_enabled { prefs.blur_radius } else { 0.0 };
+    let dict_sources = load_dict_sources(&data_dir);
+    let custom_dicts = scan_custom_dicts(&data_dir);
     let mut app = Box::new(PanelApp {
         hwnd,
         gfx,
@@ -4183,10 +4612,12 @@ pub fn run_window(data_dir: PathBuf, explicit_data_dir: bool, pipe_name: String)
         tilt: (0.0, 0.0),
         scroll: [0.0; SECTION_COUNT],
         scroll_target: [0.0; SECTION_COUNT],
-        toggle_anims: [ToggleAnim::default(); 18],
+        toggle_anims: [ToggleAnim::default(); 19],
         slider_anims: [SliderAnim::default(); 12],
         row_hover: [0.0; 16],
         ripples: [Ripple::default(); 8],
+        dict_sources,
+        custom_dicts,
         mouse_pos: (-1000.0, -1000.0),
         mouse_valid: false,
         mouse_down: false,
