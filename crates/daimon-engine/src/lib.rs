@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Daimon IME core decoding engine (M1).
+
+pub mod lexicon;
+pub mod session;
+
+pub use lexicon::{Lexicon, LexiconMatch};
+pub use session::{InputSession, DEFAULT_PAGE_SIZE};
+
 /// Supported input schemes for Daimon's decoding engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PinyinScheme {
@@ -34,32 +43,45 @@ impl Default for EngineConfig {
     }
 }
 
-/// Minimal M0 engine shell ready to host mmap dictionary + Viterbi + habit DB in M1/M2.
+/// Core engine holding the shared lexicon and configuration.
 #[derive(Debug)]
 pub struct Engine {
     config: EngineConfig,
+    lexicon: std::sync::Arc<Lexicon>,
 }
 
 impl Engine {
     pub fn new(config: EngineConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            lexicon: std::sync::Arc::new(Lexicon::new()),
+        }
     }
 
     pub fn config(&self) -> &EngineConfig {
         &self.config
     }
 
-    /// M0 placeholder lookup returning a deterministic stub candidate list.
-    pub fn query_stub(&self, preedit: &str) -> Vec<Candidate> {
-        let trimmed = preedit.trim();
-        if trimmed.is_empty() {
-            return Vec::new();
-        }
-        vec![Candidate {
-            text: trimmed.to_owned(),
-            comment: Some("stub".to_owned()),
-            score: 0,
-        }]
+    pub fn lexicon(&self) -> std::sync::Arc<Lexicon> {
+        std::sync::Arc::clone(&self.lexicon)
+    }
+
+    pub fn new_session(&self, initial_mode: daimon_ipc::protocol::InputMode) -> InputSession {
+        InputSession::new(self.lexicon(), initial_mode)
+    }
+
+    /// Look up candidates for a pinyin query.
+    pub fn query(&self, preedit: &str) -> Vec<Candidate> {
+        self.lexicon
+            .lookup(preedit)
+            .into_iter()
+            .take(self.config.max_candidates)
+            .map(|m| Candidate {
+                text: m.text,
+                comment: None,
+                score: m.score,
+            })
+            .collect()
     }
 }
 
@@ -72,9 +94,9 @@ mod tests {
         let engine = Engine::new(EngineConfig::default());
         assert_eq!(engine.config().scheme, PinyinScheme::FullPinyin);
         assert!(engine.config().enable_typo_correction);
-        assert_eq!(engine.query_stub("").len(), 0);
-        let cands = engine.query_stub("nihao");
-        assert_eq!(cands.len(), 1);
-        assert_eq!(cands[0].text, "nihao");
+        assert_eq!(engine.query("").len(), 0);
+        let cands = engine.query("nihao");
+        assert!(!cands.is_empty());
+        assert_eq!(cands[0].text, "你好");
     }
 }

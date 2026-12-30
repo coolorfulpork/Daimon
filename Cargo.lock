@@ -8,11 +8,16 @@ version = "0.1.0"
 dependencies = [
  "daimon-engine",
  "daimon-ipc",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]
 name = "daimon-engine"
 version = "0.1.0"
+dependencies = [
+ "daimon-ipc",
+]
 
 [[package]]
 name = "daimon-ipc"
