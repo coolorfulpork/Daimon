@@ -3,6 +3,7 @@
 
 mod compiler;
 mod fetcher;
+mod splash;
 mod sync_card;
 
 use compiler::{
@@ -11,9 +12,10 @@ use compiler::{
 };
 use daimon_ipc::guids::IPC_PROTOCOL_VERSION;
 use fetcher::{
-    fetch_sources, read_offline_only, FetchSummary, SyncSourcesConfig,
-    DEFAULT_SYNC_SOURCES_TEMPLATE,
+    fetch_sources, mark_splash_shown, read_offline_only, read_splash_mode, FetchSummary,
+    SyncSourcesConfig, SyncState, DEFAULT_SYNC_SOURCES_TEMPLATE,
 };
+use splash::{run_dual_arc_splash, should_play_splash};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
@@ -33,6 +35,7 @@ struct CliOptions {
     boot_delay_secs: u64,
     silent: bool,
     demo_card: bool,
+    demo_splash: bool,
     data_dir: Option<PathBuf>,
     pipe_name: Option<String>,
     source_file: Option<PathBuf>,
@@ -46,6 +49,7 @@ impl Default for CliOptions {
             boot_delay_secs: 0,
             silent: false,
             demo_card: false,
+            demo_splash: false,
             data_dir: None,
             pipe_name: None,
             source_file: None,
@@ -76,6 +80,7 @@ where
             "--dry-run" => opts.dry_run = true,
             "--silent" => opts.silent = true,
             "--demo-card" => opts.demo_card = true,
+            "--demo-splash" => opts.demo_splash = true,
             "--boot-delay" => {
                 if let Some(raw) = list.get(i + 1) {
                     if let Ok(secs) = raw.parse::<u64>() {
@@ -290,6 +295,16 @@ fn main() -> ExitCode {
         };
     }
 
+    if opts.demo_splash {
+        if opts.silent {
+            return ExitCode::SUCCESS;
+        }
+        return match run_dual_arc_splash() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
+
     let data_dir = resolve_data_dir(opts.data_dir.as_deref());
     let pipe_name = opts
         .pipe_name
@@ -299,11 +314,15 @@ fn main() -> ExitCode {
     if opts.dry_run {
         attach_parent_console_if_needed();
         let offline_only = read_offline_only(&data_dir);
+        let splash_mode = read_splash_mode(&data_dir);
+        let sync_state = SyncState::load_or_default(&data_dir);
         let sources_cfg = SyncSourcesConfig::load_or_default(&data_dir);
         let enabled_sources = sources_cfg.enabled_sources().count();
         println!("daimon-sync dry-run ok");
         println!("  data_dir: {}", data_dir.display());
         println!("  offline_only: {offline_only}");
+        println!("  splash_mode: {}", splash_mode.as_str());
+        println!("  splash_shown: {}", sync_state.splash_shown);
         println!("  enabled_sources: {enabled_sources}");
         println!("  source_file_override: {}", opts.source_file.is_some());
         println!("  boot_delay_secs: {}", opts.boot_delay_secs);
@@ -318,6 +337,13 @@ fn main() -> ExitCode {
 
     if opts.boot_delay_secs > 0 {
         thread::sleep(Duration::from_secs(opts.boot_delay_secs));
+    }
+
+    let splash_mode = read_splash_mode(&data_dir);
+    let sync_state = SyncState::load_or_default(&data_dir);
+    if should_play_splash(splash_mode, sync_state.splash_shown, opts.silent) {
+        let _ = run_dual_arc_splash();
+        let _ = mark_splash_shown(&data_dir);
     }
 
     let card = if opts.silent {
@@ -394,7 +420,12 @@ mod tests {
         );
         assert!(!opts.dry_run);
         assert!(!opts.demo_card);
+        assert!(!opts.demo_splash);
         assert!(!opts.show_version);
+
+        let splash_opts = parse_args_from(vec!["--demo-splash".to_owned()]);
+        assert!(splash_opts.demo_splash);
+        assert!(!splash_opts.demo_card);
     }
 
     #[test]

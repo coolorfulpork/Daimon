@@ -1,0 +1,167 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  build-and-verify:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (x64 + x86)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+
+      - name: Cache Cargo registry and build outputs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Run workspace tests (locked)
+        shell: pwsh
+        run: cargo test --workspace --locked
+
+      - name: Build dual-arch release artifacts
+        shell: pwsh
+        run: .\scripts\build-all.ps1
+
+      - name: Verify PE architecture, exports, CRT, and import red lines
+        shell: pwsh
+        run: |
+          python - <<'PY'
+          import pathlib, struct
+
+          def inspect_pe(path):
+              data = pathlib.Path(path).read_bytes()
+              e_lfanew = struct.unpack_from('<I', data, 0x3C)[0]
+              machine, num_sections, _, _, _, opt_hdr_size, _ = struct.unpack_from('<HHIIIHH', data, e_lfanew + 4)
+              arch = {0x8664: 'AMD64', 0x014C: 'I386'}.get(machine, hex(machine))
+              opt_off = e_lfanew + 24
+              magic = struct.unpack_from('<H', data, opt_off)[0]
+              subsystem = struct.unpack_from('<H', data, opt_off + 68)[0]
+              dd_off = opt_off + (112 if magic == 0x20B else 96)
+              exp_rva, _ = struct.unpack_from('<II', data, dd_off)
+              imp_rva, _ = struct.unpack_from('<II', data, dd_off + 8)
+              sec_off = opt_off + opt_hdr_size
+              sections = [struct.unpack_from('<IIII', data, sec_off + i * 40 + 8) for i in range(num_sections)]
+
+              def rva_to_off(rva):
+                  for vsize, vrva, rsize, roff in sections:
+                      if vrva <= rva < vrva + max(vsize, rsize):
+                          return roff + (rva - vrva)
+                  return None
+
+              def read_cstr(off):
+                  return data[off:data.index(b'\x00', off)].decode('ascii', errors='replace')
+
+              exports = []
+              if exp_rva:
+                  eo = rva_to_off(exp_rva)
+                  _, _, _, _, _, _, num_names, _, names_rva, _ = struct.unpack_from('<IIIIIIIIII', data, eo)
+                  no = rva_to_off(names_rva)
+                  for i in range(num_names):
+                      exports.append(read_cstr(rva_to_off(struct.unpack_from('<I', data, no + i * 4)[0])))
+
+              imports = []
+              if imp_rva:
+                  io = rva_to_off(imp_rva)
+                  while True:
+                      _, _, _, name_rva, _ = struct.unpack_from('<IIIII', data, io)
+                      if name_rva == 0:
+                          break
+                      imports.append(read_cstr(rva_to_off(name_rva)))
+                      io += 20
+
+              return arch, subsystem, len(data) / 1024.0, exports, imports
+
+          expected = ['DllCanUnloadNow', 'DllGetClassObject', 'DllRegisterServer', 'DllUnregisterServer']
+          tsf_ban = ('winhttp', 'wininet', 'ws2_32', 'mswsock', 'webview', 'electron')
+
+          for name, exp_arch in [('daimon_tsf_x64.dll', 'AMD64'), ('daimon_tsf_x86.dll', 'I386')]:
+              arch, subsys, kb, exports, imports = inspect_pe(f'dist/{name}')
+              assert arch == exp_arch, f'{name}: arch {arch} != {exp_arch}'
+              assert kb < 500.0, f'{name}: size {kb:.1f}KB exceeds 500KB limit'
+              assert sorted(exports) == sorted(expected), f'{name}: unexpected exports {exports}'
+              for imp in imports:
+                  low = imp.lower()
+                  assert 'vcruntime' not in low and 'msvcp' not in low, f'{name}: dynamic CRT {imp}'
+                  assert not any(b in low for b in tsf_ban), f'{name}: banned import {imp}'
+
+          for name in ['daimon-daemon.exe', 'daimon-sync.exe', 'daimon-settings.exe']:
+              arch, subsys, kb, exports, imports = inspect_pe(f'dist/{name}')
+              assert arch == 'AMD64', f'{name}: arch {arch}'
+              assert subsys == 2, f'{name}: expected GUI subsystem 2, got {subsys}'
+              for imp in imports:
+                  low = imp.lower()
+                  assert 'vcruntime' not in low and 'msvcp' not in low, f'{name}: dynamic CRT {imp}'
+                  assert 'webview' not in low and 'electron' not in low, f'{name}: banned runtime {imp}'
+
+          print('PE gate passed for all 5 artifacts.')
+          PY
+
+      - name: Validate PowerShell scripts syntax
+        shell: pwsh
+        run: |
+          foreach ($script in @('scripts/install.ps1', 'scripts/uninstall.ps1', 'scripts/build-all.ps1', 'scripts/register-dev.ps1')) {
+              $tokens = $null
+              $errors = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script), [ref]$tokens, [ref]$errors)
+              if ($errors.Count -gt 0) {
+                  throw "Syntax errors in ${script}: $($errors -join '; ')"
+              }
+          }
+
+      - name: Package release bundle and checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path stage | Out-Null
+          Copy-Item dist\* stage\
+          Copy-Item scripts\install.ps1, scripts\uninstall.ps1 stage\
+          Copy-Item LICENSE, PRIVACY.md, README.md stage\
+          Compress-Archive -Path stage\* -DestinationPath daimon-ime-windows-x64.zip -Force
+          $sums = Get-ChildItem dist\* | Sort-Object Name | ForEach-Object {
+              $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+              "$h  $($_.Name)"
+          }
+          $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath daimon-ime-windows-x64.zip).Hash.ToLowerInvariant()
+          $sums += "$zipHash  daimon-ime-windows-x64.zip"
+          $sums | Set-Content -Path SHA256SUMS.txt -Encoding ASCII
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: daimon-ime-windows-x64
+          path: |
+            daimon-ime-windows-x64.zip
+            SHA256SUMS.txt
+
+      - name: Publish GitHub Release on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        permissions:
+          contents: write
+        uses: softprops/action-release@v2
+        with:
+          files: |
+            daimon-ime-windows-x64.zip
+            SHA256SUMS.txt

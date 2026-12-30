@@ -7,6 +7,7 @@
 //! endpoints when `offline_only = false`, or read from an explicit local file
 //! via `--source-file`.
 
+use crate::splash::SplashMode;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fmt;
@@ -190,6 +191,7 @@ pub struct SourceSyncState {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncState {
     pub last_run_unix: u64,
+    pub splash_shown: bool,
     pub sources: BTreeMap<String, SourceSyncState>,
 }
 
@@ -241,6 +243,11 @@ impl SyncState {
                         state.last_run_unix = ts;
                     }
                 }
+                (None, "splash_shown") => {
+                    if let Some(b) = parse_bool(&val) {
+                        state.splash_shown = b;
+                    }
+                }
                 (Some(name), "etag") => {
                     if let Some(entry) = state.sources.get_mut(name) {
                         entry.etag = if val.is_empty() { None } else { Some(val) };
@@ -275,6 +282,7 @@ impl SyncState {
         let mut out = String::new();
         out.push_str("# Daimon IME sync ETag cache state\n");
         out.push_str(&format!("last_run_unix = {}\n", self.last_run_unix));
+        out.push_str(&format!("splash_shown = {}\n", self.splash_shown));
 
         for (name, rec) in &self.sources {
             out.push_str(&format!("\n[sources.\"{}\"]\n", escape_toml_str(name)));
@@ -351,6 +359,41 @@ pub fn parse_offline_only(content: &str) -> bool {
         }
     }
     offline_only
+}
+
+/// Reads `splash_mode` from `<data_dir>/config.toml` (defaults to `SplashMode::FirstLaunch`).
+pub fn read_splash_mode(data_dir: &Path) -> SplashMode {
+    let path = data_dir.join(CONFIG_FILE_NAME);
+    let Ok(content) = fs::read_to_string(&path) else {
+        return SplashMode::FirstLaunch;
+    };
+    parse_splash_mode(&content)
+}
+
+/// Parses `splash_mode` from raw `config.toml` text (defaults to `SplashMode::FirstLaunch`).
+pub fn parse_splash_mode(content: &str) -> SplashMode {
+    let mut mode = SplashMode::FirstLaunch;
+    for raw_line in content.lines() {
+        let line = strip_comment(raw_line).trim();
+        if line.is_empty() || line.starts_with('[') {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        if raw_key.trim() == "splash_mode" {
+            mode = SplashMode::from_config_str(unquote(raw_val.trim()));
+        }
+    }
+    mode
+}
+
+/// Atomically records `splash_shown = true` in `<data_dir>/sync_state.toml`
+/// without clobbering existing ETag or run timestamp fields.
+pub fn mark_splash_shown(data_dir: &Path) -> Result<PathBuf, FetchError> {
+    let mut state = SyncState::load_or_default(data_dir);
+    state.splash_shown = true;
+    state.save(data_dir)
 }
 
 /// Reads a local Rime dictionary text file directly without network activity.
@@ -933,6 +976,7 @@ enabled = true
         let dir = temp_dir("etag_rt");
         let mut state = SyncState {
             last_run_unix: 1_735_000_000,
+            splash_shown: false,
             sources: BTreeMap::new(),
         };
         state.sources.insert(
@@ -994,5 +1038,55 @@ enabled = false
         assert_eq!(ok.host, "cdn.example.invalid");
         assert_eq!(ok.port, 8443);
         assert_eq!(ok.path_and_query, "/dicts/core.yaml?v=1");
+    }
+
+    #[test]
+    fn splash_mode_config_and_sync_state_splash_shown_roundtrip() {
+        let dir = temp_dir("splash_state_rt");
+        assert_eq!(read_splash_mode(&dir), SplashMode::FirstLaunch);
+        assert_eq!(parse_splash_mode(""), SplashMode::FirstLaunch);
+        assert_eq!(
+            parse_splash_mode("splash_mode = \"every_boot\" # boot animation\n"),
+            SplashMode::EveryBoot
+        );
+        assert_eq!(
+            parse_splash_mode("splash_mode = \"silent\"\n"),
+            SplashMode::Silent
+        );
+
+        atomic_write(&dir.join(CONFIG_FILE_NAME), b"splash_mode = \"every_boot\"\n").unwrap();
+        assert_eq!(read_splash_mode(&dir), SplashMode::EveryBoot);
+
+        // Initial state has splash_shown = false.
+        let initial = SyncState::load_or_default(&dir);
+        assert!(!initial.splash_shown);
+
+        // Atomic mark_splash_shown persists true and preserves existing fields.
+        let mut seeded = SyncState {
+            last_run_unix: 1_735_111_222,
+            splash_shown: false,
+            sources: BTreeMap::new(),
+        };
+        seeded.sources.insert(
+            "core".to_owned(),
+            SourceSyncState {
+                etag: Some("\"v1\"".to_owned()),
+                last_modified: None,
+                last_sync_unix: 1_735_111_222,
+                cached_file: None,
+            },
+        );
+        seeded.save(&dir).unwrap();
+
+        mark_splash_shown(&dir).expect("mark_splash_shown should succeed atomically");
+        let reloaded = SyncState::load_or_default(&dir);
+        assert!(reloaded.splash_shown);
+        assert_eq!(reloaded.last_run_unix, 1_735_111_222);
+        assert_eq!(
+            reloaded.sources.get("core").and_then(|s| s.etag.as_deref()),
+            Some("\"v1\"")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -6,11 +6,12 @@ mod aux_provider;
 mod candidate_ui;
 mod config;
 mod game_shield;
+mod motion;
 mod pipe_server;
 mod security;
 
 use app_memory::AppMemory;
-use aux_provider::{AuxConfig, AuxProvider};
+use aux_provider::{AuxConfig, AuxKind, AuxProvider, AuxSlot};
 use candidate_ui::CandidateUi;
 use config::{log_diag, resolve_data_dir, DaemonConfig};
 use daimon_engine::{Engine, GameProfileRegistry};
@@ -200,7 +201,7 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let demo_comp = CompositionState {
+        let mut demo_comp = CompositionState {
             preedit: "nihao".to_owned(),
             candidates: vec![
                 CandidateItem {
@@ -228,14 +229,46 @@ fn main() {
             page_index: 0,
             total_candidates: 5,
         };
-        ui.handle().update(
+        let handle = ui.handle();
+        handle.update(
+            Some(demo_comp.clone()),
+            CaretRect::default(),
+            InputMode::Chinese,
+            true,
+            false,
+        );
+        std::thread::sleep(Duration::from_millis(450));
+
+        // Guardian Pill Spring slide: 1 -> 2.
+        demo_comp.selected = 1;
+        handle.update(
+            Some(demo_comp.clone()),
+            CaretRect::default(),
+            InputMode::Chinese,
+            true,
+            false,
+        );
+        std::thread::sleep(Duration::from_millis(450));
+
+        // Guardian Pill Spring slide: 2 -> 3.
+        demo_comp.selected = 2;
+        handle.update(
             Some(demo_comp),
             CaretRect::default(),
             InputMode::Chinese,
             true,
             false,
         );
-        std::thread::sleep(Duration::from_millis(2500));
+        std::thread::sleep(Duration::from_millis(400));
+
+        // Auxiliary Slot Breath Reveal (downward expand + 2 px scanning shimmer).
+        handle.set_aux_slot(Some(AuxSlot::loading(AuxKind::Translation, "en")));
+        std::thread::sleep(Duration::from_millis(550));
+
+        handle.set_aux_slot(Some(AuxSlot::ready(AuxKind::Translation, "Hello", "en")));
+        std::thread::sleep(Duration::from_millis(550));
+
+        handle.hide();
         ui.shutdown();
         return;
     }
