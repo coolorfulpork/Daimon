@@ -4,15 +4,17 @@
 mod app_memory;
 mod candidate_ui;
 mod config;
+mod game_shield;
 mod pipe_server;
 mod security;
 
 use app_memory::AppMemory;
 use candidate_ui::CandidateUi;
-use config::{resolve_data_dir, DaemonConfig};
-use daimon_engine::Engine;
+use config::{log_diag, resolve_data_dir, DaemonConfig};
+use daimon_engine::{Engine, GameProfileRegistry};
 use daimon_ipc::guids::IPC_PROTOCOL_VERSION;
 use daimon_ipc::protocol::{CandidateItem, CaretRect, CompositionState, InputMode};
+use game_shield::{diagnose_foreground, GameShieldMonitor, HandshakeRegistry};
 use pipe_server::run_pipe_server;
 use security::default_pipe_name;
 use std::path::PathBuf;
@@ -26,9 +28,11 @@ use windows::Win32::System::Console::{
 struct CliOptions {
     show_version: bool,
     show_check: bool,
+    show_game_check: bool,
     headless: bool,
     demo_ui: bool,
     offline_only: bool,
+    no_game_shield: bool,
     data_dir: Option<PathBuf>,
     pipe_name: String,
 }
@@ -38,9 +42,11 @@ fn parse_args() -> CliOptions {
     let mut opts = CliOptions {
         show_version: false,
         show_check: false,
+        show_game_check: false,
         headless: false,
         demo_ui: false,
         offline_only: false,
+        no_game_shield: false,
         data_dir: None,
         pipe_name: default_pipe_name(),
     };
@@ -50,9 +56,11 @@ fn parse_args() -> CliOptions {
         match args[i].as_str() {
             "--version" => opts.show_version = true,
             "--check" => opts.show_check = true,
+            "--game-check" => opts.show_game_check = true,
             "--headless" => opts.headless = true,
             "--demo-ui" => opts.demo_ui = true,
             "--offline-only" => opts.offline_only = true,
+            "--no-game-shield" => opts.no_game_shield = true,
             "--pipe-name" => {
                 if let Some(name) = args.get(i + 1) {
                     opts.pipe_name = name.clone();
@@ -104,6 +112,33 @@ fn main() {
     if opts.offline_only {
         daemon_cfg.offline_only = true;
     }
+    if opts.no_game_shield {
+        daemon_cfg.game_shield = false;
+    }
+
+    let handshake_registry = Arc::new(HandshakeRegistry::new());
+    let game_profiles = Arc::new(GameProfileRegistry::load_with_overrides(&data_dir));
+
+    if opts.show_game_check {
+        attach_parent_console_if_needed();
+        let diag = diagnose_foreground(&handshake_registry, &game_profiles);
+        println!("daimon-daemon game-check");
+        println!("  game_shield_enabled: {}", daemon_cfg.game_shield);
+        println!("  game_profiles: {}", game_profiles.len());
+        println!("  foreground_pid: {}", diag.pid);
+        println!(
+            "  foreground_exe: {}",
+            diag.exe_name.as_deref().unwrap_or("<unknown>")
+        );
+        println!("  known_game: {}", diag.is_known_game);
+        println!("  strict_anticheat: {}", diag.strict_anticheat);
+        println!("  exclusive_fullscreen: {}", diag.is_exclusive_fullscreen);
+        println!("  tsf_handshake: {}", diag.has_tsf_handshake);
+        println!("  uiless_requested: {}", diag.uiless_requested);
+        println!("  host_renders_ui: {}", diag.host_renders_ui);
+        println!("  decision: {:?}", diag.decision);
+        return;
+    }
 
     let engine = Arc::new(Engine::with_data_dir(
         daemon_cfg.to_engine_config(),
@@ -124,6 +159,8 @@ fn main() {
         );
         println!("  data_dir: {}", data_dir.display());
         println!("  offline_only: {}", daemon_cfg.offline_only);
+        println!("  game_shield: {}", daemon_cfg.game_shield);
+        println!("  game_profiles: {}", game_profiles.len());
         println!("  default_scheme: {:?}", engine.config().scheme);
         println!("  lexicon_entries: {}", engine.lexicon().len());
         println!("  target_resident_ram: 15-35 MB (idle 0% CPU)");
@@ -193,24 +230,48 @@ fn main() {
     };
 
     let ui_handle = ui.as_ref().map(|u| u.handle());
+    let mut shield_monitor = if !opts.headless && daemon_cfg.game_shield {
+        match GameShieldMonitor::start(
+            Arc::clone(&handshake_registry),
+            Arc::clone(&game_profiles),
+            ui_handle.clone(),
+        ) {
+            Ok(monitor) => Some(monitor),
+            Err(e) => {
+                log_diag("shield.start_failed", None, Some(-1));
+                attach_parent_console_if_needed();
+                eprintln!("warning: game shield monitor disabled: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let stop_flag = Arc::new(AtomicBool::new(false));
 
-    if let Err(e) = run_pipe_server(
+    let server_res = run_pipe_server(
         &opts.pipe_name,
-        engine,
+        Arc::clone(&engine),
         app_memory,
+        game_profiles,
+        handshake_registry,
+        daemon_cfg.game_shield,
         ui_handle,
         stop_flag,
-    ) {
-        attach_parent_console_if_needed();
-        eprintln!("pipe server error: {e}");
-        if let Some(ref mut u) = ui {
-            u.shutdown();
-        }
-        std::process::exit(1);
-    }
+    );
 
+    if let Some(ref mut monitor) = shield_monitor {
+        monitor.shutdown();
+    }
+    let _ = engine.save_habits();
     if let Some(ref mut u) = ui {
         u.shutdown();
+    }
+
+    if let Err(e) = server_res {
+        attach_parent_console_if_needed();
+        eprintln!("pipe server error: {e}");
+        std::process::exit(1);
     }
 }

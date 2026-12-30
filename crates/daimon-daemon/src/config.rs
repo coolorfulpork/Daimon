@@ -28,6 +28,7 @@ pub struct DaemonConfig {
     pub fuzzy_pinyin: bool,
     pub enable_typo_correction: bool,
     pub default_mode: InputMode,
+    pub game_shield: bool,
 }
 
 impl Default for DaemonConfig {
@@ -38,6 +39,7 @@ impl Default for DaemonConfig {
             fuzzy_pinyin: false,
             enable_typo_correction: true,
             default_mode: InputMode::Chinese,
+            game_shield: true,
         }
     }
 }
@@ -92,6 +94,11 @@ impl DaemonConfig {
                         cfg.default_mode = mode;
                     }
                 }
+                "game_shield" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.game_shield = b;
+                    }
+                }
                 _ => {}
             }
         }
@@ -107,12 +114,14 @@ impl DaemonConfig {
              scheme = \"{}\"\n\
              fuzzy_pinyin = {}\n\
              enable_typo_correction = {}\n\
-             default_mode = \"{}\"\n",
+             default_mode = \"{}\"\n\
+             game_shield = {}\n",
             self.offline_only,
             format_scheme(self.scheme),
             self.fuzzy_pinyin,
             self.enable_typo_correction,
             format_input_mode(self.default_mode),
+            self.game_shield,
         )
     }
 
@@ -328,10 +337,26 @@ mod tests {
             fuzzy_pinyin: true,
             enable_typo_correction: false,
             default_mode: InputMode::English,
+            game_shield: false,
         };
         let toml = cfg.to_toml();
         let parsed = DaemonConfig::parse_toml(&toml);
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn config_game_shield_defaults_true_and_roundtrips_false() {
+        assert!(DaemonConfig::default().game_shield);
+        assert!(DaemonConfig::parse_toml("").game_shield);
+
+        let disabled = DaemonConfig {
+            game_shield: false,
+            ..DaemonConfig::default()
+        };
+        let serialized = disabled.to_toml();
+        assert!(serialized.contains("game_shield = false"));
+        let reparsed = DaemonConfig::parse_toml(&serialized);
+        assert!(!reparsed.game_shield);
     }
 
     #[test]
@@ -348,6 +373,7 @@ mod tests {
             fuzzy_pinyin: true,
             enable_typo_correction: true,
             default_mode: InputMode::Chinese,
+            game_shield: true,
         };
         let saved = cfg.save(&dir).expect("first save");
         assert!(saved.exists());

@@ -3,6 +3,7 @@
 
 pub mod decoder;
 pub mod dict_format;
+pub mod game_profile;
 pub mod habits;
 pub mod lexicon;
 pub mod scheme;
@@ -12,6 +13,7 @@ pub use decoder::{DecodeResult, DecodedCandidate, DecoderConfig, FuzzyConfig, La
 pub use dict_format::{
     CompiledDict, DictEntry, DictFormatError, DictView, DICT_MAGIC, DICT_VERSION,
 };
+pub use game_profile::{GameProfile, GameProfileRegistry};
 pub use habits::{HabitError, HabitLoadReport, HabitStore, LastCommit, LearnedWord};
 pub use lexicon::{Lexicon, LexiconMatch};
 pub use scheme::PinyinScheme;

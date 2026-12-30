@@ -6,6 +6,7 @@
 
 use crate::decoder::{DecodeResult, DecodedCandidate, DecoderConfig, FuzzyConfig, LatticeDecoder};
 use crate::dict_format::CompiledDict;
+use crate::game_profile::GameProfile;
 use crate::habits::HabitStore;
 use crate::lexicon::Lexicon;
 use crate::scheme::PinyinScheme;
@@ -14,10 +15,11 @@ use daimon_ipc::protocol::{
 };
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-// Windows virtual-key codes used by the state machine.
+// Windows virtual-key codes and scan codes used by the state machine.
 const VK_BACK: u16 = 0x08;
 const VK_RETURN: u16 = 0x0D;
 const VK_SHIFT: u16 = 0x10;
+const VK_MENU: u16 = 0x12;
 const VK_ESCAPE: u16 = 0x1B;
 const VK_SPACE: u16 = 0x20;
 const VK_PRIOR: u16 = 0x21; // Page Up
@@ -27,6 +29,7 @@ const VK_DOWN: u16 = 0x28;
 const VK_DELETE: u16 = 0x2E;
 const VK_LSHIFT: u16 = 0xA0;
 const VK_RSHIFT: u16 = 0xA1;
+const VK_RMENU: u16 = 0xA5;
 const VK_OEM_1: u16 = 0xBA; // ';:'
 const VK_OEM_PLUS: u16 = 0xBB; // '=+'
 const VK_OEM_COMMA: u16 = 0xBC; // ',<'
@@ -38,6 +41,8 @@ const VK_OEM_4: u16 = 0xDB; // '[{'
 const VK_OEM_5: u16 = 0xDC; // '\|'
 const VK_OEM_6: u16 = 0xDD; // ']}'
 const VK_OEM_7: u16 = 0xDE; // ''"'
+const SCAN_LSHIFT: u16 = 0x2A;
+const SCAN_RALT: u16 = 0x138;
 
 /// Default number of candidates displayed per page.
 pub const DEFAULT_PAGE_SIZE: usize = 7;
@@ -101,10 +106,14 @@ pub struct InputSession {
     selected_on_page: usize,
     shift_down: bool,
     shift_tap_armed: bool,
+    ralt_down: bool,
     last_committed_digit: bool,
     last_committed_word: Option<String>,
     open_double_quote: bool,
     open_single_quote: bool,
+    game_profile: Option<GameProfile>,
+    in_game_chat: bool,
+    in_game_console: bool,
 }
 
 impl InputSession {
@@ -142,10 +151,14 @@ impl InputSession {
             selected_on_page: 0,
             shift_down: false,
             shift_tap_armed: false,
+            ralt_down: false,
             last_committed_digit: false,
             last_committed_word: None,
             open_double_quote: true,
             open_single_quote: true,
+            game_profile: None,
+            in_game_chat: false,
+            in_game_console: false,
         }
     }
 
@@ -171,6 +184,46 @@ impl InputSession {
 
     pub fn app_name(&self) -> Option<&str> {
         self.app_name.as_deref()
+    }
+
+    /// Associates or clears a per-game shield profile for this session.
+    ///
+    /// When `Some`, switches immediately into `InputMode::GamePassThrough` and
+    /// resets in-game chat/console flags and any active composition.
+    pub fn set_game_profile(&mut self, profile: Option<GameProfile>) {
+        self.in_game_chat = false;
+        self.in_game_console = false;
+        self.ralt_down = false;
+        let has_profile = profile.is_some();
+        self.game_profile = profile;
+        if has_profile {
+            self.mode = InputMode::GamePassThrough;
+            self.clear_composition();
+            self.shift_down = false;
+            self.shift_tap_armed = false;
+            self.last_committed_digit = false;
+            self.last_committed_word = None;
+            if let Ok(mut h) = self.habits.lock() {
+                h.break_composition_chain();
+                h.clear_retraction_window();
+            }
+        }
+    }
+
+    pub fn game_profile(&self) -> Option<&GameProfile> {
+        self.game_profile.as_ref()
+    }
+
+    pub fn is_game_shield_active(&self) -> bool {
+        self.game_profile.is_some()
+    }
+
+    pub fn in_game_chat(&self) -> bool {
+        self.in_game_chat
+    }
+
+    pub fn in_game_console(&self) -> bool {
+        self.in_game_console
     }
 
     pub fn set_scheme(&mut self, scheme: PinyinScheme) {
@@ -202,11 +255,19 @@ impl InputSession {
             self.clear_composition();
             self.shift_down = false;
             self.shift_tap_armed = false;
+            self.ralt_down = false;
             self.last_committed_digit = false;
             self.last_committed_word = None;
             if let Ok(mut h) = self.habits.lock() {
                 h.break_composition_chain();
                 h.clear_retraction_window();
+            }
+        }
+        if !has_focus {
+            self.in_game_chat = false;
+            self.in_game_console = false;
+            if self.game_profile.is_some() {
+                self.mode = InputMode::GamePassThrough;
             }
         }
     }
@@ -215,8 +276,14 @@ impl InputSession {
         self.clear_composition();
         self.shift_down = false;
         self.shift_tap_armed = false;
+        self.ralt_down = false;
         self.last_committed_digit = false;
         self.last_committed_word = None;
+        self.in_game_chat = false;
+        self.in_game_console = false;
+        if self.game_profile.is_some() {
+            self.mode = InputMode::GamePassThrough;
+        }
         if let Ok(mut h) = self.habits.lock() {
             h.break_composition_chain();
             h.clear_retraction_window();
@@ -234,10 +301,11 @@ impl InputSession {
 
     /// Processes a key event at an explicit Unix timestamp (for deterministic testing).
     pub fn handle_key_at(&mut self, event: KeyEvent, now_secs: u64) -> IpcResponse {
-        // Password fields and game pass-through mode strictly bypass IME processing and learning.
-        if self.is_password || self.mode == InputMode::GamePassThrough {
+        // Password fields strictly bypass IME processing and learning.
+        if self.is_password {
             self.shift_down = false;
             self.shift_tap_armed = false;
+            self.ralt_down = false;
             self.last_committed_digit = false;
             return IpcResponse::StateUpdate {
                 consume: false,
@@ -247,14 +315,70 @@ impl InputSession {
             };
         }
 
-        // Single-tap Shift toggles between Chinese and English.
+        // Active game shield outside chat passes gameplay keys through with zero consumption
+        // while monitoring console and chat-open virtual keys.
+        if self.game_profile.is_some() && !self.in_game_chat {
+            return self.handle_game_passthrough_key(event);
+        }
+
+        // Legacy explicit GamePassThrough mode without a game profile.
+        if self.mode == InputMode::GamePassThrough {
+            self.shift_down = false;
+            self.shift_tap_armed = false;
+            self.ralt_down = false;
+            self.last_committed_digit = false;
+            return IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: self.mode,
+            };
+        }
+
+        // Single-tap Shift toggles between Chinese and English unless Left Shift toggle
+        // is suppressed by the active game profile.
         if is_shift_vk(event.virtual_key) {
+            if self.should_block_left_shift_toggle(event) {
+                self.shift_down = false;
+                self.shift_tap_armed = false;
+                return self.passthrough();
+            }
             return self.handle_shift(event);
         }
 
         // Any other key-down cancels a pending Shift tap (prevents Shift+A / Shift+[ from toggling).
         if !event.is_key_up && (self.shift_down || self.shift_tap_armed) {
             self.shift_tap_armed = false;
+        }
+
+        // Game chat controls: Right Alt / Ctrl+Space switch Chinese <-> English within chat;
+        // empty-preedit Enter (when configured) and Esc pass through and exit chat immediately.
+        if self.in_game_chat {
+            if is_right_alt_event(event) {
+                return self.handle_game_chat_right_alt(event);
+            }
+            if !event.is_key_up {
+                let ctrl_held = (event.modifiers & modifiers::CTRL) != 0;
+                let alt_held = (event.modifiers & modifiers::ALT) != 0;
+
+                if event.virtual_key == VK_SPACE && ctrl_held && !alt_held {
+                    return self.toggle_in_game_chat_mode();
+                }
+
+                if self.preedit.is_empty() && !ctrl_held && !alt_held {
+                    let auto_return = self
+                        .game_profile
+                        .as_ref()
+                        .map(|p| p.auto_return_to_english_on_send)
+                        .unwrap_or(true);
+                    if event.virtual_key == VK_RETURN && auto_return {
+                        return self.exit_game_chat();
+                    }
+                    if event.virtual_key == VK_ESCAPE {
+                        return self.exit_game_chat();
+                    }
+                }
+            }
         }
 
         // Ignore key-up events for non-Shift keys.
@@ -524,6 +648,113 @@ impl InputSession {
                 self.consumed(None)
             }
             _ => self.passthrough(),
+        }
+    }
+
+    fn handle_game_passthrough_key(&mut self, event: KeyEvent) -> IpcResponse {
+        self.shift_down = false;
+        self.shift_tap_armed = false;
+        self.ralt_down = false;
+        self.last_committed_digit = false;
+        self.mode = InputMode::GamePassThrough;
+
+        if !event.is_key_up {
+            let ctrl_held = (event.modifiers & modifiers::CTRL) != 0;
+            let alt_held = (event.modifiers & modifiers::ALT) != 0;
+
+            let (is_console_vk, is_chat_open_vk) = match self.game_profile.as_ref() {
+                Some(profile) => (
+                    profile.console_vks.contains(&event.virtual_key),
+                    profile.chat_open_vks.contains(&event.virtual_key),
+                ),
+                None => (false, false),
+            };
+
+            if !ctrl_held && !alt_held && is_console_vk {
+                self.in_game_console = !self.in_game_console;
+            } else if self.in_game_console && event.virtual_key == VK_ESCAPE {
+                self.in_game_console = false;
+            } else if !self.in_game_console && !ctrl_held && !alt_held && is_chat_open_vk {
+                self.in_game_chat = true;
+                self.mode = InputMode::Chinese;
+            }
+        }
+
+        IpcResponse::StateUpdate {
+            consume: false,
+            commit_text: None,
+            composition: None,
+            mode: self.mode,
+        }
+    }
+
+    fn should_block_left_shift_toggle(&self, event: KeyEvent) -> bool {
+        self.game_profile
+            .as_ref()
+            .map(|p| p.block_left_shift_toggle && is_left_shift_event(event))
+            .unwrap_or(false)
+    }
+
+    fn handle_game_chat_right_alt(&mut self, event: KeyEvent) -> IpcResponse {
+        if event.is_key_up {
+            self.ralt_down = false;
+            return self.passthrough();
+        }
+        if (event.modifiers & modifiers::CTRL) != 0 {
+            return self.passthrough();
+        }
+        if self.ralt_down {
+            return self.consumed(None);
+        }
+        self.ralt_down = true;
+        self.toggle_in_game_chat_mode()
+    }
+
+    fn toggle_in_game_chat_mode(&mut self) -> IpcResponse {
+        let mut commit_text = None;
+        self.mode = match self.mode {
+            InputMode::Chinese => {
+                if !self.preedit.is_empty() {
+                    commit_text = Some(std::mem::take(&mut self.preedit));
+                    self.clear_composition();
+                    self.last_committed_digit = false;
+                    self.last_committed_word = None;
+                    if let Ok(mut h) = self.habits.lock() {
+                        h.break_composition_chain();
+                        h.clear_retraction_window();
+                    }
+                }
+                InputMode::English
+            }
+            InputMode::English | InputMode::GamePassThrough => InputMode::Chinese,
+        };
+
+        IpcResponse::StateUpdate {
+            consume: true,
+            commit_text,
+            composition: self.build_composition(),
+            mode: self.mode,
+        }
+    }
+
+    fn exit_game_chat(&mut self) -> IpcResponse {
+        self.in_game_chat = false;
+        self.mode = InputMode::GamePassThrough;
+        self.clear_composition();
+        self.shift_down = false;
+        self.shift_tap_armed = false;
+        self.ralt_down = false;
+        self.last_committed_digit = false;
+        self.last_committed_word = None;
+        if let Ok(mut h) = self.habits.lock() {
+            h.break_composition_chain();
+            h.clear_retraction_window();
+        }
+        IpcResponse::StateUpdate {
+            consume: false,
+            commit_text: None,
+            composition: None,
+            mode: InputMode::GamePassThrough,
         }
     }
 
@@ -856,6 +1087,16 @@ impl InputSession {
 
 fn is_shift_vk(vk: u16) -> bool {
     matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT)
+}
+
+fn is_left_shift_event(event: KeyEvent) -> bool {
+    event.virtual_key == VK_LSHIFT
+        || (event.virtual_key == VK_SHIFT && (event.scan_code & 0xFF) == SCAN_LSHIFT)
+}
+
+fn is_right_alt_event(event: KeyEvent) -> bool {
+    event.virtual_key == VK_RMENU
+        || (event.virtual_key == VK_MENU && event.scan_code == SCAN_RALT)
 }
 
 fn vk_to_url_char(vk: u16, shift: bool) -> Option<char> {
@@ -1469,5 +1710,592 @@ mod tests {
             assert!(!hits.is_empty(), "missing entry for {py}");
             assert_eq!(hits[0].text, expected, "unexpected top candidate for {py}");
         }
+    }
+
+    #[test]
+    fn cs2_full_gameplay_chat_and_return_loop() {
+        let reg = crate::game_profile::GameProfileRegistry::with_builtin_defaults();
+        let cs2 = reg.find_by_exe("cs2.exe").expect("cs2 profile");
+
+        let lex = Arc::new(Lexicon::starter());
+        let mut session = InputSession::new(lex, InputMode::Chinese);
+        session.set_game_profile(Some(cs2));
+
+        assert!(session.is_game_shield_active());
+        assert!(!session.in_game_chat());
+        assert_eq!(session.mode(), InputMode::GamePassThrough);
+        assert_eq!(session.game_profile().unwrap().exe_name, "cs2.exe");
+
+        // WASD, digits, Space, and Ctrl pass through with zero consumption.
+        for vk in [b'W' as u16, b'A' as u16, b'S' as u16, b'D' as u16, VK_SPACE, 0x31] {
+            let r = session.handle_key(key_down(vk));
+            assert_eq!(
+                r,
+                IpcResponse::StateUpdate {
+                    consume: false,
+                    commit_text: None,
+                    composition: None,
+                    mode: InputMode::GamePassThrough,
+                }
+            );
+            let _ = session.handle_key(key_up(vk));
+        }
+
+        // Left Shift tap (both VK_LSHIFT and VK_SHIFT + scan_code 0x2A) is ignored.
+        for (vk, sc) in [(VK_LSHIFT, 0x2A), (VK_SHIFT, 0x2A)] {
+            let _ = session.handle_key(KeyEvent {
+                virtual_key: vk,
+                scan_code: sc,
+                modifiers: modifiers::SHIFT,
+                is_key_up: false,
+            });
+            let up = session.handle_key(KeyEvent {
+                virtual_key: vk,
+                scan_code: sc,
+                modifiers: 0,
+                is_key_up: true,
+            });
+            assert_eq!(
+                up,
+                IpcResponse::StateUpdate {
+                    consume: false,
+                    commit_text: None,
+                    composition: None,
+                    mode: InputMode::GamePassThrough,
+                }
+            );
+        }
+
+        // Press 'Y' (0x59) to open all-chat: key passes through and mode switches to Chinese.
+        let open_y = session.handle_key(key_down(b'Y' as u16));
+        assert_eq!(
+            open_y,
+            IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+        assert!(session.in_game_chat());
+        let _ = session.handle_key(key_up(b'Y' as u16));
+
+        // Left Shift tap inside chat is also blocked from toggling Chinese -> English.
+        let _ = session.handle_key(KeyEvent {
+            virtual_key: VK_SHIFT,
+            scan_code: 0x2A,
+            modifiers: modifiers::SHIFT,
+            is_key_up: false,
+        });
+        let lshift_up = session.handle_key(KeyEvent {
+            virtual_key: VK_SHIFT,
+            scan_code: 0x2A,
+            modifiers: 0,
+            is_key_up: true,
+        });
+        assert_eq!(
+            lshift_up,
+            IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+        assert!(session.in_game_chat());
+
+        // Type "nihao" + Space -> commits "你好" while staying in game chat.
+        type_ascii(&mut session, "nihao");
+        let commit = session.handle_key(key_down(VK_SPACE));
+        assert_eq!(
+            commit,
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("你好".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+        let _ = session.handle_key(key_up(VK_SPACE));
+        assert!(session.in_game_chat());
+
+        // Press Enter with empty preedit: passes through to send message and returns to GamePassThrough.
+        let send = session.handle_key(key_down(VK_RETURN));
+        assert_eq!(
+            send,
+            IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::GamePassThrough,
+            }
+        );
+        assert!(!session.in_game_chat());
+        let _ = session.handle_key(key_up(VK_RETURN));
+
+        // WASD immediately passes through again.
+        let w = session.handle_key(key_down(b'W' as u16));
+        assert_eq!(
+            w,
+            IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::GamePassThrough,
+            }
+        );
+    }
+
+    #[test]
+    fn cs2_esc_and_enter_with_preedit_and_cancel_chat() {
+        let reg = crate::game_profile::GameProfileRegistry::with_builtin_defaults();
+        let cs2 = reg.find_by_exe("cs2.exe").expect("cs2 profile");
+        let lex = Arc::new(Lexicon::starter());
+        let mut session = InputSession::new(lex, InputMode::Chinese);
+        session.set_game_profile(Some(cs2));
+
+        // Open team chat with 'U' (0x55).
+        let open_u = session.handle_key(key_down(b'U' as u16));
+        assert_eq!(
+            open_u,
+            IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+        assert!(session.in_game_chat());
+
+        // Type raw preedit and press Esc: first Esc clears composition and stays in chat.
+        type_ascii(&mut session, "ni");
+        let esc1 = session.handle_key(key_down(VK_ESCAPE));
+        assert_eq!(
+            esc1,
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+        assert!(session.in_game_chat());
+
+        // Second Esc with empty preedit passes through and exits chat -> GamePassThrough.
+        let esc2 = session.handle_key(key_down(VK_ESCAPE));
+        assert_eq!(
+            esc2,
+            IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::GamePassThrough,
+            }
+        );
+        assert!(!session.in_game_chat());
+
+        // Re-open with 'Y', type raw ASCII "gg", press Enter -> commits raw preedit and stays in chat.
+        let _ = session.handle_key(key_down(b'Y' as u16));
+        type_ascii(&mut session, "gg");
+        let enter1 = session.handle_key(key_down(VK_RETURN));
+        assert_eq!(
+            enter1,
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("gg".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+        assert!(session.in_game_chat());
+
+        // Next Enter with empty preedit sends chat and returns to GamePassThrough.
+        let enter2 = session.handle_key(key_down(VK_RETURN));
+        assert_eq!(
+            enter2,
+            IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::GamePassThrough,
+            }
+        );
+        assert!(!session.in_game_chat());
+    }
+
+    #[test]
+    fn cs2_console_tilde_locks_english_and_closes_via_tilde_or_esc() {
+        let reg = crate::game_profile::GameProfileRegistry::with_builtin_defaults();
+        let cs2 = reg.find_by_exe("cs2.exe").expect("cs2 profile");
+        let lex = Arc::new(Lexicon::starter());
+        let mut session = InputSession::new(lex, InputMode::Chinese);
+        session.set_game_profile(Some(cs2));
+
+        // Open console with '~' (VK_OEM_3 = 0xC0).
+        let open_con = session.handle_key(key_down(VK_OEM_3));
+        assert_eq!(
+            open_con,
+            IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::GamePassThrough,
+            }
+        );
+        assert!(session.in_game_console());
+        assert!(!session.in_game_chat());
+
+        // Pressing 'Y' while console is open must NOT switch to Chinese.
+        let y_in_con = session.handle_key(key_down(b'Y' as u16));
+        assert_eq!(
+            y_in_con,
+            IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::GamePassThrough,
+            }
+        );
+        assert!(!session.in_game_chat());
+        assert!(session.in_game_console());
+
+        // Closing console with '~' re-enables 'Y' chat open.
+        let close_con = session.handle_key(key_down(VK_OEM_3));
+        assert_eq!(
+            close_con,
+            IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::GamePassThrough,
+            }
+        );
+        assert!(!session.in_game_console());
+
+        // Open console again, then close with Esc.
+        let _ = session.handle_key(key_down(VK_OEM_3));
+        assert!(session.in_game_console());
+        let esc_con = session.handle_key(key_down(VK_ESCAPE));
+        assert_eq!(
+            esc_con,
+            IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::GamePassThrough,
+            }
+        );
+        assert!(!session.in_game_console());
+
+        // Now 'Y' opens chat normally.
+        let open_chat = session.handle_key(key_down(b'Y' as u16));
+        assert_eq!(
+            open_chat,
+            IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+        assert!(session.in_game_chat());
+    }
+
+    #[test]
+    fn lol_and_dnf_enter_opens_chat_types_chinese_and_enter_returns_to_passthrough() {
+        let reg = crate::game_profile::GameProfileRegistry::with_builtin_defaults();
+        for exe in ["league of legends.exe", "dnf.exe"] {
+            let prof = reg.find_by_exe(exe).expect("game profile");
+            let lex = Arc::new(Lexicon::starter());
+            let mut session = InputSession::new(lex, InputMode::Chinese);
+            session.set_game_profile(Some(prof));
+
+            // Ability keys pass through in GamePassThrough.
+            for vk in [b'Q' as u16, b'W' as u16, b'E' as u16, b'R' as u16] {
+                assert_eq!(
+                    session.handle_key(key_down(vk)),
+                    IpcResponse::StateUpdate {
+                        consume: false,
+                        commit_text: None,
+                        composition: None,
+                        mode: InputMode::GamePassThrough,
+                    }
+                );
+            }
+
+            // Enter opens chat (passes through + switches to Chinese).
+            let open = session.handle_key(key_down(VK_RETURN));
+            assert_eq!(
+                open,
+                IpcResponse::StateUpdate {
+                    consume: false,
+                    commit_text: None,
+                    composition: None,
+                    mode: InputMode::Chinese,
+                }
+            );
+            assert!(session.in_game_chat());
+            let _ = session.handle_key(key_up(VK_RETURN));
+
+            // Type Chinese word and commit with Space.
+            type_ascii(&mut session, "nihao");
+            let commit = session.handle_key(key_down(VK_SPACE));
+            assert_eq!(
+                commit,
+                IpcResponse::StateUpdate {
+                    consume: true,
+                    commit_text: Some("你好".to_owned()),
+                    composition: None,
+                    mode: InputMode::Chinese,
+                }
+            );
+            assert!(session.in_game_chat());
+
+            // Enter sends chat and returns to GamePassThrough.
+            let send = session.handle_key(key_down(VK_RETURN));
+            assert_eq!(
+                send,
+                IpcResponse::StateUpdate {
+                    consume: false,
+                    commit_text: None,
+                    composition: None,
+                    mode: InputMode::GamePassThrough,
+                }
+            );
+            assert!(!session.in_game_chat());
+            let _ = session.handle_key(key_up(VK_RETURN));
+            assert_eq!(session.mode(), InputMode::GamePassThrough);
+        }
+    }
+
+    #[test]
+    fn right_alt_and_ctrl_space_toggle_language_within_game_chat() {
+        let reg = crate::game_profile::GameProfileRegistry::with_builtin_defaults();
+        let cs2 = reg.find_by_exe("cs2.exe").expect("cs2 profile");
+        let lex = Arc::new(Lexicon::starter());
+        let mut session = InputSession::new(lex, InputMode::Chinese);
+        session.set_game_profile(Some(cs2));
+
+        // Open chat with Y.
+        let _ = session.handle_key(key_down(b'Y' as u16));
+        assert!(session.in_game_chat());
+        assert_eq!(session.mode(), InputMode::Chinese);
+
+        // Right Alt via VK_RMENU (0xA5) switches Chinese -> English while staying in chat.
+        let ralt1 = session.handle_key(KeyEvent {
+            virtual_key: VK_RMENU,
+            scan_code: SCAN_RALT,
+            modifiers: modifiers::ALT,
+            is_key_up: false,
+        });
+        assert_eq!(
+            ralt1,
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::English,
+            }
+        );
+        assert!(session.in_game_chat());
+        let _ = session.handle_key(KeyEvent {
+            virtual_key: VK_RMENU,
+            scan_code: SCAN_RALT,
+            modifiers: 0,
+            is_key_up: true,
+        });
+
+        // Typing 'a' in English chat passes through directly.
+        assert_eq!(
+            session.handle_key(key_down(b'A' as u16)),
+            IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::English,
+            }
+        );
+
+        // Right Alt via VK_MENU (0x12) + extended scan_code 0x138 switches English -> Chinese.
+        let ralt2 = session.handle_key(KeyEvent {
+            virtual_key: VK_MENU,
+            scan_code: SCAN_RALT,
+            modifiers: modifiers::ALT,
+            is_key_up: false,
+        });
+        assert_eq!(
+            ralt2,
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+        assert!(session.in_game_chat());
+        let _ = session.handle_key(KeyEvent {
+            virtual_key: VK_MENU,
+            scan_code: SCAN_RALT,
+            modifiers: 0,
+            is_key_up: true,
+        });
+
+        // Left Alt (VK_MENU + scan_code 0x38) must NOT toggle language.
+        let lalt = session.handle_key(KeyEvent {
+            virtual_key: VK_MENU,
+            scan_code: 0x38,
+            modifiers: modifiers::ALT,
+            is_key_up: false,
+        });
+        assert_eq!(
+            lalt,
+            IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+
+        // Ctrl+Space switches Chinese -> English and back while staying in chat.
+        let cs1 = session.handle_key(key_down_mod(VK_SPACE, modifiers::CTRL));
+        assert_eq!(
+            cs1,
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::English,
+            }
+        );
+        assert!(session.in_game_chat());
+
+        // Enter while in English chat still exits chat and returns to GamePassThrough.
+        let send_en = session.handle_key(key_down(VK_RETURN));
+        assert_eq!(
+            send_en,
+            IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::GamePassThrough,
+            }
+        );
+        assert!(!session.in_game_chat());
+
+        // Re-open chat and verify Ctrl+Space toggles back from English -> Chinese as well.
+        let _ = session.handle_key(key_down(b'Y' as u16));
+        let _ = session.handle_key(key_down_mod(VK_SPACE, modifiers::CTRL));
+        assert_eq!(session.mode(), InputMode::English);
+        let cs2_back = session.handle_key(key_down_mod(VK_SPACE, modifiers::CTRL));
+        assert_eq!(
+            cs2_back,
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+        assert!(session.in_game_chat());
+    }
+
+    #[test]
+    fn focus_lost_and_reset_restore_game_passthrough_and_preserve_desktop_regression() {
+        let reg = crate::game_profile::GameProfileRegistry::with_builtin_defaults();
+        let cs2 = reg.find_by_exe("cs2.exe").expect("cs2 profile");
+        let lex = Arc::new(Lexicon::starter());
+
+        // Game session: FocusChanged(false) and Reset exit chat/console and return to GamePassThrough.
+        let mut game_session = InputSession::new(lex.clone(), InputMode::Chinese);
+        game_session.set_game_profile(Some(cs2));
+        let _ = game_session.handle_key(key_down(b'Y' as u16));
+        assert!(game_session.in_game_chat());
+        assert_eq!(game_session.mode(), InputMode::Chinese);
+
+        game_session.handle_focus_changed(false, false);
+        assert!(!game_session.in_game_chat());
+        assert!(!game_session.in_game_console());
+        assert_eq!(game_session.mode(), InputMode::GamePassThrough);
+
+        let _ = game_session.handle_key(key_down(VK_OEM_3));
+        assert!(game_session.in_game_console());
+        game_session.reset();
+        assert!(!game_session.in_game_console());
+        assert!(!game_session.in_game_chat());
+        assert_eq!(game_session.mode(), InputMode::GamePassThrough);
+
+        // Non-game desktop session regression: Left Shift tap, typing, Enter, Esc, Reset unchanged.
+        let mut desktop = InputSession::new(lex, InputMode::Chinese);
+        assert!(!desktop.is_game_shield_active());
+        assert!(!desktop.in_game_chat());
+
+        // Left Shift tap toggles Chinese -> English -> Chinese in desktop apps.
+        let _ = desktop.handle_key(KeyEvent {
+            virtual_key: VK_LSHIFT,
+            scan_code: 0x2A,
+            modifiers: modifiers::SHIFT,
+            is_key_up: false,
+        });
+        let up1 = desktop.handle_key(KeyEvent {
+            virtual_key: VK_LSHIFT,
+            scan_code: 0x2A,
+            modifiers: 0,
+            is_key_up: true,
+        });
+        assert_eq!(
+            up1,
+            IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::English,
+            }
+        );
+
+        let _ = desktop.handle_key(KeyEvent {
+            virtual_key: VK_SHIFT,
+            scan_code: 0x2A,
+            modifiers: modifiers::SHIFT,
+            is_key_up: false,
+        });
+        let up2 = desktop.handle_key(KeyEvent {
+            virtual_key: VK_SHIFT,
+            scan_code: 0x2A,
+            modifiers: 0,
+            is_key_up: true,
+        });
+        assert_eq!(
+            up2,
+            IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+
+        // Normal Chinese typing + Enter/Esc passthrough without switching to GamePassThrough.
+        type_ascii(&mut desktop, "nihao");
+        assert_eq!(
+            desktop.handle_key(key_down(VK_SPACE)),
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("你好".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+        assert_eq!(
+            desktop.handle_key(key_down(VK_RETURN)),
+            IpcResponse::StateUpdate {
+                consume: false,
+                commit_text: None,
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+        desktop.reset();
+        assert_eq!(desktop.mode(), InputMode::Chinese);
     }
 }

@@ -9,17 +9,19 @@
 use crate::app_memory::AppMemory;
 use crate::candidate_ui::CandidateUiHandle;
 use crate::config::log_diag;
+use crate::game_shield::HandshakeRegistry;
 use crate::security::user_pipe_sddl;
-use daimon_engine::Engine;
+use daimon_engine::{Engine, GameProfileRegistry};
 use daimon_ipc::guids::IPC_PROTOCOL_VERSION;
 use daimon_ipc::protocol::{
-    CaretRect, DaemonAck, InputMode, IpcRequest, IpcResponse, MAX_FRAME_LEN,
+    CaretRect, DaemonAck, InputMode, IpcRequest, IpcResponse, KeyAction, MAX_FRAME_LEN,
 };
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{
     CloseHandle, LocalFree, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
@@ -38,12 +40,17 @@ use windows::Win32::System::Pipes::{
 };
 
 const PIPE_BUFFER_SIZE: u32 = MAX_FRAME_LEN as u32;
+const HABIT_SAVE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Runs the blocking Named Pipe accept loop until `stop_flag` is set.
+#[allow(clippy::too_many_arguments)]
 pub fn run_pipe_server(
     pipe_name: &str,
     engine: Arc<Engine>,
     app_memory: Arc<Mutex<AppMemory>>,
+    game_profiles: Arc<GameProfileRegistry>,
+    handshake_registry: Arc<HandshakeRegistry>,
+    game_shield_enabled: bool,
     ui: Option<CandidateUiHandle>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<(), String> {
@@ -72,6 +79,8 @@ pub fn run_pipe_server(
     };
 
     let active_client_id = Arc::new(AtomicU64::new(0));
+    let habits_dirty = Arc::new(AtomicBool::new(false));
+    let last_habit_save = Arc::new(Mutex::new(Instant::now()));
     let next_client_id = AtomicU64::new(1);
     let mut first_instance = true;
 
@@ -122,7 +131,11 @@ pub fn run_pipe_server(
         let pipe_raw = pipe.0 as isize;
         let engine_clone = Arc::clone(&engine);
         let app_mem_clone = Arc::clone(&app_memory);
+        let profiles_clone = Arc::clone(&game_profiles);
+        let handshakes_clone = Arc::clone(&handshake_registry);
         let active_clone = Arc::clone(&active_client_id);
+        let dirty_clone = Arc::clone(&habits_dirty);
+        let last_save_clone = Arc::clone(&last_habit_save);
         let ui_clone = ui.clone();
         let stop_clone = Arc::clone(&stop_flag);
         let _ = thread::Builder::new()
@@ -133,7 +146,12 @@ pub fn run_pipe_server(
                     pipe_raw,
                     engine_clone,
                     app_mem_clone,
+                    profiles_clone,
+                    handshakes_clone,
+                    game_shield_enabled,
                     active_clone,
+                    dirty_clone,
+                    last_save_clone,
                     ui_clone,
                     stop_clone,
                 );
@@ -153,17 +171,81 @@ fn is_active_client(active_client_id: &AtomicU64, client_id: u64) -> bool {
     active_client_id.load(Ordering::Acquire) == client_id
 }
 
+fn should_record_app_mode(
+    prev_mode: InputMode,
+    new_mode: InputMode,
+    is_game_shield_client: bool,
+) -> bool {
+    new_mode != prev_mode
+        && !is_game_shield_client
+        && prev_mode != InputMode::GamePassThrough
+        && new_mode != InputMode::GamePassThrough
+}
+
+fn response_has_commit(resp: &IpcResponse) -> bool {
+    match resp {
+        IpcResponse::StateUpdate { commit_text, .. } => commit_text.is_some(),
+        IpcResponse::Action(KeyAction::Consumed { commit_text }) => commit_text.is_some(),
+        _ => false,
+    }
+}
+
+fn maybe_flush_habits(
+    engine: &Engine,
+    habits_dirty: &AtomicBool,
+    last_habit_save: &Mutex<Instant>,
+    force: bool,
+) {
+    if !habits_dirty.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(mut last_save) = last_habit_save.lock() else {
+        return;
+    };
+    if !force && last_save.elapsed() < HABIT_SAVE_INTERVAL {
+        return;
+    }
+    if !habits_dirty.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    match engine.save_habits() {
+        Ok(()) => {
+            *last_save = Instant::now();
+            log_diag(
+                if force {
+                    "habits.save_disconnect"
+                } else {
+                    "habits.save_periodic"
+                },
+                None,
+                Some(0),
+            );
+        }
+        Err(_) => {
+            habits_dirty.store(true, Ordering::Release);
+            log_diag("habits.save_failed", None, Some(-1));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_client(
     client_id: u64,
     pipe_raw: isize,
     engine: Arc<Engine>,
     app_memory: Arc<Mutex<AppMemory>>,
+    game_profiles: Arc<GameProfileRegistry>,
+    handshake_registry: Arc<HandshakeRegistry>,
+    game_shield_enabled: bool,
     active_client_id: Arc<AtomicU64>,
+    habits_dirty: Arc<AtomicBool>,
+    last_habit_save: Arc<Mutex<Instant>>,
     ui: Option<CandidateUiHandle>,
     stop_flag: Arc<AtomicBool>,
 ) {
     let pipe = HANDLE(pipe_raw as *mut c_void);
     let mut session = engine.new_session(InputMode::Chinese);
+    let mut client_pid: u32 = 0;
     let mut client_exe: Option<String> = None;
     let mut uiless_requested = false;
     let mut host_renders_ui = false;
@@ -185,14 +267,29 @@ fn handle_client(
 
         let response = match request {
             IpcRequest::Hello(hello) => {
+                client_pid = hello.pid;
                 uiless_requested = hello.uiless_requested;
+                handshake_registry.record_handshake(client_pid, uiless_requested);
                 let accepted = hello.protocol_version == IPC_PROTOCOL_VERSION;
                 let (exe, initial_mode) = match app_memory.lock() {
                     Ok(mem) => mem.mode_for_pid(hello.pid),
                     Err(_) => (None, InputMode::Chinese),
                 };
+                if let Some(ref exe_name) = exe {
+                    session.set_app_name(exe_name.clone());
+                }
+                let matched_profile = if game_shield_enabled {
+                    exe.as_deref().and_then(|name| game_profiles.find_by_exe(name))
+                } else {
+                    None
+                };
                 client_exe = exe;
-                session.set_mode(initial_mode);
+                if let Some(profile) = matched_profile {
+                    session.set_game_profile(Some(profile));
+                } else {
+                    session.set_game_profile(None);
+                    session.set_mode(initial_mode);
+                }
                 // Become active only if no foreground client is currently active.
                 let _ = active_client_id.compare_exchange(
                     0,
@@ -209,16 +306,24 @@ fn handle_client(
             }
             IpcRequest::Key(ev) => {
                 active_client_id.store(client_id, Ordering::Release);
+                if client_pid != 0 {
+                    handshake_registry.record_activity(client_pid);
+                }
                 let prev_mode = session.mode();
                 let resp = session.handle_key(ev);
                 let new_mode = session.mode();
 
-                if new_mode != prev_mode {
+                if should_record_app_mode(prev_mode, new_mode, session.is_game_shield_active()) {
                     if let Some(ref exe) = client_exe {
                         if let Ok(mut mem) = app_memory.lock() {
                             let _ = mem.record_mode(exe, new_mode);
                         }
                     }
+                }
+
+                if !is_password && response_has_commit(&resp) {
+                    habits_dirty.store(true, Ordering::Release);
+                    maybe_flush_habits(&engine, &habits_dirty, &last_habit_save, false);
                 }
 
                 if let IpcResponse::StateUpdate {
@@ -245,6 +350,9 @@ fn handle_client(
             } => {
                 has_focus = hf;
                 is_password = ip;
+                if client_pid != 0 {
+                    handshake_registry.record_activity(client_pid);
+                }
                 session.set_focus(hf, ip);
                 if hf {
                     active_client_id.store(client_id, Ordering::Release);
@@ -288,6 +396,9 @@ fn handle_client(
                 host_renders_ui: host_ui,
             } => {
                 host_renders_ui = host_ui;
+                if client_pid != 0 {
+                    handshake_registry.record_uiless_visibility(client_pid, host_ui);
+                }
                 if is_active_client(&active_client_id, client_id) {
                     if let Some(ref handle) = ui {
                         if uiless_requested || host_renders_ui {
@@ -322,6 +433,9 @@ fn handle_client(
             break;
         }
     }
+
+    // Flush dirty user habits when a client disconnects.
+    maybe_flush_habits(&engine, &habits_dirty, &last_habit_save, true);
 
     // Never hide the foreground candidate window when an inactive background client disconnects.
     if release_if_active(&active_client_id, client_id) {
@@ -409,6 +523,30 @@ impl Drop for SecurityDescriptorGuard {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn game_shield_and_passthrough_do_not_overwrite_app_memory() {
+        assert!(should_record_app_mode(
+            InputMode::Chinese,
+            InputMode::English,
+            false
+        ));
+        assert!(!should_record_app_mode(
+            InputMode::Chinese,
+            InputMode::English,
+            true
+        ));
+        assert!(!should_record_app_mode(
+            InputMode::GamePassThrough,
+            InputMode::Chinese,
+            false
+        ));
+        assert!(!should_record_app_mode(
+            InputMode::Chinese,
+            InputMode::GamePassThrough,
+            false
+        ));
+    }
 
     #[test]
     fn inactive_client_release_preserves_active_owner() {

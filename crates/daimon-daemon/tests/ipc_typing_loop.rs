@@ -330,3 +330,58 @@ fn multi_client_inactive_disconnect_does_not_disrupt_active_client() {
         }
     );
 }
+
+#[test]
+fn pipe_commit_persists_habits_dat_to_data_dir_on_disconnect() {
+    let (pipe_name, guard) = spawn_test_daemon();
+    let habits_path = guard.data_dir.join("habits.dat");
+    assert!(!habits_path.exists());
+
+    {
+        let client = PipeClient::connect_with_retry(&pipe_name, Duration::from_secs(3));
+        let ack = client.send(&IpcRequest::Hello(ClientHello::new(
+            std::process::id(),
+            false,
+            false,
+        )));
+        assert!(matches!(ack, IpcResponse::Ack(d) if d.accepted));
+
+        let _ = type_ascii(&client, "nihao");
+        let commit = client.send(&IpcRequest::Key(KeyEvent {
+            virtual_key: 0x20,
+            scan_code: 0x39,
+            modifiers: 0,
+            is_key_up: false,
+        }));
+        assert_eq!(
+            commit,
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("你好".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+        // Client disconnects when dropped here, triggering immediate dirty habit flush.
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !habits_path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    assert!(
+        habits_path.exists(),
+        "expected habits.dat to be persisted at {}",
+        habits_path.display()
+    );
+    let content = fs::read_to_string(&habits_path).expect("read habits.dat");
+    assert!(
+        content.contains("DMNHABIT1"),
+        "missing habit file header: {content}"
+    );
+    assert!(
+        content.contains("你好"),
+        "expected committed phrase in habits.dat: {content}"
+    );
+}

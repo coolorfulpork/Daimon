@@ -740,7 +740,9 @@ impl ITfCompositionSink_Impl for DaimonTextService_Impl {
 
 fn build_key_event(wparam: WPARAM, lparam: LPARAM, is_key_up: bool) -> KeyEvent {
     let virtual_key = (wparam.0 & 0xFFFF) as u16;
-    let scan_code = ((lparam.0 >> 16) & 0xFF) as u16;
+    // Preserve scan code (bits 16..=23) and extended-key bit (bit 24) so Left/Right
+    // Shift (0x2A / 0x36) and Left/Right Alt (0x38 / 0x138) can be distinguished.
+    let scan_code = ((lparam.0 >> 16) & 0x1FF) as u16;
 
     let mut mods = 0u8;
     if is_key_down(VK_SHIFT.0 as i32) {
