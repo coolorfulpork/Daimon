@@ -14,7 +14,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Daimon Contributors"]
-repository = "https://github.com/daimon-ime/daimon"
+repository = "https://github.com/coolorfulpork/Daimon"
 
 [workspace.dependencies]
 daimon-ipc = { path = "crates/daimon-ipc" }
