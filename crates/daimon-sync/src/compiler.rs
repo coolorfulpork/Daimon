@@ -142,8 +142,10 @@ pub fn parse_rime_text(text: &str) -> Vec<RimeRecord> {
 }
 
 /// Merges `Lexicon::starter()` base entries with all external Rime texts,
-/// compiles them via `CompiledDict::compile_records`, and atomically writes
-/// `<data_dir>/active.ddict` using `CompiledDict::write_atomic`.
+/// filters overly long entries (> 6 syllables) and caps per-key buckets at the
+/// top 24 highest-frequency candidates for a compact fast `.ddict` snapshot,
+/// writes a versioned `dict_<ts>.ddict` (avoiding Windows mmap lock conflicts),
+/// updates `<data_dir>/active_dict.txt`, and best-effort prunes old snapshots.
 pub fn compile_and_write_snapshot(
     data_dir: &Path,
     extra_rime_texts: &[String],
@@ -153,15 +155,44 @@ pub fn compile_and_write_snapshot(
 
     let mut external_records: Vec<RimeRecord> = Vec::new();
     for text in extra_rime_texts {
-        external_records.extend(parse_rime_text(text));
+        for rec in parse_rime_text(text) {
+            // Decoder matches up to 6 syllables per word edge; drop ultra-long phrases to save RAM.
+            let syl_count = rec.pinyin.split_whitespace().count();
+            if syl_count <= 6 && !rec.word.is_empty() {
+                external_records.push(rec);
+            }
+        }
     }
     let external_entries = external_records.len();
+
+    // Compact per-key buckets for external records while preserving starter entries.
+    let mut key_buckets: std::collections::HashMap<String, Vec<RimeRecord>> =
+        std::collections::HashMap::new();
+    for rec in external_records {
+        let key: String = rec
+            .pinyin
+            .bytes()
+            .filter(|b| b.is_ascii_alphabetic())
+            .map(|b| b.to_ascii_lowercase() as char)
+            .collect();
+        if !key.is_empty() {
+            key_buckets.entry(key).or_default().push(rec);
+        }
+    }
+    let mut pruned_external: Vec<RimeRecord> = Vec::with_capacity(external_entries.min(180_000));
+    for (_k, mut bucket) in key_buckets {
+        if bucket.len() > 24 {
+            bucket.sort_by(|a, b| b.freq.cmp(&a.freq));
+            bucket.truncate(24);
+        }
+        pruned_external.extend(bucket);
+    }
 
     let merged_iter = starter
         .iter_entries()
         .map(|(pinyin, word, score)| (word, pinyin, score))
         .chain(
-            external_records
+            pruned_external
                 .iter()
                 .map(|r| (r.word.as_str(), r.pinyin.as_str(), r.freq)),
         );
@@ -174,9 +205,35 @@ pub fn compile_and_write_snapshot(
     let compiled_entries = view.entry_count();
     let snapshot_bytes = validated.as_bytes().len();
 
-    let snapshot_path = data_dir.join(ACTIVE_SNAPSHOT_FILE);
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let versioned_name = format!("dict_{ts_ms}.ddict");
+    let snapshot_path = data_dir.join(&versioned_name);
     CompiledDict::write_atomic(&snapshot_path, validated.as_bytes())
         .map_err(|e| CompileError::DictFormat(e.to_string()))?;
+
+    // Atomically update active_dict.txt pointer so daemon always opens the newest snapshot.
+    let pointer_path = data_dir.join("active_dict.txt");
+    let pointer_tmp = data_dir.join("active_dict.txt.tmp");
+    if std::fs::write(&pointer_tmp, versioned_name.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&pointer_tmp, &pointer_path);
+    }
+
+    // Best-effort cleanup of stale versioned snapshots and legacy active.ddict.
+    if let Ok(entries) = std::fs::read_dir(data_dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let name = fname.to_string_lossy();
+            if name != versioned_name
+                && (name == ACTIVE_SNAPSHOT_FILE
+                    || (name.starts_with("dict_") && name.ends_with(".ddict")))
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 
     Ok(CompileReport {
         snapshot_path,

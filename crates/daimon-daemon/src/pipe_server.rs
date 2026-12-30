@@ -16,7 +16,7 @@ use daimon_engine::{Engine, FuzzyConfig, GameProfileRegistry};
 use daimon_ipc::guids::IPC_PROTOCOL_VERSION;
 use daimon_ipc::protocol::{
     modifiers, CaretRect, DaemonAck, DaemonStats, InputMode, IpcRequest, IpcResponse, KeyAction,
-    KeyEvent, MAX_FRAME_LEN,
+    KeyEvent, IPC_PROTOCOL_VERSION_V1, MAX_FRAME_LEN,
 };
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -368,6 +368,7 @@ fn handle_client(
     let pipe = HANDLE(pipe_raw as *mut c_void);
     let mut session = engine.new_session(InputMode::Chinese);
     let mut synced_config_gen = config_generation.load(Ordering::Acquire);
+    let mut client_protocol_version = IPC_PROTOCOL_VERSION;
     let mut client_pid: u32 = 0;
     let mut client_exe: Option<String> = None;
     let mut uiless_requested = false;
@@ -393,7 +394,12 @@ fn handle_client(
                 client_pid = hello.pid;
                 uiless_requested = hello.uiless_requested;
                 handshake_registry.record_handshake(client_pid, uiless_requested);
-                let accepted = hello.protocol_version == IPC_PROTOCOL_VERSION;
+                // Accept both current v3 and legacy v1 TSF DLL clients for seamless in-place upgrades.
+                let accepted = hello.protocol_version == IPC_PROTOCOL_VERSION
+                    || hello.protocol_version == IPC_PROTOCOL_VERSION_V1;
+                if accepted {
+                    client_protocol_version = hello.protocol_version;
+                }
                 let (exe, initial_mode) = match app_memory.lock() {
                     Ok(mem) => mem.mode_for_pid(hello.pid),
                     Err(_) => (None, InputMode::Chinese),
@@ -422,7 +428,11 @@ fn handle_client(
                 );
                 log_diag("ipc.hello", None, Some(i32::from(accepted)));
                 IpcResponse::Ack(DaemonAck {
-                    protocol_version: IPC_PROTOCOL_VERSION,
+                    protocol_version: if accepted {
+                        client_protocol_version
+                    } else {
+                        IPC_PROTOCOL_VERSION
+                    },
                     accepted,
                     initial_mode: session.mode(),
                 })
@@ -656,6 +666,17 @@ fn handle_client(
                 match engine.load_dict_file(Path::new(&path)) {
                     Ok(()) => {
                         metrics.set_custom_snapshot_loaded(true);
+                        unsafe {
+                            use windows::Win32::System::Memory::{
+                                SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS,
+                            };
+                            let _ = SetProcessWorkingSetSizeEx(
+                                GetCurrentProcess(),
+                                usize::MAX,
+                                usize::MAX,
+                                SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+                            );
+                        }
                         log_diag(
                             "ipc.reload_snapshot_ok",
                             Some(t0.elapsed().as_micros()),
@@ -701,7 +722,7 @@ fn handle_client(
             }
         };
 
-        let framed = match response.encode_framed() {
+        let framed = match response.encode_framed_for_version(client_protocol_version) {
             Ok(f) => f,
             Err(_) => break,
         };

@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Native Direct2D + DirectWrite + DWM Settings & Control Center for Daimon IME.
+//! Direct2D + DirectWrite + DWM Dark-Glass Control Center for Daimon IME.
 //!
-//! Styled in the Daimon Obsidian Crimson & Sacred Gold palette with zero
-//! WebView2 / Electron dependencies and zero networking DLLs (AI connectivity
-//! tests are delegated to `daimon-daemon` over the session-scoped Named Pipe).
-//! Releases all memory (0 MB) immediately when the window closes.
+//! Structured after three dashboard layout archetypes:
+//! - Tab 0 (Overview): 01 Bento Grid (`64% : 36%` hero row + `1:1:1` support row)
+//! - Tab 1 (Appearance & Input): 02 Master-Detail (merged 4-metric bar + `8:4` split)
+//! - Tab 2 (Lexicon & Habits): 02 Master-Detail (merged 4-metric bar + `8:4` split)
+//! - Tab 3 (AI Assistant): 03 Split View (main single card + fixed `268 DIP` preset rail)
+//! - Tab 4 (Game Shield): 03 Split View (main single card + fixed `268 DIP` game rules rail)
+//!
+//! Zero WebView2 / Electron dependencies, zero network DLLs, and zero flicker
+//! (`WS_CLIPCHILDREN` + hover-index invalidation guard). Exits to 0 MB on close.
 
 use crate::ai_presets::{find_preset, AI_PRESETS};
 use crate::ipc_client::{fetch_daemon_stats, send_reload_config, send_test_ai_connection};
@@ -23,21 +28,24 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN,
-    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
+    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_OPTIONS,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1LinearGradientBrush,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
+    D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_METRICS,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_TEXT_METRICS,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -67,17 +75,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, HMENU, IDC_ARROW, MSG, SWP_NOZORDER, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY,
     WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_SETFONT, WM_SIZE,
-    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
+    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
 };
 
-const WINDOW_CLASS: PCWSTR = w!("DaimonImeSettingsHubV2");
+const WINDOW_CLASS: PCWSTR = w!("DaimonImeSettingsHubV3");
 const WINDOW_TITLE: PCWSTR = w!("Daimon IME 控制中心");
 
-const WIN_W_DIP: f32 = 900.0;
-const WIN_H_DIP: f32 = 620.0;
-const SIDEBAR_W: f32 = 200.0;
-const CONTENT_X: f32 = SIDEBAR_W + 24.0;
-const CONTENT_W: f32 = WIN_W_DIP - SIDEBAR_W - 48.0;
+const WIN_W_DIP: f32 = 1060.0;
+const WIN_H_DIP: f32 = 680.0;
+const RAIL_W: f32 = 76.0;
+const PAD: f32 = 24.0;
+const MAIN_X: f32 = RAIL_W + PAD;
+const MAIN_W: f32 = WIN_W_DIP - RAIL_W - PAD * 2.0;
+const SPLIT_LIST_W: f32 = 268.0;
+const SPLIT_MAIN_W: f32 = WIN_W_DIP - RAIL_W - SPLIT_LIST_W - PAD * 2.0;
+const CARD_RADIUS: f32 = 18.0;
 
 const WM_APP_AI_TEST_DONE: u32 = WM_APP + 10;
 const WM_APP_SYNC_DONE: u32 = WM_APP + 11;
@@ -104,31 +116,55 @@ const fn c_rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     }
 }
 
-// Daimon Obsidian Crimson & Sacred Gold palette.
-const BG_ROOT: D2D1_COLOR_F = c_rgb(0x0E, 0x0D, 0x12);
-const BG_SIDEBAR: D2D1_COLOR_F = c_rgb(0x13, 0x11, 0x18);
-const BG_CARD: D2D1_COLOR_F = c_rgb(0x18, 0x15, 0x1E);
-const BG_CARD_HOVER: D2D1_COLOR_F = c_rgb(0x21, 0x1C, 0x28);
-const BG_INPUT: D2D1_COLOR_F = c_rgb(0x1E, 0x1A, 0x24);
-const BORDER_SUBTLE: D2D1_COLOR_F = c_rgba(0x45, 0x2E, 0x38, 0.72);
-const BORDER_ACCENT: D2D1_COLOR_F = c_rgba(0xE6, 0x3E, 0x56, 0.85);
+// 4-step dark glass hierarchy (dashboard-layout-skill §3.1) + restrained Daimon Crimson/Gold.
+const BG_CANVAS: D2D1_COLOR_F = c_rgb(0x05, 0x05, 0x06);
+const BG_RAIL: D2D1_COLOR_F = c_rgb(0x0B, 0x0C, 0x0F);
+const BG_CARD_TOP: D2D1_COLOR_F = c_rgb(0x1E, 0x1F, 0x23);
+const BG_CARD_BOT: D2D1_COLOR_F = c_rgb(0x14, 0x15, 0x18);
+const BG_INSET: D2D1_COLOR_F = c_rgb(0x19, 0x1A, 0x1F);
+const BG_INPUT: D2D1_COLOR_F = c_rgb(0x12, 0x13, 0x17);
+const BORDER_GLASS: D2D1_COLOR_F = c_rgba(0xFF, 0xFF, 0xFF, 0.08);
+const BORDER_TOP_RIM: D2D1_COLOR_F = c_rgba(0xFF, 0xFF, 0xFF, 0.15);
+const HAIRLINE: D2D1_COLOR_F = c_rgba(0xFF, 0xFF, 0xFF, 0.06);
 const CRIMSON: D2D1_COLOR_F = c_rgb(0xE6, 0x3E, 0x56);
-const CRIMSON_DARK: D2D1_COLOR_F = c_rgb(0x3D, 0x17, 0x23);
+const CRIMSON_SOFT: D2D1_COLOR_F = c_rgba(0xE6, 0x3E, 0x56, 0.14);
+const CRIMSON_RIM: D2D1_COLOR_F = c_rgba(0xE6, 0x3E, 0x56, 0.55);
 const GOLD: D2D1_COLOR_F = c_rgb(0xF0, 0xBD, 0x68);
-const GREEN: D2D1_COLOR_F = c_rgb(0x46, 0xC9, 0x8A);
-const GREEN_BG: D2D1_COLOR_F = c_rgb(0x14, 0x2E, 0x23);
-const RED_BG: D2D1_COLOR_F = c_rgb(0x36, 0x16, 0x1E);
-const TEXT_PRIMARY: D2D1_COLOR_F = c_rgb(0xF7, 0xF0, 0xF1);
-const TEXT_SECONDARY: D2D1_COLOR_F = c_rgb(0xA9, 0x99, 0xA0);
-const TEXT_MUTED: D2D1_COLOR_F = c_rgb(0x78, 0x6A, 0x72);
-const SWITCH_OFF_BG: D2D1_COLOR_F = c_rgb(0x33, 0x2B, 0x35);
+const SUCCESS: D2D1_COLOR_F = c_rgb(0x22, 0xC5, 0x5E);
+const SUCCESS_BG: D2D1_COLOR_F = c_rgba(0x22, 0xC5, 0x5E, 0.14);
+const DANGER: D2D1_COLOR_F = c_rgb(0xEF, 0x44, 0x44);
+const DANGER_BG: D2D1_COLOR_F = c_rgba(0xEF, 0x44, 0x44, 0.14);
+const WHITE_BTN: D2D1_COLOR_F = c_rgb(0xFF, 0xFF, 0xFF);
+const WHITE_BTN_HOVER: D2D1_COLOR_F = c_rgb(0xE8, 0xEA, 0xEE);
+const BTN_DARK_TEXT: D2D1_COLOR_F = c_rgb(0x09, 0x0A, 0x0D);
+const TEXT_PRIMARY: D2D1_COLOR_F = c_rgb(0xF5, 0xF6, 0xF8);
+const TEXT_SECONDARY: D2D1_COLOR_F = c_rgb(0xA1, 0xA6, 0xB3);
+const TEXT_MUTED: D2D1_COLOR_F = c_rgb(0x6B, 0x70, 0x7D);
+const BAR_MUTED: D2D1_COLOR_F = c_rgb(0x25, 0x27, 0x2E);
+const BAR_TOP_TICK: D2D1_COLOR_F = c_rgba(0xFF, 0xFF, 0xFF, 0.22);
+const SWITCH_OFF: D2D1_COLOR_F = c_rgb(0x2C, 0x2E, 0x36);
 
-const NAV_LABELS: &[&str] = &[
-    "总览仪表盘",
-    "外观与输入",
-    "词库与习惯",
-    "AI 助手",
-    "游戏护盾",
+// Native EDIT control COLORREF (0x00BBGGRR) matching BG_INPUT (#121317).
+const EDIT_BG_COLORREF: u32 = 0x00171312;
+const EDIT_FG_COLORREF: u32 = 0x00F8F6F5;
+
+const GAME_CATALOG: &[(&str, &str, bool)] = &[
+    ("cs2.exe", "Counter-Strike 2", false),
+    ("csgo.exe", "CS:GO (Legacy)", false),
+    ("valorant.exe", "Valorant", true),
+    ("valorant-win64-shipping.exe", "Valorant Client", true),
+    ("league of legends.exe", "League of Legends", false),
+    ("dota2.exe", "Dota 2", false),
+    ("apex_legends.exe", "Apex Legends", false),
+    ("r5apex.exe", "Apex Legends (Win64)", false),
+    ("overwatch.exe", "Overwatch 2", false),
+    ("tslgame.exe", "PUBG", true),
+    ("naraka.exe", "永劫无间", false),
+    ("dnf.exe", "地下城与勇士", false),
+    ("faceitclient.exe", "FACEIT AC", true),
+    ("5earena.exe", "5E 对战平台", true),
+    ("perfectworldarena.exe", "完美世界竞技平台", true),
+    ("genshinimpact.exe", "原神", false),
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -206,8 +242,9 @@ struct D2dRes {
     fmt_body: IDWriteTextFormat,
     fmt_body_bold: IDWriteTextFormat,
     fmt_small: IDWriteTextFormat,
+    fmt_micro: IDWriteTextFormat,
+    fmt_hero: IDWriteTextFormat,
     fmt_kpi: IDWriteTextFormat,
-    fmt_brand: IDWriteTextFormat,
     round_stroke: Option<ID2D1StrokeStyle>,
     rt: Option<ID2D1HwndRenderTarget>,
     dpi: f32,
@@ -226,17 +263,13 @@ impl D2dRes {
             DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?
         };
-        let mk = |font: PCWSTR, size: f32, bold: bool| -> Result<IDWriteTextFormat, String> {
+        let mk = |font: PCWSTR, size: f32, weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT| -> Result<IDWriteTextFormat, String> {
             unsafe {
                 dwrite
                     .CreateTextFormat(
                         font,
                         None,
-                        if bold {
-                            DWRITE_FONT_WEIGHT_SEMI_BOLD
-                        } else {
-                            DWRITE_FONT_WEIGHT_NORMAL
-                        },
+                        weight,
                         DWRITE_FONT_STYLE_NORMAL,
                         DWRITE_FONT_STRETCH_NORMAL,
                         size,
@@ -255,13 +288,14 @@ impl D2dRes {
             let d = GetDpiForWindow(hwnd);
             if d == 0 { 96.0 } else { d as f32 }
         };
-        let fmt_title = mk(w!("Microsoft YaHei UI"), 20.0, true)?;
-        let fmt_heading = mk(w!("Microsoft YaHei UI"), 14.0, true)?;
-        let fmt_body = mk(w!("Microsoft YaHei UI"), 13.0, false)?;
-        let fmt_body_bold = mk(w!("Microsoft YaHei UI"), 13.0, true)?;
-        let fmt_small = mk(w!("Microsoft YaHei UI"), 11.5, false)?;
-        let fmt_kpi = mk(w!("Segoe UI"), 24.0, true)?;
-        let fmt_brand = mk(w!("Segoe UI"), 16.0, true)?;
+        let fmt_title = mk(w!("Microsoft YaHei UI"), 22.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+        let fmt_heading = mk(w!("Microsoft YaHei UI"), 14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+        let fmt_body = mk(w!("Microsoft YaHei UI"), 13.0, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let fmt_body_bold = mk(w!("Microsoft YaHei UI"), 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+        let fmt_small = mk(w!("Microsoft YaHei UI"), 11.5, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let fmt_micro = mk(w!("Microsoft YaHei UI"), 10.5, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let fmt_hero = mk(w!("Segoe UI"), 38.0, DWRITE_FONT_WEIGHT_BOLD)?;
+        let fmt_kpi = mk(w!("Segoe UI"), 22.0, DWRITE_FONT_WEIGHT_BOLD)?;
         Ok(Self {
             factory,
             dwrite,
@@ -270,8 +304,9 @@ impl D2dRes {
             fmt_body,
             fmt_body_bold,
             fmt_small,
+            fmt_micro,
+            fmt_hero,
             fmt_kpi,
-            fmt_brand,
             round_stroke,
             rt: None,
             dpi,
@@ -315,6 +350,54 @@ impl D2dRes {
         Ok(rt)
     }
 
+    fn make_vertical_gradient(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        y0: f32,
+        y1: f32,
+        c0: D2D1_COLOR_F,
+        c1: D2D1_COLOR_F,
+    ) -> Option<ID2D1LinearGradientBrush> {
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: c0 },
+            D2D1_GRADIENT_STOP { position: 1.0, color: c1 },
+        ];
+        unsafe {
+            let collection = rt
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                .ok()?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: D2D_POINT_2F { x: 0.0, y: y0 },
+                endPoint: D2D_POINT_2F { x: 0.0, y: y1 },
+            };
+            rt.CreateLinearGradientBrush(&props, None, &collection).ok()
+        }
+    }
+
+    fn draw_glass_card(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        r: RectF,
+        radius: f32,
+        br_border: &ID2D1SolidColorBrush,
+        br_rim: &ID2D1SolidColorBrush,
+    ) {
+        unsafe {
+            if let Some(grad) = self.make_vertical_gradient(rt, r.y, r.y + r.h, BG_CARD_TOP, BG_CARD_BOT) {
+                rt.FillRoundedRectangle(&r.rounded(radius), &grad);
+            }
+            rt.DrawRoundedRectangle(&r.rounded(radius), br_border, 1.0, None);
+            // Subtle 1px top specular light rim
+            rt.DrawLine(
+                D2D_POINT_2F { x: r.x + radius, y: r.y + 0.8 },
+                D2D_POINT_2F { x: r.x + r.w - radius, y: r.y + 0.8 },
+                br_rim,
+                1.0,
+                None,
+            );
+        }
+    }
+
     fn layout(&self, text: &str, fmt: &IDWriteTextFormat, max_w: f32, max_h: f32) -> Option<(IDWriteTextLayout, DWRITE_TEXT_METRICS)> {
         let wide: Vec<u16> = HSTRING::from(text).as_wide().to_vec();
         let l = unsafe { self.dwrite.CreateTextLayout(&wide, fmt, max_w.max(10.0), max_h.max(16.0)).ok()? };
@@ -326,12 +409,7 @@ impl D2dRes {
     fn draw_text(&self, rt: &ID2D1HwndRenderTarget, text: &str, fmt: &IDWriteTextFormat, r: RectF, brush: &ID2D1SolidColorBrush) {
         if let Some((l, _)) = self.layout(text, fmt, r.w, r.h) {
             unsafe {
-                rt.DrawTextLayout(
-                    D2D_POINT_2F { x: r.x, y: r.y },
-                    &l,
-                    brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                );
+                rt.DrawTextLayout(D2D_POINT_2F { x: r.x, y: r.y }, &l, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
         }
     }
@@ -341,17 +419,24 @@ impl D2dRes {
             let x = r.x + (r.w - m.widthIncludingTrailingWhitespace) * 0.5;
             let y = r.y + (r.h - m.height) * 0.5 - 0.5;
             unsafe {
-                rt.DrawTextLayout(
-                    D2D_POINT_2F { x, y },
-                    &l,
-                    brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                );
+                rt.DrawTextLayout(D2D_POINT_2F { x, y }, &l, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
         }
     }
 
-    fn draw_arc(&self, rt: &ID2D1HwndRenderTarget, center: D2D_POINT_2F, radius: f32, start_rad: f32, sweep_rad: f32, brush: &ID2D1SolidColorBrush, thickness: f32) {
+    fn draw_arc(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        center: D2D_POINT_2F,
+        radius: f32,
+        start_rad: f32,
+        sweep_rad: f32,
+        brush: &ID2D1SolidColorBrush,
+        thickness: f32,
+    ) {
+        if sweep_rad.abs() < 0.02 {
+            return;
+        }
         let end_rad = start_rad + sweep_rad;
         let sp = D2D_POINT_2F {
             x: center.x + radius * start_rad.cos(),
@@ -360,6 +445,11 @@ impl D2dRes {
         let ep = D2D_POINT_2F {
             x: center.x + radius * end_rad.cos(),
             y: center.y + radius * end_rad.sin(),
+        };
+        let arc_size = if sweep_rad.abs() > PI {
+            D2D1_ARC_SIZE_LARGE
+        } else {
+            D2D1_ARC_SIZE_SMALL
         };
         unsafe {
             let Ok(geom) = self.factory.CreatePathGeometry() else { return; };
@@ -370,7 +460,7 @@ impl D2dRes {
                 size: D2D_SIZE_F { width: radius, height: radius },
                 rotationAngle: 0.0,
                 sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                arcSize: D2D1_ARC_SIZE_SMALL,
+                arcSize: arc_size,
             });
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
             let _ = sink.Close();
@@ -386,8 +476,9 @@ struct AppState {
     config: SettingsConfig,
     stats: Option<DaemonStats>,
     game_profiles: usize,
+    snapshot_size_mb: f64,
     active_tab: usize,
-    hover_pt: (f32, f32),
+    hover_hit_idx: Option<usize>,
     hits: Vec<HitItem>,
     status_text: String,
     sync_running: bool,
@@ -408,13 +499,10 @@ impl AppState {
     fn save_and_reload(&mut self, msg: &str) {
         if let Err(e) = self.config.save(&self.data_dir) {
             self.status_text = format!("保存失败：{e}");
+        } else if send_reload_config(&self.pipe_name) {
+            self.status_text = format!("{msg} · 已即时热生效");
         } else {
-            let reloaded = send_reload_config(&self.pipe_name);
-            if reloaded {
-                self.status_text = format!("{msg}（已即时热生效）");
-            } else {
-                self.status_text = format!("{msg}（守护进程离线，下次启动生效）");
-            }
+            self.status_text = format!("{msg} · 守护离线，下次启动生效");
         }
     }
 
@@ -430,6 +518,7 @@ impl AppState {
     fn refresh_stats(&mut self) {
         self.stats = fetch_daemon_stats(&self.pipe_name);
         self.game_profiles = GameProfileRegistry::load_with_overrides(&self.data_dir).len();
+        self.snapshot_size_mb = measure_active_dict_mb(&self.data_dir);
     }
 
     fn populate_ai_edits(&self) {
@@ -437,7 +526,7 @@ impl AppState {
         set_window_text(self.edt_model, &self.config.ai_model);
     }
 
-    fn collect_ai_fields_and_save(&mut self) -> Result<String, String> {
+    fn collect_ai_fields_and_save(&mut self) -> Result<(), String> {
         let ep = get_window_text(self.edt_endpoint);
         let model = get_window_text(self.edt_model);
         let mut raw_key = get_window_text_and_zeroize_control(self.edt_api_key);
@@ -452,7 +541,7 @@ impl AppState {
         zeroize_string(&mut raw_key);
         self.config.save(&self.data_dir)?;
         let _ = send_reload_config(&self.pipe_name);
-        Ok(self.config.api_key_dpapi_hex.clone())
+        Ok(())
     }
 
     fn trigger_sync(&mut self, hwnd: HWND) {
@@ -463,14 +552,13 @@ impl AppState {
         let _ = self.config.save(&self.data_dir);
         let _ = send_reload_config(&self.pipe_name);
         self.sync_running = true;
-        self.status_text = "正在后台下载并编译开源词库（雾凇拼音 rime-ice）...".to_owned();
+        self.status_text = "正在后台同步雾凇拼音（8105 + base）并编译 mmap 快照...".to_owned();
 
         let data_dir = self.data_dir.clone();
         let explicit = self.explicit_data_dir;
         let pipe = self.pipe_name.clone();
         let shared = Arc::clone(&self.sync_result_shared);
         let hwnd_raw = hwnd.0 as isize;
-
         thread::spawn(move || {
             let res = run_sync_worker(&data_dir, explicit, &pipe);
             if let Ok(mut g) = shared.lock() {
@@ -507,8 +595,7 @@ impl AppState {
         };
 
         self.ai_test_status = TestStatus::Testing;
-        self.status_text = "正在通过守护进程发起 AI 连通性测试...".to_owned();
-
+        self.status_text = "正在发起 AI 连通性测试...".to_owned();
         let pipe = self.pipe_name.clone();
         let shared = Arc::clone(&self.ai_test_result_shared);
         let hwnd_raw = hwnd.0 as isize;
@@ -528,6 +615,7 @@ impl AppState {
         match action {
             Action::Nav(tab) => {
                 self.active_tab = tab;
+                self.hover_hit_idx = None;
                 if tab == 3 {
                     self.populate_ai_edits();
                 }
@@ -535,7 +623,7 @@ impl AppState {
             }
             Action::Refresh => {
                 self.refresh_stats();
-                self.status_text = "已刷新实时运行状态".to_owned();
+                self.status_text = "已刷新实时遥测数据".to_owned();
             }
             Action::SyncDict => self.trigger_sync(hwnd),
             Action::SetTheme(theme) => {
@@ -544,35 +632,23 @@ impl AppState {
             }
             Action::SetScheme(scheme) => {
                 self.config.scheme = scheme;
-                self.save_and_reload("已切换输入方案");
+                self.save_and_reload("已切换拼音方案");
             }
             Action::SetSmoothness(level) => {
                 self.config.caret_smoothness = level.clamp(1, 3);
-                self.save_and_reload("已调整光标丝滑度");
+                self.save_and_reload("已调整常亮光标丝滑度");
             }
             Action::ToggleMixedEnglish => {
                 self.config.mixed_english = !self.config.mixed_english;
-                self.save_and_reload(if self.config.mixed_english {
-                    "已开启中英混输"
-                } else {
-                    "已关闭中英混输"
-                });
+                self.save_and_reload("已更新中英混输设置");
             }
             Action::ToggleFuzzy => {
                 self.config.fuzzy_pinyin = !self.config.fuzzy_pinyin;
-                self.save_and_reload(if self.config.fuzzy_pinyin {
-                    "已开启模糊音"
-                } else {
-                    "已关闭模糊音"
-                });
+                self.save_and_reload("已更新模糊音设置");
             }
             Action::ToggleTypo => {
                 self.config.enable_typo_correction = !self.config.enable_typo_correction;
-                self.save_and_reload(if self.config.enable_typo_correction {
-                    "已开启拼音纠错"
-                } else {
-                    "已关闭拼音纠错"
-                });
+                self.save_and_reload("已更新拼音纠错设置");
             }
             Action::ToggleDefaultChinese => {
                 self.config.default_mode = if self.config.default_mode == InputMode::Chinese {
@@ -585,18 +661,14 @@ impl AppState {
             Action::ToggleOfflineOnly => {
                 self.config.offline_only = !self.config.offline_only;
                 self.save_and_reload(if self.config.offline_only {
-                    "已启用仅离线模式（零联网）"
+                    "已开启仅离线模式"
                 } else {
-                    "已允许用户触发联网（词库同步/BYOK AI）"
+                    "已允许用户触发联网"
                 });
             }
             Action::ToggleGameShield => {
                 self.config.game_shield = !self.config.game_shield;
-                self.save_and_reload(if self.config.game_shield {
-                    "已启用游戏护盾"
-                } else {
-                    "已关闭游戏护盾"
-                });
+                self.save_and_reload("已更新游戏护盾开关");
             }
             Action::SelectAiPreset(id) => {
                 let p = find_preset(id);
@@ -607,19 +679,17 @@ impl AppState {
                     self.populate_ai_edits();
                 }
                 self.ai_test_status = TestStatus::Idle;
-                self.status_text = format!("已选中预设：{} — 粘贴 Key 后点「测试连接」", p.display_name);
+                self.status_text = format!("已切换预设：{}（粘贴 Key 后点击测试连接）", p.display_name);
             }
             Action::SelectTargetLang(lang) => {
                 self.config.translate_target_lang = lang.to_owned();
-                self.save_and_reload("已切换默认翻译目标语种");
+                self.save_and_reload("已切换翻译目标语种");
             }
             Action::TestAi => self.trigger_ai_test(hwnd),
-            Action::SaveAi => {
-                match self.collect_ai_fields_and_save() {
-                    Ok(_) => self.status_text = "AI 配置与加密 Key 已保存并热生效".to_owned(),
-                    Err(e) => self.status_text = e,
-                }
-            }
+            Action::SaveAi => match self.collect_ai_fields_and_save() {
+                Ok(()) => self.status_text = "AI 配置与 DPAPI 密钥已保存并热生效".to_owned(),
+                Err(e) => self.status_text = e,
+            },
             Action::ClearApiKey => {
                 self.config.clear_api_key();
                 let _ = get_window_text_and_zeroize_control(self.edt_api_key);
@@ -638,157 +708,154 @@ impl AppState {
         };
         let mk = |c: D2D1_COLOR_F| unsafe { rt.CreateSolidColorBrush(&c, None).ok() };
         let (
-            Some(br_sidebar),
-            Some(br_card),
-            Some(br_card_hi),
+            Some(br_rail),
+            Some(br_inset),
             Some(br_input),
             Some(br_border),
-            Some(br_border_acc),
+            Some(br_rim),
+            Some(br_hairline),
             Some(br_crimson),
-            Some(br_crimson_dark),
+            Some(br_crimson_soft),
+            Some(br_crimson_rim),
             Some(br_gold),
-            Some(br_green),
-            Some(br_green_bg),
-            Some(br_red_bg),
+            Some(br_success),
+            Some(br_success_bg),
+            Some(br_danger),
+            Some(br_danger_bg),
+            Some(br_white),
+            Some(br_white_hov),
+            Some(br_btn_dark),
             Some(br_text),
             Some(br_sec),
             Some(br_muted),
+            Some(br_bar_muted),
+            Some(br_bar_tick),
             Some(br_sw_off),
         ) = (
-            mk(BG_SIDEBAR),
-            mk(BG_CARD),
-            mk(BG_CARD_HOVER),
+            mk(BG_RAIL),
+            mk(BG_INSET),
             mk(BG_INPUT),
-            mk(BORDER_SUBTLE),
-            mk(BORDER_ACCENT),
+            mk(BORDER_GLASS),
+            mk(BORDER_TOP_RIM),
+            mk(HAIRLINE),
             mk(CRIMSON),
-            mk(CRIMSON_DARK),
+            mk(CRIMSON_SOFT),
+            mk(CRIMSON_RIM),
             mk(GOLD),
-            mk(GREEN),
-            mk(GREEN_BG),
-            mk(RED_BG),
+            mk(SUCCESS),
+            mk(SUCCESS_BG),
+            mk(DANGER),
+            mk(DANGER_BG),
+            mk(WHITE_BTN),
+            mk(WHITE_BTN_HOVER),
+            mk(BTN_DARK_TEXT),
             mk(TEXT_PRIMARY),
             mk(TEXT_SECONDARY),
             mk(TEXT_MUTED),
-            mk(SWITCH_OFF_BG),
+            mk(BAR_MUTED),
+            mk(BAR_TOP_TICK),
+            mk(SWITCH_OFF),
         )
         else {
             return;
         };
 
+        let prev_hover = self.hover_hit_idx;
         self.hits.clear();
-        let (hx, hy) = self.hover_pt;
 
         unsafe {
             rt.BeginDraw();
-            rt.Clear(Some(&BG_ROOT));
+            rt.Clear(Some(&BG_CANVAS));
 
-            // Sidebar surface + divider
+            // 1. Narrow Icon Rail (76 DIP)
             rt.FillRectangle(
-                &D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: SIDEBAR_W,
-                    bottom: WIN_H_DIP,
-                },
-                &br_sidebar,
+                &D2D_RECT_F { left: 0.0, top: 0.0, right: RAIL_W, bottom: WIN_H_DIP },
+                &br_rail,
             );
             rt.DrawLine(
-                D2D_POINT_2F { x: SIDEBAR_W, y: 0.0 },
-                D2D_POINT_2F { x: SIDEBAR_W, y: WIN_H_DIP },
-                &br_border,
+                D2D_POINT_2F { x: RAIL_W, y: 0.0 },
+                D2D_POINT_2F { x: RAIL_W, y: WIN_H_DIP },
+                &br_hairline,
                 1.0,
                 None,
             );
 
-            // Brand Dual-Arc Emblem in sidebar
-            let logo_c = D2D_POINT_2F { x: 40.0, y: 40.0 };
-            self.d2d.draw_arc(&rt, logo_c, 15.0, PI * 0.58, PI * 0.80, &br_crimson, 2.8);
-            self.d2d.draw_arc(&rt, logo_c, 15.0, -PI * 0.42, PI * 0.80, &br_gold, 2.8);
-            rt.FillEllipse(&D2D1_ELLIPSE { point: logo_c, radiusX: 2.4, radiusY: 2.4 }, &br_gold);
-            self.d2d.draw_text(&rt, "DAIMON", &self.d2d.fmt_brand, RectF::new(66.0, 24.0, 120.0, 24.0), &br_text);
-            self.d2d.draw_text(&rt, "双生灵 · 控制中心", &self.d2d.fmt_small, RectF::new(66.0, 44.0, 120.0, 18.0), &br_muted);
+            // Dual-Arc Brand Emblem
+            let logo_c = D2D_POINT_2F { x: RAIL_W * 0.5, y: 38.0 };
+            self.d2d.draw_arc(&rt, logo_c, 14.0, PI * 0.58, PI * 0.80, &br_crimson, 2.8);
+            self.d2d.draw_arc(&rt, logo_c, 14.0, -PI * 0.42, PI * 0.80, &br_gold, 2.8);
+            rt.FillEllipse(&D2D1_ELLIPSE { point: logo_c, radiusX: 2.3, radiusY: 2.3 }, &br_gold);
 
-            // Nav buttons
-            for (idx, label) in NAV_LABELS.iter().enumerate() {
-                let r = RectF::new(14.0, 88.0 + idx as f32 * 44.0, SIDEBAR_W - 28.0, 36.0);
+            let nav_names = ["总览", "外观", "词库", "AI", "护盾"];
+            for (idx, short_lbl) in nav_names.iter().enumerate() {
+                let r = RectF::new(14.0, 92.0 + idx as f32 * 64.0, 48.0, 50.0);
                 let active = idx == self.active_tab;
-                let hovered = r.contains(hx, hy);
+                let hovered = prev_hover == Some(self.hits.len());
                 if active {
-                    rt.FillRoundedRectangle(&r.rounded(9.0), &br_crimson_dark);
-                    rt.DrawRoundedRectangle(&r.rounded(9.0), &br_border_acc, 1.0, None);
-                    let bar = RectF::new(r.x + 2.0, r.y + 8.0, 3.0, r.h - 16.0);
-                    rt.FillRoundedRectangle(&bar.rounded(1.5), &br_crimson);
+                    rt.FillRoundedRectangle(&r.rounded(12.0), &br_crimson_soft);
+                    rt.DrawRoundedRectangle(&r.rounded(12.0), &br_crimson_rim, 1.0, None);
                 } else if hovered {
-                    rt.FillRoundedRectangle(&r.rounded(9.0), &br_card_hi);
+                    rt.FillRoundedRectangle(&r.rounded(12.0), &br_inset);
                 }
-                self.d2d.draw_text(
+                let ic_col = if active { &br_text } else { &br_sec };
+                draw_rail_icon(&rt, &self.d2d, idx, D2D_POINT_2F { x: r.x + r.w * 0.5, y: r.y + 18.0 }, ic_col, if active { &br_crimson } else { &br_muted });
+                self.d2d.draw_text_centered(
                     &rt,
-                    label,
-                    if active { &self.d2d.fmt_body_bold } else { &self.d2d.fmt_body },
-                    RectF::new(r.x + 16.0, r.y + 9.0, r.w - 20.0, 20.0),
-                    if active { &br_text } else { &br_sec },
+                    short_lbl,
+                    &self.d2d.fmt_micro,
+                    RectF::new(r.x, r.y + 30.0, r.w, 16.0),
+                    if active { &br_text } else { &br_muted },
                 );
                 self.hits.push(HitItem { rect: r, action: Action::Nav(idx) });
             }
 
-            // Sidebar footer daemon status badge
+            // Bottom online dot
             let online = self.stats.is_some();
-            let badge_r = RectF::new(16.0, WIN_H_DIP - 62.0, SIDEBAR_W - 32.0, 42.0);
-            rt.FillRoundedRectangle(&badge_r.rounded(9.0), &br_card);
-            rt.DrawRoundedRectangle(&badge_r.rounded(9.0), &br_border, 1.0, None);
             rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: badge_r.x + 16.0, y: badge_r.y + 21.0 },
-                    radiusX: 4.5,
-                    radiusY: 4.5,
-                },
-                if online { &br_green } else { &br_crimson },
+                &D2D1_ELLIPSE { point: D2D_POINT_2F { x: RAIL_W * 0.5, y: WIN_H_DIP - 28.0 }, radiusX: 5.0, radiusY: 5.0 },
+                if online { &br_success } else { &br_danger },
             );
-            self.d2d.draw_text(
-                &rt,
-                if online { "守护进程在线" } else { "守护进程离线" },
-                &self.d2d.fmt_body_bold,
-                RectF::new(badge_r.x + 28.0, badge_r.y + 6.0, 128.0, 18.0),
-                &br_text,
-            );
-            let sub_line = if let Some(ref s) = self.stats {
-                format!("{:.1} MB · {} us", s.working_set_kb as f64 / 1024.0, s.avg_key_latency_us)
-            } else {
-                "请启动 Daimon 守护".to_owned()
-            };
-            self.d2d.draw_text(&rt, &sub_line, &self.d2d.fmt_small, RectF::new(badge_r.x + 28.0, badge_r.y + 22.0, 130.0, 16.0), &br_muted);
 
-            // Render active page
+            // 2. Active layout page
             match self.active_tab {
-                0 => self.paint_overview(&rt, &br_card, &br_card_hi, &br_border, &br_border_acc, &br_crimson, &br_crimson_dark, &br_gold, &br_green, &br_text, &br_sec, &br_muted, &br_sw_off),
-                1 => self.paint_appearance(&rt, &br_card, &br_card_hi, &br_border, &br_border_acc, &br_crimson, &br_crimson_dark, &br_gold, &br_text, &br_sec, &br_muted, &br_sw_off),
-                2 => self.paint_lexicon(&rt, &br_card, &br_card_hi, &br_border, &br_border_acc, &br_crimson, &br_crimson_dark, &br_gold, &br_green, &br_text, &br_sec, &br_muted),
-                3 => self.paint_ai(&rt, &br_card, &br_card_hi, &br_input, &br_border, &br_border_acc, &br_crimson, &br_crimson_dark, &br_gold, &br_green, &br_green_bg, &br_red_bg, &br_text, &br_sec, &br_muted),
-                _ => self.paint_game_shield(&rt, &br_card, &br_border, &br_crimson, &br_gold, &br_green, &br_text, &br_sec, &br_muted, &br_sw_off),
+                0 => self.paint_bento_overview(
+                    &rt, prev_hover, &br_inset, &br_border, &br_rim, &br_hairline,
+                    &br_crimson, &br_crimson_soft, &br_crimson_rim, &br_gold,
+                    &br_success, &br_success_bg, &br_white, &br_white_hov, &br_btn_dark,
+                    &br_text, &br_sec, &br_muted, &br_bar_muted, &br_bar_tick, &br_sw_off,
+                ),
+                1 => self.paint_master_appearance(
+                    &rt, prev_hover, &br_inset, &br_border, &br_rim, &br_hairline,
+                    &br_crimson, &br_crimson_soft, &br_crimson_rim, &br_gold,
+                    &br_text, &br_sec, &br_muted, &br_sw_off,
+                ),
+                2 => self.paint_master_lexicon(
+                    &rt, prev_hover, &br_inset, &br_border, &br_rim, &br_hairline,
+                    &br_crimson, &br_crimson_soft, &br_gold, &br_success, &br_success_bg,
+                    &br_white, &br_white_hov, &br_btn_dark, &br_text, &br_sec, &br_muted, &br_bar_muted,
+                ),
+                3 => self.paint_split_ai(
+                    &rt, prev_hover, &br_rail, &br_inset, &br_input, &br_border, &br_rim, &br_hairline,
+                    &br_crimson, &br_crimson_soft, &br_crimson_rim, &br_gold,
+                    &br_success, &br_success_bg, &br_danger, &br_danger_bg,
+                    &br_white, &br_white_hov, &br_btn_dark, &br_text, &br_sec, &br_muted,
+                ),
+                _ => self.paint_split_game_shield(
+                    &rt, &br_rail, &br_inset, &br_border, &br_rim, &br_hairline,
+                    &br_crimson, &br_crimson_soft, &br_gold, &br_success, &br_success_bg,
+                    &br_danger, &br_danger_bg, &br_text, &br_sec, &br_muted, &br_sw_off,
+                ),
             }
 
-            // Bottom status bar
-            rt.DrawLine(
-                D2D_POINT_2F { x: SIDEBAR_W, y: WIN_H_DIP - 36.0 },
-                D2D_POINT_2F { x: WIN_W_DIP, y: WIN_H_DIP - 36.0 },
-                &br_border,
-                1.0,
-                None,
-            );
+            // Quiet bottom status strip (aligned with active content width)
+            let strip_w = if self.active_tab >= 3 { SPLIT_MAIN_W } else { MAIN_W };
             self.d2d.draw_text(
                 &rt,
                 &self.status_text,
-                &self.d2d.fmt_small,
-                RectF::new(CONTENT_X, WIN_H_DIP - 26.0, CONTENT_W - 90.0, 18.0),
-                &br_sec,
+                &self.d2d.fmt_micro,
+                RectF::new(MAIN_X, WIN_H_DIP - 24.0, strip_w, 16.0),
+                &br_muted,
             );
-            let ref_r = RectF::new(WIN_W_DIP - 102.0, WIN_H_DIP - 30.0, 78.0, 22.0);
-            let ref_hov = ref_r.contains(hx, hy);
-            rt.FillRoundedRectangle(&ref_r.rounded(6.0), if ref_hov { &br_card_hi } else { &br_card });
-            rt.DrawRoundedRectangle(&ref_r.rounded(6.0), &br_border, 1.0, None);
-            self.d2d.draw_text_centered(&rt, "刷新状态", &self.d2d.fmt_small, ref_r, &br_text);
-            self.hits.push(HitItem { rect: ref_r, action: Action::Refresh });
 
             if rt.EndDraw(None, None).is_err() {
                 self.d2d.rt = None;
@@ -796,195 +863,340 @@ impl AppState {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Tab 0: Layout 01 · Bento Grid (64%:36% hero row + 1:1:1 support row)
+    // -------------------------------------------------------------------------
     #[allow(clippy::too_many_arguments)]
-    fn paint_overview(
+    fn paint_bento_overview(
         &mut self,
         rt: &ID2D1HwndRenderTarget,
-        br_card: &ID2D1SolidColorBrush,
-        br_card_hi: &ID2D1SolidColorBrush,
+        prev_hover: Option<usize>,
+        br_inset: &ID2D1SolidColorBrush,
         br_border: &ID2D1SolidColorBrush,
-        br_border_acc: &ID2D1SolidColorBrush,
+        br_rim: &ID2D1SolidColorBrush,
+        br_hairline: &ID2D1SolidColorBrush,
         br_crimson: &ID2D1SolidColorBrush,
-        br_crimson_dark: &ID2D1SolidColorBrush,
+        br_crimson_soft: &ID2D1SolidColorBrush,
+        br_crimson_rim: &ID2D1SolidColorBrush,
         br_gold: &ID2D1SolidColorBrush,
-        br_green: &ID2D1SolidColorBrush,
+        br_success: &ID2D1SolidColorBrush,
+        br_success_bg: &ID2D1SolidColorBrush,
+        br_white: &ID2D1SolidColorBrush,
+        br_white_hov: &ID2D1SolidColorBrush,
+        br_btn_dark: &ID2D1SolidColorBrush,
         br_text: &ID2D1SolidColorBrush,
         br_sec: &ID2D1SolidColorBrush,
         br_muted: &ID2D1SolidColorBrush,
+        br_bar_muted: &ID2D1SolidColorBrush,
+        br_bar_tick: &ID2D1SolidColorBrush,
         br_sw_off: &ID2D1SolidColorBrush,
     ) {
-        let (hx, hy) = self.hover_pt;
-        self.d2d.draw_text(rt, "总览仪表盘", &self.d2d.fmt_title, RectF::new(CONTENT_X, 24.0, 260.0, 30.0), br_text);
-        self.d2d.draw_text(rt, "玄曜绯金原生控制中心 · 零 WebView2 · 关窗即释放至 0 MB", &self.d2d.fmt_small, RectF::new(CONTENT_X, 54.0, 480.0, 18.0), br_muted);
-
         let stats = self.stats.clone();
-        let mem_str = stats.as_ref().map(|s| format!("{:.1} MB", s.working_set_kb as f64 / 1024.0)).unwrap_or_else(|| "--".to_owned());
-        let lat_str = stats.as_ref().map(|s| format!("{} us", s.avg_key_latency_us)).unwrap_or_else(|| "--".to_owned());
-        let dict_entries = stats.as_ref().map(|s| s.dict_entries).unwrap_or(0);
-        let learned = stats.as_ref().map(|s| s.learned_words).unwrap_or(0);
+        let mem_mb = stats.as_ref().map(|s| s.working_set_kb as f64 / 1024.0).unwrap_or(0.0);
+        let lat_us = stats.as_ref().map(|s| s.avg_key_latency_us).unwrap_or(0);
+        let dict_n = stats.as_ref().map(|s| s.dict_entries).unwrap_or(0);
+        let learned_n = stats.as_ref().map(|s| s.learned_words).unwrap_or(0);
+        let online = stats.is_some();
 
-        let kpis = [
-            ("守护进程", if stats.is_some() { "在线" } else { "离线" }, if stats.is_some() { br_green } else { br_crimson }),
-            ("常驻内存", &mem_str, br_gold),
-            ("击键延迟", &lat_str, br_text),
-            ("词库条目", &format!("{dict_entries}"), br_crimson),
-        ];
-        let gap = 12.0;
-        let kw = (CONTENT_W - gap * 3.0) / 4.0;
-        for (i, (label, val, vc)) in kpis.iter().enumerate() {
-            let r = RectF::new(CONTENT_X + i as f32 * (kw + gap), 92.0, kw, 90.0);
-            unsafe {
-                rt.FillRoundedRectangle(&r.rounded(12.0), br_card);
-                rt.DrawRoundedRectangle(&r.rounded(12.0), br_border, 1.0, None);
-            }
-            self.d2d.draw_text(rt, label, &self.d2d.fmt_small, RectF::new(r.x + 14.0, r.y + 14.0, r.w - 28.0, 18.0), br_muted);
-            self.d2d.draw_text(rt, val, &self.d2d.fmt_kpi, RectF::new(r.x + 14.0, r.y + 38.0, r.w - 28.0, 36.0), vc);
-        }
+        // Top header directly on canvas
+        self.d2d.draw_text(rt, "Daimon 总览", &self.d2d.fmt_title, RectF::new(MAIN_X, 20.0, 280.0, 30.0), br_text);
+        self.d2d.draw_text(rt, "双生灵 · 轻量游戏智能输入法控制中心", &self.d2d.fmt_small, RectF::new(MAIN_X, 50.0, 360.0, 18.0), br_muted);
 
-        // Dictionary callout banner when only starter lexicon is loaded
-        let callout = RectF::new(CONTENT_X, 202.0, CONTENT_W, 92.0);
-        let needs_dict = dict_entries < 5_000;
+        let pill_r = RectF::new(MAIN_X + MAIN_W - 224.0, 24.0, 126.0, 32.0);
         unsafe {
-            rt.FillRoundedRectangle(&callout.rounded(12.0), if needs_dict { br_crimson_dark } else { br_card });
-            rt.DrawRoundedRectangle(&callout.rounded(12.0), if needs_dict { br_border_acc } else { br_border }, 1.1, None);
+            rt.FillRoundedRectangle(&pill_r.rounded(16.0), if online { br_success_bg } else { br_crimson_soft });
+            rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: pill_r.x + 14.0, y: pill_r.y + 16.0 }, radiusX: 3.5, radiusY: 3.5 }, if online { br_success } else { br_crimson });
         }
-        let title = if needs_dict {
-            "尚未同步开源大词库（当前仅内置基础词表）"
-        } else {
-            "开源大词库已就绪（雾凇拼音 rime-ice 运行时编译快照）"
-        };
-        let desc = if needs_dict {
-            "点击右侧按钮自动从 jsDelivr / GitHub 拉取雾凇拼音 8105 字表 + 基础词库 + 扩展词库并热加载"
-        } else {
-            "个人习惯词库会随打字实时记录，并在失焦或每 5 秒自动原子落盘"
-        };
-        self.d2d.draw_text(rt, title, &self.d2d.fmt_heading, RectF::new(callout.x + 18.0, callout.y + 18.0, callout.w - 190.0, 22.0), br_text);
-        self.d2d.draw_text(rt, desc, &self.d2d.fmt_small, RectF::new(callout.x + 18.0, callout.y + 46.0, callout.w - 190.0, 32.0), br_sec);
-
-        let sync_btn = RectF::new(callout.x + callout.w - 156.0, callout.y + 28.0, 138.0, 36.0);
-        let sync_hov = sync_btn.contains(hx, hy);
-        unsafe {
-            rt.FillRoundedRectangle(&sync_btn.rounded(8.0), if sync_hov { br_gold } else { br_crimson });
-        }
-        self.d2d.draw_text_centered(
-            rt,
-            if self.sync_running { "正在同步..." } else { "一键同步大词库" },
-            &self.d2d.fmt_body_bold,
-            sync_btn,
-            if sync_hov { br_card } else { br_text },
-        );
-        self.hits.push(HitItem { rect: sync_btn, action: Action::SyncDict });
-
-        // Habit & offline card
-        let info_r = RectF::new(CONTENT_X, 314.0, CONTENT_W, 96.0);
-        unsafe {
-            rt.FillRoundedRectangle(&info_r.rounded(12.0), br_card);
-            rt.DrawRoundedRectangle(&info_r.rounded(12.0), br_border, 1.0, None);
-        }
-        self.d2d.draw_text(rt, "个人输入习惯与隐私开关", &self.d2d.fmt_heading, RectF::new(info_r.x + 18.0, info_r.y + 16.0, 260.0, 22.0), br_text);
         self.d2d.draw_text(
             rt,
-            &format!("已学习个人词条：{learned} 条  |  内置游戏护盾规则：{} 款  |  数据目录：{}", self.game_profiles, self.data_dir.display()),
+            if online { "守护在线" } else { "守护离线" },
             &self.d2d.fmt_small,
-            RectF::new(info_r.x + 18.0, info_r.y + 42.0, info_r.w - 36.0, 18.0),
-            br_muted,
+            RectF::new(pill_r.x + 26.0, pill_r.y + 8.0, 92.0, 16.0),
+            if online { br_success } else { br_crimson },
         );
-        self.d2d.draw_text(rt, "仅离线模式 (offline_only)", &self.d2d.fmt_body, RectF::new(info_r.x + 18.0, info_r.y + 66.0, 220.0, 20.0), br_sec);
-        let sw_r = RectF::new(info_r.x + info_r.w - 64.0, info_r.y + 64.0, 44.0, 22.0);
-        draw_toggle(rt, sw_r, self.config.offline_only, br_crimson, br_sw_off, br_text);
-        self.hits.push(HitItem { rect: sw_r, action: Action::ToggleOfflineOnly });
 
-        // Quick action card
-        let q_r = RectF::new(CONTENT_X, 430.0, CONTENT_W, 86.0);
+        let ref_r = RectF::new(MAIN_X + MAIN_W - 88.0, 24.0, 88.0, 32.0);
+        let ref_hov = prev_hover == Some(self.hits.len());
         unsafe {
-            rt.FillRoundedRectangle(&q_r.rounded(12.0), br_card);
-            rt.DrawRoundedRectangle(&q_r.rounded(12.0), br_border, 1.0, None);
+            rt.FillRoundedRectangle(&ref_r.rounded(16.0), if ref_hov { br_white_hov } else { br_white });
         }
-        self.d2d.draw_text(rt, "快捷入口", &self.d2d.fmt_heading, RectF::new(q_r.x + 18.0, q_r.y + 14.0, 160.0, 22.0), br_text);
-        let qbtns = [
-            ("切换候选框配色", Action::Nav(1)),
-            ("配置热门 AI 密钥", Action::Nav(3)),
-            ("查看游戏护盾", Action::Nav(4)),
+        self.d2d.draw_text_centered(rt, "刷新", &self.d2d.fmt_body_bold, ref_r, br_btn_dark);
+        self.hits.push(HitItem { rect: ref_r, action: Action::Refresh });
+
+        // Row 1 (64% : 36%)
+        let gap = 18.0;
+        let row1_y = 84.0;
+        let row1_h = 304.0;
+        let left_w = ((MAIN_W - gap) * 0.64).round();
+        let right_w = MAIN_W - gap - left_w;
+
+        // Hero Card (Left 64%): Core Memory + Vector Bar Chart
+        let hero = RectF::new(MAIN_X, row1_y, left_w, row1_h);
+        self.d2d.draw_glass_card(rt, hero, CARD_RADIUS, br_border, br_rim);
+        self.d2d.draw_text(rt, "常驻内存占用", &self.d2d.fmt_heading, RectF::new(hero.x + 24.0, hero.y + 20.0, 180.0, 22.0), br_sec);
+        let hero_num = if online { format!("{mem_mb:.1} MB") } else { "-- MB".to_owned() };
+        self.d2d.draw_text(rt, &hero_num, &self.d2d.fmt_hero, RectF::new(hero.x + 24.0, hero.y + 46.0, 220.0, 48.0), br_text);
+
+        let badge_r = RectF::new(hero.x + 216.0, hero.y + 62.0, 128.0, 22.0);
+        let mem_ok = !online || mem_mb <= 35.0;
+        unsafe { rt.FillRoundedRectangle(&badge_r.rounded(11.0), if mem_ok { br_success_bg } else { br_crimson_soft }); }
+        self.d2d.draw_text_centered(
+            rt,
+            if !online { "等待启动" } else if mem_ok { "✓ 低于 35MB 红线" } else { "⚠ 建议修剪内存" },
+            &self.d2d.fmt_micro,
+            badge_r,
+            if mem_ok { br_success } else { br_crimson },
+        );
+
+        let meta_r = RectF::new(hero.x + hero.w - 196.0, hero.y + 22.0, 172.0, 20.0);
+        self.d2d.draw_text(rt, &format!("击键延迟 {lat_us} us · mmap 零拷贝"), &self.d2d.fmt_micro, meta_r, br_muted);
+
+        // Bar chart comparing runtime stages (focus bar highlighted with crimson gradient)
+        let bars = [
+            ("空闲", 13.4f32, false),
+            ("热加载", 24.0f32, false),
+            ("打字", 21.5f32, false),
+            ("游戏", 14.2f32, false),
+            ("同步后", 18.8f32, false),
+            ("当前", (mem_mb as f32).clamp(2.0, 90.0), true),
+            ("红线", 35.0f32, false),
         ];
-        for (i, (lbl, act)) in qbtns.into_iter().enumerate() {
-            let br = RectF::new(q_r.x + 18.0 + i as f32 * 168.0, q_r.y + 44.0, 152.0, 30.0);
-            let hov = br.contains(hx, hy);
-            unsafe {
-                rt.FillRoundedRectangle(&br.rounded(7.0), if hov { br_card_hi } else { br_crimson_dark });
-                rt.DrawRoundedRectangle(&br.rounded(7.0), br_border, 1.0, None);
-            }
-            self.d2d.draw_text_centered(rt, lbl, &self.d2d.fmt_small, br, br_text);
-            self.hits.push(HitItem { rect: br, action: act });
+        let chart_base_y = hero.y + hero.h - 40.0;
+        let chart_max_h = 148.0;
+        let max_val = bars.iter().map(|b| b.1).fold(40.0f32, f32::max);
+        let bw = 42.0;
+        let bgap = (hero.w - 64.0 - bw * bars.len() as f32) / (bars.len() as f32 - 1.0);
+        unsafe {
+            rt.DrawLine(
+                D2D_POINT_2F { x: hero.x + 24.0, y: chart_base_y },
+                D2D_POINT_2F { x: hero.x + hero.w - 24.0, y: chart_base_y },
+                br_hairline, 1.0, None,
+            );
         }
+        for (i, (lbl, val, focus)) in bars.iter().enumerate() {
+            let bx = hero.x + 32.0 + i as f32 * (bw + bgap);
+            let bh = ((val / max_val) * chart_max_h).max(10.0);
+            let by = chart_base_y - bh;
+            let br_rect = RectF::new(bx, by, bw, bh);
+            unsafe {
+                if *focus {
+                    if let Some(grad) = self.d2d.make_vertical_gradient(rt, by, chart_base_y, CRIMSON, c_rgba(0xE6, 0x3E, 0x56, 0.25)) {
+                        rt.FillRoundedRectangle(&br_rect.rounded(8.0), &grad);
+                    }
+                    let pill = RectF::new(bx - 6.0, by - 26.0, bw + 12.0, 20.0);
+                    rt.FillRoundedRectangle(&pill.rounded(10.0), br_crimson_soft);
+                    rt.DrawRoundedRectangle(&pill.rounded(10.0), br_crimson_rim, 0.8, None);
+                    self.d2d.draw_text_centered(rt, &format!("{val:.0}M"), &self.d2d.fmt_micro, pill, br_text);
+                } else {
+                    rt.FillRoundedRectangle(&br_rect.rounded(8.0), br_bar_muted);
+                    rt.DrawLine(D2D_POINT_2F { x: bx + 8.0, y: by + 1.0 }, D2D_POINT_2F { x: bx + bw - 8.0, y: by + 1.0 }, br_bar_tick, 1.5, None);
+                }
+            }
+            self.d2d.draw_text_centered(rt, lbl, &self.d2d.fmt_micro, RectF::new(bx - 6.0, chart_base_y + 8.0, bw + 12.0, 16.0), if *focus { br_text } else { br_muted });
+        }
+
+        // Right Aux Card (36%): Live Candidate Preview + 24-Bar Segmented Readiness
+        let aux = RectF::new(MAIN_X + left_w + gap, row1_y, right_w, row1_h);
+        self.d2d.draw_glass_card(rt, aux, CARD_RADIUS, br_border, br_rim);
+        self.d2d.draw_text(rt, "候选框实景预览", &self.d2d.fmt_heading, RectF::new(aux.x + 22.0, aux.y + 20.0, 200.0, 22.0), br_sec);
+
+        let (p_bg, p_acc, p_pill, p_idx) = theme_preview_colors(&self.config.theme);
+        let pv = RectF::new(aux.x + 22.0, aux.y + 54.0, aux.w - 44.0, 74.0);
+        unsafe {
+            if let (Ok(bb), Ok(ba), Ok(bp), Ok(bi)) = (
+                rt.CreateSolidColorBrush(&p_bg, None),
+                rt.CreateSolidColorBrush(&p_acc, None),
+                rt.CreateSolidColorBrush(&p_pill, None),
+                rt.CreateSolidColorBrush(&p_idx, None),
+            ) {
+                rt.FillRoundedRectangle(&pv.rounded(12.0), &bb);
+                rt.DrawRoundedRectangle(&pv.rounded(12.0), &ba, 1.0, None);
+                self.d2d.draw_text(rt, "ni'hao", &self.d2d.fmt_body, RectF::new(pv.x + 14.0, pv.y + 10.0, 80.0, 20.0), br_text);
+                // Always-on solid glowing caret
+                rt.FillRoundedRectangle(&RectF::new(pv.x + 56.0, pv.y + 12.0, 2.0, 14.0).rounded(1.0), &ba);
+                let mp = RectF::new(pv.x + 10.0, pv.y + 38.0, 78.0, 25.0);
+                rt.FillRoundedRectangle(&mp.rounded(6.0), &bp);
+                rt.FillRoundedRectangle(&RectF::new(mp.x + 2.0, mp.y + 5.0, 3.0, 15.0).rounded(1.5), &ba);
+                self.d2d.draw_text(rt, "1. 你好", &self.d2d.fmt_small, RectF::new(mp.x + 10.0, mp.y + 4.0, 62.0, 18.0), &bi);
+                self.d2d.draw_text(rt, "2. 拟好", &self.d2d.fmt_small, RectF::new(mp.x + 88.0, mp.y + 4.0, 62.0, 18.0), br_sec);
+                self.d2d.draw_text(rt, "3. what", &self.d2d.fmt_small, RectF::new(mp.x + 150.0, mp.y + 4.0, 62.0, 18.0), br_muted);
+            }
+        }
+
+        // 24-bar segmented matrix indicator
+        let score = (if online { 6 } else { 0 })
+            + (if dict_n >= 5_000 { 6 } else { 2 })
+            + (if self.config.has_api_key() || self.config.ai_provider == "ollama" { 6 } else { 2 })
+            + (if self.config.game_shield { 6 } else { 0 });
+        self.d2d.draw_text(rt, "系统就绪度", &self.d2d.fmt_small, RectF::new(aux.x + 22.0, aux.y + 150.0, 120.0, 18.0), br_sec);
+        self.d2d.draw_text(rt, &format!("{}/24", score), &self.d2d.fmt_small, RectF::new(aux.x + aux.w - 64.0, aux.y + 150.0, 42.0, 18.0), br_gold);
+        draw_segmented_bars(rt, aux.x + 22.0, aux.y + 174.0, aux.w - 44.0, 22.0, 24, score, br_gold, br_bar_muted);
+
+        unsafe {
+            rt.DrawLine(D2D_POINT_2F { x: aux.x + 22.0, y: aux.y + 218.0 }, D2D_POINT_2F { x: aux.x + aux.w - 22.0, y: aux.y + 218.0 }, br_hairline, 1.0, None);
+            rt.DrawLine(D2D_POINT_2F { x: aux.x + 22.0, y: aux.y + 258.0 }, D2D_POINT_2F { x: aux.x + aux.w - 22.0, y: aux.y + 258.0 }, br_hairline, 1.0, None);
+        }
+        self.d2d.draw_text(rt, "当前主题", &self.d2d.fmt_small, RectF::new(aux.x + 22.0, aux.y + 230.0, 80.0, 18.0), br_muted);
+        self.d2d.draw_text(rt, theme_display_name(&self.config.theme), &self.d2d.fmt_small, RectF::new(aux.x + aux.w - 110.0, aux.y + 230.0, 88.0, 18.0), br_text);
+        self.d2d.draw_text(rt, "拼音方案", &self.d2d.fmt_small, RectF::new(aux.x + 22.0, aux.y + 270.0, 80.0, 18.0), br_muted);
+        self.d2d.draw_text(rt, scheme_display_name(self.config.scheme), &self.d2d.fmt_small, RectF::new(aux.x + aux.w - 110.0, aux.y + 270.0, 88.0, 18.0), br_text);
+
+        // Row 2: 1 : 1 : 1 Support Bento Row
+        let row2_y = row1_y + row1_h + gap;
+        let row2_h = WIN_H_DIP - row2_y - 36.0;
+        let cw = (MAIN_W - gap * 2.0) / 3.0;
+
+        // 2a: Donut chart for lexicon
+        let c1 = RectF::new(MAIN_X, row2_y, cw, row2_h);
+        self.d2d.draw_glass_card(rt, c1, CARD_RADIUS, br_border, br_rim);
+        self.d2d.draw_text(rt, "词库结构", &self.d2d.fmt_heading, RectF::new(c1.x + 20.0, c1.y + 18.0, 120.0, 22.0), br_sec);
+        let d_center = D2D_POINT_2F { x: c1.x + 74.0, y: c1.y + 114.0 };
+        self.d2d.draw_arc(rt, d_center, 44.0, -PI * 0.5, PI * 1.42, br_crimson, 12.0);
+        self.d2d.draw_arc(rt, d_center, 44.0, PI * 0.98, PI * 0.36, br_gold, 12.0);
+        self.d2d.draw_arc(rt, d_center, 44.0, PI * 1.40, PI * 0.08, br_success, 12.0);
+        let total_lbl = if dict_n >= 10_000 { format!("{:.1}W", dict_n as f64 / 10_000.0) } else { format!("{dict_n}") };
+        self.d2d.draw_text_centered(rt, &total_lbl, &self.d2d.fmt_kpi, RectF::new(d_center.x - 36.0, d_center.y - 16.0, 72.0, 32.0), br_text);
+        self.d2d.draw_text(rt, &format!("快照：{:.1} MB", self.snapshot_size_mb), &self.d2d.fmt_small, RectF::new(c1.x + 136.0, c1.y + 84.0, cw - 150.0, 18.0), br_text);
+        self.d2d.draw_text(rt, &format!("个人习惯：{learned_n} 条"), &self.d2d.fmt_small, RectF::new(c1.x + 136.0, c1.y + 110.0, cw - 150.0, 18.0), br_gold);
+        self.d2d.draw_text(rt, "映射：OS mmap", &self.d2d.fmt_micro, RectF::new(c1.x + 136.0, c1.y + 136.0, cw - 150.0, 16.0), br_muted);
+        let sync_link = RectF::new(c1.x + 20.0, c1.y + row2_h - 46.0, cw - 40.0, 30.0);
+        let sl_hov = prev_hover == Some(self.hits.len());
+        unsafe { rt.FillRoundedRectangle(&sync_link.rounded(15.0), if sl_hov { br_crimson_soft } else { br_inset }); }
+        self.d2d.draw_text_centered(rt, if self.sync_running { "正在同步..." } else { "同步雾凇拼音词库 ↗" }, &self.d2d.fmt_small, sync_link, br_text);
+        self.hits.push(HitItem { rect: sync_link, action: Action::SyncDict });
+
+        // 2b: AI Assistant Card
+        let c2 = RectF::new(MAIN_X + cw + gap, row2_y, cw, row2_h);
+        self.d2d.draw_glass_card(rt, c2, CARD_RADIUS, br_border, br_rim);
+        self.d2d.draw_text(rt, "AI 助手", &self.d2d.fmt_heading, RectF::new(c2.x + 20.0, c2.y + 18.0, 120.0, 22.0), br_sec);
+        let p = find_preset(&self.config.ai_provider);
+        self.d2d.draw_text(rt, p.display_name, &self.d2d.fmt_kpi, RectF::new(c2.x + 20.0, c2.y + 56.0, cw - 40.0, 32.0), br_text);
+        self.d2d.draw_text(rt, &self.config.ai_model, &self.d2d.fmt_small, RectF::new(c2.x + 20.0, c2.y + 92.0, cw - 40.0, 18.0), br_muted);
+        let key_ok = !p.requires_key || self.config.has_api_key();
+        let kb = RectF::new(c2.x + 20.0, c2.y + 122.0, 112.0, 22.0);
+        unsafe { rt.FillRoundedRectangle(&kb.rounded(11.0), if key_ok { br_success_bg } else { br_crimson_soft }); }
+        self.d2d.draw_text_centered(rt, if !p.requires_key { "本地免 Key" } else if self.config.has_api_key() { "密钥已加密" } else { "待配置 Key" }, &self.d2d.fmt_micro, kb, if key_ok { br_success } else { br_crimson });
+        let ai_link = RectF::new(c2.x + 20.0, c2.y + row2_h - 46.0, cw - 40.0, 30.0);
+        let al_hov = prev_hover == Some(self.hits.len());
+        unsafe { rt.FillRoundedRectangle(&ai_link.rounded(15.0), if al_hov { br_crimson_soft } else { br_inset }); }
+        self.d2d.draw_text_centered(rt, "选择预设与测连 ↗", &self.d2d.fmt_small, ai_link, br_text);
+        self.hits.push(HitItem { rect: ai_link, action: Action::Nav(3) });
+
+        // 2c: Game Shield & Privacy
+        let c3 = RectF::new(MAIN_X + (cw + gap) * 2.0, row2_y, cw, row2_h);
+        self.d2d.draw_glass_card(rt, c3, CARD_RADIUS, br_border, br_rim);
+        self.d2d.draw_text(rt, "游戏护盾", &self.d2d.fmt_heading, RectF::new(c3.x + 20.0, c3.y + 18.0, 120.0, 22.0), br_sec);
+        self.d2d.draw_text(rt, &format!("{} 款内置规则", self.game_profiles), &self.d2d.fmt_kpi, RectF::new(c3.x + 20.0, c3.y + 56.0, cw - 40.0, 32.0), br_text);
+        self.d2d.draw_text(rt, "仅离线模式 (offline_only)", &self.d2d.fmt_small, RectF::new(c3.x + 20.0, c3.y + 114.0, cw - 90.0, 20.0), br_sec);
+        let sw = RectF::new(c3.x + cw - 64.0, c3.y + 112.0, 44.0, 22.0);
+        draw_toggle(rt, sw, self.config.offline_only, br_crimson, br_sw_off, br_white);
+        self.hits.push(HitItem { rect: sw, action: Action::ToggleOfflineOnly });
+        let gs_link = RectF::new(c3.x + 20.0, c3.y + row2_h - 46.0, cw - 40.0, 30.0);
+        let gl_hov = prev_hover == Some(self.hits.len());
+        unsafe { rt.FillRoundedRectangle(&gs_link.rounded(15.0), if gl_hov { br_crimson_soft } else { br_inset }); }
+        self.d2d.draw_text_centered(rt, "查看反作弊规则 ↗", &self.d2d.fmt_small, gs_link, br_text);
+        self.hits.push(HitItem { rect: gs_link, action: Action::Nav(4) });
     }
 
+    // -------------------------------------------------------------------------
+    // Tab 1: Layout 02 · Master-Detail (merged 4-metric bar + 8:4 split)
+    // -------------------------------------------------------------------------
     #[allow(clippy::too_many_arguments)]
-    fn paint_appearance(
+    fn paint_master_appearance(
         &mut self,
         rt: &ID2D1HwndRenderTarget,
-        br_card: &ID2D1SolidColorBrush,
-        br_card_hi: &ID2D1SolidColorBrush,
+        _prev_hover: Option<usize>,
+        br_inset: &ID2D1SolidColorBrush,
         br_border: &ID2D1SolidColorBrush,
-        br_border_acc: &ID2D1SolidColorBrush,
+        br_rim: &ID2D1SolidColorBrush,
+        br_hairline: &ID2D1SolidColorBrush,
         br_crimson: &ID2D1SolidColorBrush,
-        br_crimson_dark: &ID2D1SolidColorBrush,
+        br_crimson_soft: &ID2D1SolidColorBrush,
+        br_crimson_rim: &ID2D1SolidColorBrush,
         br_gold: &ID2D1SolidColorBrush,
         br_text: &ID2D1SolidColorBrush,
         br_sec: &ID2D1SolidColorBrush,
         br_muted: &ID2D1SolidColorBrush,
         br_sw_off: &ID2D1SolidColorBrush,
     ) {
-        self.d2d.draw_text(rt, "外观与输入", &self.d2d.fmt_title, RectF::new(CONTENT_X, 24.0, 260.0, 30.0), br_text);
-        self.d2d.draw_text(rt, "点击任意主题卡片即可实时热切换候选框配色，无需重启", &self.d2d.fmt_small, RectF::new(CONTENT_X, 54.0, 480.0, 18.0), br_muted);
+        self.d2d.draw_text(rt, "外观与输入", &self.d2d.fmt_title, RectF::new(MAIN_X, 20.0, 280.0, 30.0), br_text);
+        self.d2d.draw_text(rt, "所有调整保存后通过 IPC 零重启热切换生效", &self.d2d.fmt_small, RectF::new(MAIN_X, 50.0, 380.0, 18.0), br_muted);
 
-        // 3 Theme preview cards
-        let themes = [
-            ("crimson_obsidian", "玄曜绯红", "默认 · 邪灵绯红 + 圣金序号", c_rgb(0x11, 0x10, 0x15), c_rgb(0xFF, 0x4D, 0x6A), c_rgb(0x3B, 0x17, 0x22), c_rgb(0xF2, 0xC1, 0x66)),
-            ("aurelia_gold", "圣殿金曜", "琥珀圣金 + 暖曜象牙", c_rgb(0x12, 0x11, 0x0F), c_rgb(0xF0, 0xBD, 0x68), c_rgb(0x36, 0x2A, 0x16), c_rgb(0xF7, 0xD4, 0x8A)),
-            ("lunar_frost", "冰魄极夜", "深曜夜蓝 + 冰月清光", c_rgb(0x11, 0x15, 0x1E), c_rgb(0x78, 0xB4, 0xFF), c_rgb(0x1C, 0x33, 0x54), c_rgb(0x9C, 0xC8, 0xFF)),
+        // Merged 4-metric bar (1 single glass card, 3 hairline dividers)
+        let bar = RectF::new(MAIN_X, 84.0, MAIN_W, 108.0);
+        self.d2d.draw_glass_card(rt, bar, CARD_RADIUS, br_border, br_rim);
+        let seg_w = bar.w / 4.0;
+        let metrics = [
+            ("候选框主题", theme_display_name(&self.config.theme), "D2D 原生渲染"),
+            ("输入方案", scheme_display_name(self.config.scheme), "统一音节格解码"),
+            ("光标丝滑度", smoothness_label(self.config.caret_smoothness), "常亮无闪烁"),
+            ("混输与纠错", if self.config.mixed_english { "已启用" } else { "仅中文" }, "防 what 误切"),
         ];
-        let gap = 14.0;
-        let tw = (CONTENT_W - gap * 2.0) / 3.0;
-        for (i, (id, name, desc, bg, accent, pill_bg, idx_col)) in themes.iter().enumerate() {
-            let r = RectF::new(CONTENT_X + i as f32 * (tw + gap), 90.0, tw, 126.0);
-            let sel = self.config.theme == *id;
-            unsafe {
-                rt.FillRoundedRectangle(&r.rounded(12.0), if sel { br_card_hi } else { br_card });
-                rt.DrawRoundedRectangle(&r.rounded(12.0), if sel { br_border_acc } else { br_border }, if sel { 1.6 } else { 1.0 }, None);
-
-                // Mini candidate bar preview
-                let preview = RectF::new(r.x + 14.0, r.y + 14.0, r.w - 28.0, 52.0);
-                if let (Ok(pb), Ok(pa), Ok(pp), Ok(pi)) = (
-                    rt.CreateSolidColorBrush(bg, None),
-                    rt.CreateSolidColorBrush(accent, None),
-                    rt.CreateSolidColorBrush(pill_bg, None),
-                    rt.CreateSolidColorBrush(idx_col, None),
-                ) {
-                    rt.FillRoundedRectangle(&preview.rounded(8.0), &pb);
-                    rt.DrawRoundedRectangle(&preview.rounded(8.0), &pa, 0.9, None);
-                    let caretr = RectF::new(preview.x + 48.0, preview.y + 9.0, 2.0, 12.0);
-                    rt.FillRoundedRectangle(&caretr.rounded(1.0), &pa);
-                    self.d2d.draw_text(rt, "daimon", &self.d2d.fmt_small, RectF::new(preview.x + 10.0, preview.y + 6.0, 46.0, 16.0), br_text);
-                    let mpill = RectF::new(preview.x + 8.0, preview.y + 26.0, 62.0, 19.0);
-                    rt.FillRoundedRectangle(&mpill.rounded(5.0), &pp);
-                    let mbar = RectF::new(mpill.x + 2.0, mpill.y + 4.0, 2.5, 11.0);
-                    rt.FillRoundedRectangle(&mbar.rounded(1.0), &pa);
-                    self.d2d.draw_text(rt, "1.双生", &self.d2d.fmt_small, RectF::new(mpill.x + 8.0, mpill.y + 2.0, 50.0, 16.0), &pi);
-                    self.d2d.draw_text(rt, "2.绯曜", &self.d2d.fmt_small, RectF::new(mpill.x + 70.0, mpill.y + 2.0, 50.0, 16.0), br_sec);
+        for (i, (k, v, sub)) in metrics.iter().enumerate() {
+            let sx = bar.x + i as f32 * seg_w;
+            if i > 0 {
+                unsafe {
+                    rt.DrawLine(D2D_POINT_2F { x: sx, y: bar.y + 22.0 }, D2D_POINT_2F { x: sx, y: bar.y + bar.h - 22.0 }, br_hairline, 1.0, None);
                 }
             }
-            self.d2d.draw_text(rt, name, &self.d2d.fmt_body_bold, RectF::new(r.x + 14.0, r.y + 76.0, r.w - 28.0, 20.0), if sel { br_gold } else { br_text });
-            self.d2d.draw_text(rt, desc, &self.d2d.fmt_small, RectF::new(r.x + 14.0, r.y + 96.0, r.w - 28.0, 18.0), br_muted);
-            self.hits.push(HitItem { rect: r, action: Action::SetTheme(id) });
+            self.d2d.draw_text(rt, k, &self.d2d.fmt_micro, RectF::new(sx + 24.0, bar.y + 18.0, seg_w - 36.0, 16.0), br_muted);
+            self.d2d.draw_text(rt, v, &self.d2d.fmt_kpi, RectF::new(sx + 24.0, bar.y + 40.0, seg_w - 36.0, 30.0), br_text);
+            self.d2d.draw_text(rt, sub, &self.d2d.fmt_micro, RectF::new(sx + 24.0, bar.y + 74.0, seg_w - 36.0, 16.0), br_gold);
         }
 
-        // Scheme & Caret Smoothness card
-        let s_card = RectF::new(CONTENT_X, 234.0, CONTENT_W, 116.0);
-        unsafe {
-            rt.FillRoundedRectangle(&s_card.rounded(12.0), br_card);
-            rt.DrawRoundedRectangle(&s_card.rounded(12.0), br_border, 1.0, None);
+        // 8 : 4 split
+        let gap = 18.0;
+        let y2 = 210.0;
+        let h2 = WIN_H_DIP - y2 - 36.0;
+        let lw = ((MAIN_W - gap) * 0.666).round();
+        let rw = MAIN_W - gap - lw;
+
+        let left_card = RectF::new(MAIN_X, y2, lw, h2);
+        self.d2d.draw_glass_card(rt, left_card, CARD_RADIUS, br_border, br_rim);
+        self.d2d.draw_text(rt, "候选框主题（点击即时热切换）", &self.d2d.fmt_heading, RectF::new(left_card.x + 24.0, left_card.y + 20.0, 320.0, 22.0), br_sec);
+
+        let themes = [
+            ("crimson_obsidian", "玄曜绯红", "邪灵绯红 · 圣金序号"),
+            ("aurelia_gold", "圣殿金曜", "琥珀圣金 · 暖曜象牙"),
+            ("lunar_frost", "冰魄极夜", "深曜夜蓝 · 冰月清光"),
+        ];
+        let tgap = 12.0;
+        let tw = (left_card.w - 48.0 - tgap * 2.0) / 3.0;
+        for (i, (id, name, desc)) in themes.iter().enumerate() {
+            let tr = RectF::new(left_card.x + 24.0 + i as f32 * (tw + tgap), left_card.y + 54.0, tw, 128.0);
+            let sel = self.config.theme == *id;
+            unsafe {
+                rt.FillRoundedRectangle(&tr.rounded(12.0), if sel { br_crimson_soft } else { br_inset });
+                rt.DrawRoundedRectangle(&tr.rounded(12.0), if sel { br_crimson_rim } else { br_border }, if sel { 1.3 } else { 1.0 }, None);
+                let (bg, acc, pill, idx_c) = theme_preview_colors(id);
+                let pv = RectF::new(tr.x + 12.0, tr.y + 12.0, tr.w - 24.0, 52.0);
+                if let (Ok(bb), Ok(ba), Ok(bp), Ok(bi)) = (
+                    rt.CreateSolidColorBrush(&bg, None),
+                    rt.CreateSolidColorBrush(&acc, None),
+                    rt.CreateSolidColorBrush(&pill, None),
+                    rt.CreateSolidColorBrush(&idx_c, None),
+                ) {
+                    rt.FillRoundedRectangle(&pv.rounded(8.0), &bb);
+                    rt.DrawRoundedRectangle(&pv.rounded(8.0), &ba, 0.9, None);
+                    rt.FillRoundedRectangle(&RectF::new(pv.x + 48.0, pv.y + 9.0, 2.0, 11.0).rounded(1.0), &ba);
+                    self.d2d.draw_text(rt, "daimon", &self.d2d.fmt_micro, RectF::new(pv.x + 8.0, pv.y + 7.0, 44.0, 14.0), br_text);
+                    let mp = RectF::new(pv.x + 7.0, pv.y + 27.0, 62.0, 18.0);
+                    rt.FillRoundedRectangle(&mp.rounded(4.0), &bp);
+                    rt.FillRoundedRectangle(&RectF::new(mp.x + 2.0, mp.y + 4.0, 2.5, 10.0).rounded(1.0), &ba);
+                    self.d2d.draw_text(rt, "1.双生", &self.d2d.fmt_micro, RectF::new(mp.x + 8.0, mp.y + 2.0, 50.0, 14.0), &bi);
+                }
+            }
+            self.d2d.draw_text(rt, name, &self.d2d.fmt_body_bold, RectF::new(tr.x + 12.0, tr.y + 76.0, tr.w - 24.0, 20.0), if sel { br_gold } else { br_text });
+            self.d2d.draw_text(rt, desc, &self.d2d.fmt_micro, RectF::new(tr.x + 12.0, tr.y + 98.0, tr.w - 24.0, 16.0), br_muted);
+            self.hits.push(HitItem { rect: tr, action: Action::SetTheme(id) });
         }
-        self.d2d.draw_text(rt, "拼音方案", &self.d2d.fmt_body_bold, RectF::new(s_card.x + 18.0, s_card.y + 18.0, 100.0, 22.0), br_text);
+
+        unsafe {
+            rt.DrawLine(D2D_POINT_2F { x: left_card.x + 24.0, y: left_card.y + 206.0 }, D2D_POINT_2F { x: left_card.x + left_card.w - 24.0, y: left_card.y + 206.0 }, br_hairline, 1.0, None);
+            rt.DrawLine(D2D_POINT_2F { x: left_card.x + 24.0, y: left_card.y + 308.0 }, D2D_POINT_2F { x: left_card.x + left_card.w - 24.0, y: left_card.y + 308.0 }, br_hairline, 1.0, None);
+        }
+
+        self.d2d.draw_text(rt, "拼音输入方案", &self.d2d.fmt_heading, RectF::new(left_card.x + 24.0, left_card.y + 224.0, 200.0, 22.0), br_sec);
         let schemes = [
             (PinyinScheme::FullPinyin, "全拼"),
             (PinyinScheme::Xiaohe, "小鹤双拼"),
@@ -992,364 +1204,533 @@ impl AppState {
             (PinyinScheme::Microsoft, "微软双拼"),
         ];
         for (i, (sc, lbl)) in schemes.into_iter().enumerate() {
-            let br = RectF::new(s_card.x + 116.0 + i as f32 * 124.0, s_card.y + 14.0, 114.0, 30.0);
+            let sr = RectF::new(left_card.x + 24.0 + i as f32 * 136.0, left_card.y + 258.0, 126.0, 32.0);
             let sel = self.config.scheme == sc;
             unsafe {
-                rt.FillRoundedRectangle(&br.rounded(7.0), if sel { br_crimson_dark } else { br_card_hi });
-                rt.DrawRoundedRectangle(&br.rounded(7.0), if sel { br_border_acc } else { br_border }, 1.0, None);
+                rt.FillRoundedRectangle(&sr.rounded(16.0), if sel { br_crimson_soft } else { br_inset });
+                rt.DrawRoundedRectangle(&sr.rounded(16.0), if sel { br_crimson_rim } else { br_border }, 1.0, None);
             }
-            self.d2d.draw_text_centered(rt, lbl, &self.d2d.fmt_small, br, if sel { br_gold } else { br_sec });
-            self.hits.push(HitItem { rect: br, action: Action::SetScheme(sc) });
+            self.d2d.draw_text_centered(rt, lbl, &self.d2d.fmt_small, sr, if sel { br_gold } else { br_sec });
+            self.hits.push(HitItem { rect: sr, action: Action::SetScheme(sc) });
         }
 
-        self.d2d.draw_text(rt, "常亮光标丝滑度", &self.d2d.fmt_body_bold, RectF::new(s_card.x + 18.0, s_card.y + 70.0, 100.0, 22.0), br_text);
-        let speeds = [(1u8, "极速跟手"), (2u8, "标准丝滑"), (3u8, "柔和阻尼")];
-        for (i, (lv, lbl)) in speeds.into_iter().enumerate() {
-            let br = RectF::new(s_card.x + 116.0 + i as f32 * 124.0, s_card.y + 66.0, 114.0, 30.0);
+        self.d2d.draw_text(rt, "常亮光标丝滑阻尼", &self.d2d.fmt_heading, RectF::new(left_card.x + 24.0, left_card.y + 328.0, 200.0, 22.0), br_sec);
+        for (i, (lv, lbl)) in [(1u8, "极速跟手"), (2u8, "标准丝滑"), (3u8, "柔和阻尼")].into_iter().enumerate() {
+            let sr = RectF::new(left_card.x + 24.0 + i as f32 * 136.0, left_card.y + 362.0, 126.0, 32.0);
             let sel = self.config.caret_smoothness == lv;
             unsafe {
-                rt.FillRoundedRectangle(&br.rounded(7.0), if sel { br_crimson_dark } else { br_card_hi });
-                rt.DrawRoundedRectangle(&br.rounded(7.0), if sel { br_border_acc } else { br_border }, 1.0, None);
+                rt.FillRoundedRectangle(&sr.rounded(16.0), if sel { br_crimson_soft } else { br_inset });
+                rt.DrawRoundedRectangle(&sr.rounded(16.0), if sel { br_crimson_rim } else { br_border }, 1.0, None);
             }
-            self.d2d.draw_text_centered(rt, lbl, &self.d2d.fmt_small, br, if sel { br_gold } else { br_sec });
-            self.hits.push(HitItem { rect: br, action: Action::SetSmoothness(lv) });
+            self.d2d.draw_text_centered(rt, lbl, &self.d2d.fmt_small, sr, if sel { br_gold } else { br_sec });
+            self.hits.push(HitItem { rect: sr, action: Action::SetSmoothness(lv) });
         }
 
-        // Behavior toggles card
-        let t_card = RectF::new(CONTENT_X, 368.0, CONTENT_W, 174.0);
-        unsafe {
-            rt.FillRoundedRectangle(&t_card.rounded(12.0), br_card);
-            rt.DrawRoundedRectangle(&t_card.rounded(12.0), br_border, 1.0, None);
-        }
+        // Right 4-col toggle inspector
+        let right_card = RectF::new(MAIN_X + lw + gap, y2, rw, h2);
+        self.d2d.draw_glass_card(rt, right_card, CARD_RADIUS, br_border, br_rim);
+        self.d2d.draw_text(rt, "输入行为开关", &self.d2d.fmt_heading, RectF::new(right_card.x + 22.0, right_card.y + 20.0, 200.0, 22.0), br_sec);
         let toggles = [
-            ("中英混输（防止 what 等英文被误切为拼音）", self.config.mixed_english, Action::ToggleMixedEnglish),
-            ("模糊音（z/zh、c/ch、s/sh、l/n、in/ing 等）", self.config.fuzzy_pinyin, Action::ToggleFuzzy),
-            ("智能拼音纠错（相邻换位、邻键容错、漏 g）", self.config.enable_typo_correction, Action::ToggleTypo),
-            ("新窗口默认使用中文输入模式", self.config.default_mode == InputMode::Chinese, Action::ToggleDefaultChinese),
+            ("中英混输", "防止 what / GitHub 被误切", self.config.mixed_english, Action::ToggleMixedEnglish),
+            ("模糊音", "z/zh · c/ch · s/sh · l/n", self.config.fuzzy_pinyin, Action::ToggleFuzzy),
+            ("拼音纠错", "邻键容错 · 换位 · 漏 g", self.config.enable_typo_correction, Action::ToggleTypo),
+            ("默认中文", "新打开窗口初始为中文模式", self.config.default_mode == InputMode::Chinese, Action::ToggleDefaultChinese),
+            ("仅离线模式", "启用后禁止任何后台联网", self.config.offline_only, Action::ToggleOfflineOnly),
         ];
-        for (i, (lbl, on, act)) in toggles.into_iter().enumerate() {
-            let ry = t_card.y + 16.0 + i as f32 * 39.0;
-            self.d2d.draw_text(rt, lbl, &self.d2d.fmt_body, RectF::new(t_card.x + 18.0, ry + 2.0, t_card.w - 100.0, 22.0), br_text);
-            let sw = RectF::new(t_card.x + t_card.w - 64.0, ry, 44.0, 22.0);
+        for (i, (title, sub, on, act)) in toggles.into_iter().enumerate() {
+            let ry = right_card.y + 62.0 + i as f32 * 70.0;
+            if i > 0 {
+                unsafe {
+                    rt.DrawLine(D2D_POINT_2F { x: right_card.x + 22.0, y: ry - 10.0 }, D2D_POINT_2F { x: right_card.x + right_card.w - 22.0, y: ry - 10.0 }, br_hairline, 1.0, None);
+                }
+            }
+            self.d2d.draw_text(rt, title, &self.d2d.fmt_body_bold, RectF::new(right_card.x + 22.0, ry, right_card.w - 92.0, 20.0), br_text);
+            self.d2d.draw_text(rt, sub, &self.d2d.fmt_micro, RectF::new(right_card.x + 22.0, ry + 22.0, right_card.w - 92.0, 16.0), br_muted);
+            let sw = RectF::new(right_card.x + right_card.w - 64.0, ry + 8.0, 42.0, 22.0);
             draw_toggle(rt, sw, on, br_crimson, br_sw_off, br_text);
             self.hits.push(HitItem { rect: sw, action: act });
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Tab 2: Layout 02 · Master-Detail (Lexicon & Habits)
+    // -------------------------------------------------------------------------
     #[allow(clippy::too_many_arguments)]
-    fn paint_lexicon(
+    fn paint_master_lexicon(
         &mut self,
         rt: &ID2D1HwndRenderTarget,
-        br_card: &ID2D1SolidColorBrush,
-        br_card_hi: &ID2D1SolidColorBrush,
+        prev_hover: Option<usize>,
+        br_inset: &ID2D1SolidColorBrush,
         br_border: &ID2D1SolidColorBrush,
-        br_border_acc: &ID2D1SolidColorBrush,
-        br_crimson: &ID2D1SolidColorBrush,
-        br_crimson_dark: &ID2D1SolidColorBrush,
+        br_rim: &ID2D1SolidColorBrush,
+        br_hairline: &ID2D1SolidColorBrush,
+        _br_crimson: &ID2D1SolidColorBrush,
+        _br_crimson_soft: &ID2D1SolidColorBrush,
         br_gold: &ID2D1SolidColorBrush,
-        br_green: &ID2D1SolidColorBrush,
+        br_success: &ID2D1SolidColorBrush,
+        br_success_bg: &ID2D1SolidColorBrush,
+        br_white: &ID2D1SolidColorBrush,
+        br_white_hov: &ID2D1SolidColorBrush,
+        br_btn_dark: &ID2D1SolidColorBrush,
         br_text: &ID2D1SolidColorBrush,
         br_sec: &ID2D1SolidColorBrush,
         br_muted: &ID2D1SolidColorBrush,
+        br_bar_muted: &ID2D1SolidColorBrush,
     ) {
-        let (hx, hy) = self.hover_pt;
-        self.d2d.draw_text(rt, "词库与习惯", &self.d2d.fmt_title, RectF::new(CONTENT_X, 24.0, 260.0, 30.0), br_text);
-        self.d2d.draw_text(rt, "Apache-2.0 纯净仓库 · 外部开源词库仅运行时按需下载编译", &self.d2d.fmt_small, RectF::new(CONTENT_X, 54.0, 480.0, 18.0), br_muted);
+        self.d2d.draw_text(rt, "词库与习惯", &self.d2d.fmt_title, RectF::new(MAIN_X, 20.0, 280.0, 30.0), br_text);
+        self.d2d.draw_text(rt, "Apache-2.0 纯净仓库 · 外部雾凇拼音仅运行时按需拉取并 mmap 映射", &self.d2d.fmt_small, RectF::new(MAIN_X, 50.0, 520.0, 18.0), br_muted);
 
-        let dict_card = RectF::new(CONTENT_X, 92.0, CONTENT_W, 218.0);
-        unsafe {
-            rt.FillRoundedRectangle(&dict_card.rounded(12.0), br_card);
-            rt.DrawRoundedRectangle(&dict_card.rounded(12.0), br_border, 1.0, None);
-        }
-        self.d2d.draw_text(rt, "开源词库预设（雾凇拼音 rime-ice）", &self.d2d.fmt_heading, RectF::new(dict_card.x + 18.0, dict_card.y + 16.0, 360.0, 22.0), br_text);
+        let dict_n = self.stats.as_ref().map(|s| s.dict_entries).unwrap_or(0);
+        let learned_n = self.stats.as_ref().map(|s| s.learned_words).unwrap_or(0);
 
-        let rows = [
-            ("8105.dict.yaml", "常用汉字全字表（约 8,100+ 单字）", "jsDelivr CDN + GitHub Raw 双镜像"),
-            ("base.dict.yaml", "高频现代汉语基础词库（约 10 万+ 词条）", "jsDelivr CDN + GitHub Raw 双镜像"),
-            ("ext.dict.yaml", "扩展网络流行语与专业词汇", "jsDelivr CDN + GitHub Raw 双镜像"),
+        let bar = RectF::new(MAIN_X, 84.0, MAIN_W, 108.0);
+        self.d2d.draw_glass_card(rt, bar, CARD_RADIUS, br_border, br_rim);
+        let seg_w = bar.w / 4.0;
+        let kpis = [
+            ("词库总词条", format!("{dict_n}"), "≤ 6 音节精简索引"),
+            ("磁盘快照体积", format!("{:.1} MB", self.snapshot_size_mb), "OS 共享只读页缓存"),
+            ("个人学习词条", format!("{learned_n} 条"), "一打即记 · 5s 落盘"),
+            ("加载引擎", "OS mmap".to_owned(), "O(1) 零分配早停"),
         ];
-        for (i, (name, desc, mirror)) in rows.iter().enumerate() {
-            let rr = RectF::new(dict_card.x + 18.0, dict_card.y + 48.0 + i as f32 * 38.0, dict_card.w - 36.0, 32.0);
-            unsafe {
-                rt.FillRoundedRectangle(&rr.rounded(7.0), br_card_hi);
+        for (i, (k, v, sub)) in kpis.iter().enumerate() {
+            let sx = bar.x + i as f32 * seg_w;
+            if i > 0 {
+                unsafe { rt.DrawLine(D2D_POINT_2F { x: sx, y: bar.y + 22.0 }, D2D_POINT_2F { x: sx, y: bar.y + bar.h - 22.0 }, br_hairline, 1.0, None); }
             }
-            self.d2d.draw_text(rt, name, &self.d2d.fmt_body_bold, RectF::new(rr.x + 12.0, rr.y + 6.0, 130.0, 20.0), br_gold);
-            self.d2d.draw_text(rt, desc, &self.d2d.fmt_small, RectF::new(rr.x + 146.0, rr.y + 8.0, 290.0, 18.0), br_text);
-            self.d2d.draw_text(rt, mirror, &self.d2d.fmt_small, RectF::new(rr.x + rr.w - 196.0, rr.y + 8.0, 186.0, 18.0), br_muted);
+            self.d2d.draw_text(rt, k, &self.d2d.fmt_micro, RectF::new(sx + 24.0, bar.y + 18.0, seg_w - 36.0, 16.0), br_muted);
+            self.d2d.draw_text(rt, v, &self.d2d.fmt_kpi, RectF::new(sx + 24.0, bar.y + 40.0, seg_w - 36.0, 30.0), br_text);
+            self.d2d.draw_text(rt, sub, &self.d2d.fmt_micro, RectF::new(sx + 24.0, bar.y + 74.0, seg_w - 36.0, 16.0), br_gold);
         }
 
-        let sync_btn = RectF::new(dict_card.x + 18.0, dict_card.y + 168.0, 210.0, 36.0);
-        let hov = sync_btn.contains(hx, hy);
-        unsafe {
-            rt.FillRoundedRectangle(&sync_btn.rounded(8.0), if hov { br_gold } else { br_crimson });
-        }
-        self.d2d.draw_text_centered(
-            rt,
-            if self.sync_running { "正在下载并编译..." } else { "一键下载并同步开源大词库" },
-            &self.d2d.fmt_body_bold,
-            sync_btn,
-            if hov { br_card } else { br_text },
-        );
-        self.hits.push(HitItem { rect: sync_btn, action: Action::SyncDict });
+        let gap = 18.0;
+        let y2 = 210.0;
+        let h2 = WIN_H_DIP - y2 - 36.0;
+        let lw = ((MAIN_W - gap) * 0.666).round();
+        let rw = MAIN_W - gap - lw;
 
-        let cur_entries = self.stats.as_ref().map(|s| s.dict_entries).unwrap_or(0);
+        let left = RectF::new(MAIN_X, y2, lw, h2);
+        self.d2d.draw_glass_card(rt, left, CARD_RADIUS, br_border, br_rim);
+        self.d2d.draw_text(rt, "开源词库同步源（jsDelivr CDN + GitHub Raw 双镜像）", &self.d2d.fmt_heading, RectF::new(left.x + 24.0, left.y + 20.0, 440.0, 22.0), br_sec);
+
+        let sources = [
+            ("8105.dict.yaml", "通用规范常用汉字全字表（约 8,100+ 字）", "默认启用", true),
+            ("base.dict.yaml", "高频现代汉语核心词库（精选 ≤6 音节）", "默认启用", true),
+            ("ext.dict.yaml", "海量冷僻扩展词库（手动开启以免增大体积）", "默认关闭", false),
+        ];
+        for (i, (name, desc, tag, on)) in sources.iter().enumerate() {
+            let ry = left.y + 62.0 + i as f32 * 88.0;
+            if i > 0 {
+                unsafe { rt.DrawLine(D2D_POINT_2F { x: left.x + 24.0, y: ry - 14.0 }, D2D_POINT_2F { x: left.x + left.w - 24.0, y: ry - 14.0 }, br_hairline, 1.0, None); }
+            }
+            self.d2d.draw_text(rt, name, &self.d2d.fmt_body_bold, RectF::new(left.x + 24.0, ry + 6.0, 180.0, 20.0), br_text);
+            self.d2d.draw_text(rt, desc, &self.d2d.fmt_small, RectF::new(left.x + 24.0, ry + 32.0, left.w - 150.0, 18.0), br_muted);
+            let pill = RectF::new(left.x + left.w - 104.0, ry + 14.0, 80.0, 24.0);
+            unsafe { rt.FillRoundedRectangle(&pill.rounded(12.0), if *on { br_success_bg } else { br_inset }); }
+            self.d2d.draw_text_centered(rt, tag, &self.d2d.fmt_micro, pill, if *on { br_success } else { br_muted });
+        }
+
+        let right = RectF::new(MAIN_X + lw + gap, y2, rw, h2);
+        self.d2d.draw_glass_card(rt, right, CARD_RADIUS, br_border, br_rim);
+        self.d2d.draw_text(rt, "同步与维护", &self.d2d.fmt_heading, RectF::new(right.x + 22.0, right.y + 20.0, 200.0, 22.0), br_sec);
+        let filled = if dict_n >= 5_000 { 22 } else { 4 };
+        draw_segmented_bars(rt, right.x + 22.0, right.y + 62.0, right.w - 44.0, 24.0, 24, filled, br_gold, br_bar_muted);
         self.d2d.draw_text(
             rt,
-            &format!("当前已加载词库条目：{cur_entries} 条"),
-            &self.d2d.fmt_body,
-            RectF::new(sync_btn.x + sync_btn.w + 18.0, sync_btn.y + 8.0, 300.0, 22.0),
-            if cur_entries >= 5_000 { br_green } else { br_sec },
-        );
-
-        let h_card = RectF::new(CONTENT_X, 328.0, CONTENT_W, 134.0);
-        unsafe {
-            rt.FillRoundedRectangle(&h_card.rounded(12.0), br_card);
-            rt.DrawRoundedRectangle(&h_card.rounded(12.0), br_border_acc, 1.0, None);
-        }
-        let learned = self.stats.as_ref().map(|s| s.learned_words).unwrap_or(0);
-        self.d2d.draw_text(rt, "个人打字习惯学习（已启用一打即记）", &self.d2d.fmt_heading, RectF::new(h_card.x + 18.0, h_card.y + 16.0, 380.0, 22.0), br_text);
-        self.d2d.draw_text(
-            rt,
-            &format!("• 2~8 字中文词条首次选词上屏即写入个人词库（当前 {learned} 条）\n• 连续单字/短词拼词即时学习，重复使用权重指数提升\n• 英文/混输词（如 GitHub、Daimon）同步记忆大小写偏好，每 5 秒及失焦自动落盘\n• 数据目录：{}", self.data_dir.display()),
+            if dict_n >= 5_000 { "核心大词库已加载（内存页按需映射）" } else { "当前仅加载内置基础词表" },
             &self.d2d.fmt_small,
-            RectF::new(h_card.x + 18.0, h_card.y + 46.0, h_card.w - 36.0, 74.0),
+            RectF::new(right.x + 22.0, right.y + 100.0, right.w - 44.0, 20.0),
             br_sec,
         );
-        let _ = br_crimson_dark;
+        self.d2d.draw_text(
+            rt,
+            &format!("数据目录：\n{}", self.data_dir.display()),
+            &self.d2d.fmt_micro,
+            RectF::new(right.x + 22.0, right.y + 136.0, right.w - 44.0, 44.0),
+            br_muted,
+        );
+
+        let sync_btn = RectF::new(right.x + 22.0, right.y + h2 - 64.0, right.w - 44.0, 38.0);
+        let s_hov = prev_hover == Some(self.hits.len());
+        unsafe { rt.FillRoundedRectangle(&sync_btn.rounded(19.0), if s_hov { br_white_hov } else { br_white }); }
+        self.d2d.draw_text_centered(
+            rt,
+            if self.sync_running { "正在同步并编译..." } else { "立即同步大词库" },
+            &self.d2d.fmt_body_bold,
+            sync_btn,
+            br_btn_dark,
+        );
+        self.hits.push(HitItem { rect: sync_btn, action: Action::SyncDict });
     }
 
+    // -------------------------------------------------------------------------
+    // Tab 3: Layout 03 · Split View Workbench (AI Assistant)
+    // -------------------------------------------------------------------------
     #[allow(clippy::too_many_arguments)]
-    fn paint_ai(
+    fn paint_split_ai(
         &mut self,
         rt: &ID2D1HwndRenderTarget,
-        br_card: &ID2D1SolidColorBrush,
-        br_card_hi: &ID2D1SolidColorBrush,
+        prev_hover: Option<usize>,
+        br_rail: &ID2D1SolidColorBrush,
+        br_inset: &ID2D1SolidColorBrush,
         br_input: &ID2D1SolidColorBrush,
         br_border: &ID2D1SolidColorBrush,
-        br_border_acc: &ID2D1SolidColorBrush,
+        br_rim: &ID2D1SolidColorBrush,
+        br_hairline: &ID2D1SolidColorBrush,
         br_crimson: &ID2D1SolidColorBrush,
-        br_crimson_dark: &ID2D1SolidColorBrush,
+        br_crimson_soft: &ID2D1SolidColorBrush,
+        br_crimson_rim: &ID2D1SolidColorBrush,
         br_gold: &ID2D1SolidColorBrush,
-        br_green: &ID2D1SolidColorBrush,
-        br_green_bg: &ID2D1SolidColorBrush,
-        br_red_bg: &ID2D1SolidColorBrush,
+        br_success: &ID2D1SolidColorBrush,
+        br_success_bg: &ID2D1SolidColorBrush,
+        br_danger: &ID2D1SolidColorBrush,
+        br_danger_bg: &ID2D1SolidColorBrush,
+        br_white: &ID2D1SolidColorBrush,
+        br_white_hov: &ID2D1SolidColorBrush,
+        br_btn_dark: &ID2D1SolidColorBrush,
         br_text: &ID2D1SolidColorBrush,
         br_sec: &ID2D1SolidColorBrush,
         br_muted: &ID2D1SolidColorBrush,
     ) {
-        let (hx, hy) = self.hover_pt;
-        self.d2d.draw_text(rt, "AI 助手（BYOK 独立底行）", &self.d2d.fmt_title, RectF::new(CONTENT_X, 24.0, 380.0, 30.0), br_text);
-        self.d2d.draw_text(rt, "选择热门 AI 预设后只需粘贴对应 Key，点击「测试连接」验证即可（DPAPI 本机加密）", &self.d2d.fmt_small, RectF::new(CONTENT_X, 54.0, 620.0, 18.0), br_muted);
+        let preset = find_preset(&self.config.ai_provider);
 
-        // Provider preset grid (4 cols x 3 rows)
-        let cols = 4;
-        let gap = 8.0;
-        let pw = (CONTENT_W - gap * (cols as f32 - 1.0)) / cols as f32;
-        for (i, preset) in AI_PRESETS.iter().enumerate() {
-            let col = i % cols;
-            let row = i / cols;
-            let r = RectF::new(
-                CONTENT_X + col as f32 * (pw + gap),
-                86.0 + row as f32 * 38.0,
-                pw,
-                30.0,
-            );
-            let sel = self.config.ai_provider.eq_ignore_ascii_case(preset.id);
-            let hov = r.contains(hx, hy);
-            unsafe {
-                rt.FillRoundedRectangle(
-                    &r.rounded(7.0),
-                    if sel {
-                        br_crimson_dark
-                    } else if hov {
-                        br_card_hi
-                    } else {
-                        br_card
-                    },
-                );
-                rt.DrawRoundedRectangle(&r.rounded(7.0), if sel { br_border_acc } else { br_border }, 1.0, None);
-            }
-            self.d2d.draw_text_centered(rt, preset.short_name, &self.d2d.fmt_small, r, if sel { br_gold } else { br_text });
-            self.hits.push(HitItem { rect: r, action: Action::SelectAiPreset(preset.id) });
-        }
+        // Unboxed header action bar on canvas (Layout 03)
+        self.d2d.draw_text(rt, preset.display_name, &self.d2d.fmt_title, RectF::new(MAIN_X, 24.0, 340.0, 30.0), br_text);
+        self.d2d.draw_text(rt, preset.note, &self.d2d.fmt_small, RectF::new(MAIN_X, 56.0, 380.0, 18.0), br_muted);
 
-        let active_preset = find_preset(&self.config.ai_provider);
-        self.d2d.draw_text(
-            rt,
-            &format!("{} — {}", active_preset.display_name, active_preset.note),
-            &self.d2d.fmt_small,
-            RectF::new(CONTENT_X, 206.0, CONTENT_W, 18.0),
-            br_gold,
-        );
-
-        // Form card surrounding native dark EDIT boxes
-        let fc = RectF::new(CONTENT_X, 232.0, CONTENT_W, 212.0);
+        let btn_test = RectF::new(MAIN_X + SPLIT_MAIN_W - 236.0, 30.0, 108.0, 34.0);
+        let t_hov = prev_hover == Some(self.hits.len());
         unsafe {
-            rt.FillRoundedRectangle(&fc.rounded(12.0), br_card);
-            rt.DrawRoundedRectangle(&fc.rounded(12.0), br_border, 1.0, None);
-        }
-
-        // Endpoint row
-        self.d2d.draw_text(rt, "Endpoint", &self.d2d.fmt_body_bold, RectF::new(fc.x + 18.0, fc.y + 20.0, 82.0, 22.0), br_sec);
-        let ep_box = RectF::new(fc.x + 104.0, fc.y + 16.0, fc.w - 124.0, 30.0);
-        unsafe {
-            rt.FillRoundedRectangle(&ep_box.rounded(6.0), br_input);
-            rt.DrawRoundedRectangle(&ep_box.rounded(6.0), br_border, 1.0, None);
-        }
-
-        // Model row
-        self.d2d.draw_text(rt, "Model", &self.d2d.fmt_body_bold, RectF::new(fc.x + 18.0, fc.y + 62.0, 82.0, 22.0), br_sec);
-        let md_box = RectF::new(fc.x + 104.0, fc.y + 58.0, fc.w - 124.0, 30.0);
-        unsafe {
-            rt.FillRoundedRectangle(&md_box.rounded(6.0), br_input);
-            rt.DrawRoundedRectangle(&md_box.rounded(6.0), br_border, 1.0, None);
-        }
-
-        // API Key row
-        self.d2d.draw_text(rt, "API Key", &self.d2d.fmt_body_bold, RectF::new(fc.x + 18.0, fc.y + 104.0, 82.0, 22.0), br_sec);
-        let key_box = RectF::new(fc.x + 104.0, fc.y + 100.0, fc.w - 252.0, 30.0);
-        unsafe {
-            rt.FillRoundedRectangle(&key_box.rounded(6.0), br_input);
-            rt.DrawRoundedRectangle(&key_box.rounded(6.0), br_border, 1.0, None);
-        }
-        let key_badge = if !active_preset.requires_key {
-            "本地免 Key"
-        } else if self.config.has_api_key() {
-            "已加密保存"
-        } else {
-            "未配置"
-        };
-        self.d2d.draw_text(
-            rt,
-            key_badge,
-            &self.d2d.fmt_small,
-            RectF::new(key_box.x + key_box.w + 12.0, fc.y + 106.0, 110.0, 20.0),
-            if self.config.has_api_key() || !active_preset.requires_key { br_green } else { br_muted },
-        );
-
-        // Action buttons: Test Connection / Save / Clear Key
-        let btn_test = RectF::new(fc.x + 104.0, fc.y + 150.0, 128.0, 36.0);
-        let test_hov = btn_test.contains(hx, hy);
-        unsafe {
-            rt.FillRoundedRectangle(&btn_test.rounded(8.0), if test_hov { br_gold } else { br_crimson });
+            rt.FillRoundedRectangle(&btn_test.rounded(17.0), if t_hov { br_crimson_soft } else { br_inset });
+            rt.DrawRoundedRectangle(&btn_test.rounded(17.0), br_border, 1.0, None);
         }
         self.d2d.draw_text_centered(
             rt,
             if matches!(self.ai_test_status, TestStatus::Testing) { "测试中..." } else { "测试连接" },
-            &self.d2d.fmt_body_bold,
+            &self.d2d.fmt_small,
             btn_test,
-            if test_hov { br_card } else { br_text },
+            br_text,
         );
         self.hits.push(HitItem { rect: btn_test, action: Action::TestAi });
 
-        let btn_save = RectF::new(btn_test.x + 140.0, fc.y + 150.0, 128.0, 36.0);
-        let save_hov = btn_save.contains(hx, hy);
-        unsafe {
-            rt.FillRoundedRectangle(&btn_save.rounded(8.0), if save_hov { br_card_hi } else { br_crimson_dark });
-            rt.DrawRoundedRectangle(&btn_save.rounded(8.0), br_border_acc, 1.0, None);
-        }
-        self.d2d.draw_text_centered(rt, "保存并热生效", &self.d2d.fmt_body, btn_save, br_text);
+        let btn_save = RectF::new(MAIN_X + SPLIT_MAIN_W - 118.0, 30.0, 118.0, 34.0);
+        let s_hov = prev_hover == Some(self.hits.len());
+        unsafe { rt.FillRoundedRectangle(&btn_save.rounded(17.0), if s_hov { br_white_hov } else { br_white }); }
+        self.d2d.draw_text_centered(rt, "保存并生效", &self.d2d.fmt_body_bold, btn_save, br_btn_dark);
         self.hits.push(HitItem { rect: btn_save, action: Action::SaveAi });
 
-        let btn_clear = RectF::new(btn_save.x + 140.0, fc.y + 150.0, 96.0, 36.0);
-        let clr_hov = btn_clear.contains(hx, hy);
-        unsafe {
-            rt.FillRoundedRectangle(&btn_clear.rounded(8.0), if clr_hov { br_card_hi } else { br_input });
-            rt.DrawRoundedRectangle(&btn_clear.rounded(8.0), br_border, 1.0, None);
-        }
-        self.d2d.draw_text_centered(rt, "清除 Key", &self.d2d.fmt_small, btn_clear, br_sec);
-        self.hits.push(HitItem { rect: btn_clear, action: Action::ClearApiKey });
+        // Single merged glass card split only by 1px hairlines
+        let card = RectF::new(MAIN_X, 96.0, SPLIT_MAIN_W, WIN_H_DIP - 134.0);
+        self.d2d.draw_glass_card(rt, card, CARD_RADIUS, br_border, br_rim);
 
-        // Live connectivity test result banner
-        let res_r = RectF::new(CONTENT_X, 460.0, CONTENT_W, 42.0);
+        // Input rows (coordinated with native EDIT child positions below)
+        self.d2d.draw_text(rt, "Endpoint 接口地址", &self.d2d.fmt_small, RectF::new(card.x + 28.0, card.y + 30.0, 200.0, 18.0), br_sec);
+        let ep_box = RectF::new(card.x + 28.0, card.y + 54.0, card.w - 56.0, 38.0);
+        unsafe {
+            rt.FillRoundedRectangle(&ep_box.rounded(10.0), br_input);
+            rt.DrawRoundedRectangle(&ep_box.rounded(10.0), br_border, 1.0, None);
+        }
+
+        self.d2d.draw_text(rt, "Model 模型名称", &self.d2d.fmt_small, RectF::new(card.x + 28.0, card.y + 114.0, 200.0, 18.0), br_sec);
+        let md_box = RectF::new(card.x + 28.0, card.y + 138.0, card.w - 56.0, 38.0);
+        unsafe {
+            rt.FillRoundedRectangle(&md_box.rounded(10.0), br_input);
+            rt.DrawRoundedRectangle(&md_box.rounded(10.0), br_border, 1.0, None);
+        }
+
+        self.d2d.draw_text(rt, "API Key（DPAPI 本机加密保存 · 绝不回显明文）", &self.d2d.fmt_small, RectF::new(card.x + 28.0, card.y + 198.0, 360.0, 18.0), br_sec);
+        let key_box = RectF::new(card.x + 28.0, card.y + 222.0, card.w - 156.0, 38.0);
+        unsafe {
+            rt.FillRoundedRectangle(&key_box.rounded(10.0), br_input);
+            rt.DrawRoundedRectangle(&key_box.rounded(10.0), br_border, 1.0, None);
+        }
+        let clr_r = RectF::new(key_box.x + key_box.w + 12.0, card.y + 222.0, 88.0, 38.0);
+        let c_hov = prev_hover == Some(self.hits.len());
+        unsafe {
+            rt.FillRoundedRectangle(&clr_r.rounded(10.0), if c_hov { br_crimson_soft } else { br_inset });
+            rt.DrawRoundedRectangle(&clr_r.rounded(10.0), br_border, 1.0, None);
+        }
+        self.d2d.draw_text_centered(rt, "清除 Key", &self.d2d.fmt_small, clr_r, br_sec);
+        self.hits.push(HitItem { rect: clr_r, action: Action::ClearApiKey });
+
+        let key_state_txt = if !preset.requires_key {
+            "✓ 本地服务无需 Key"
+        } else if self.config.has_api_key() {
+            "✓ 已加密存储，留空保存将保留原 Key"
+        } else {
+            "尚未配置 Key，请直接 Ctrl+V 粘贴后点击测试连接"
+        };
+        self.d2d.draw_text(
+            rt,
+            key_state_txt,
+            &self.d2d.fmt_micro,
+            RectF::new(card.x + 28.0, card.y + 268.0, card.w - 56.0, 16.0),
+            if !preset.requires_key || self.config.has_api_key() { br_success } else { br_muted },
+        );
+
+        // 1px hairline dividing inputs from test result & language pills
+        unsafe {
+            rt.DrawLine(D2D_POINT_2F { x: card.x + 28.0, y: card.y + 306.0 }, D2D_POINT_2F { x: card.x + card.w - 28.0, y: card.y + 306.0 }, br_hairline, 1.0, None);
+        }
+
+        let res_r = RectF::new(card.x + 28.0, card.y + 328.0, card.w - 56.0, 44.0);
         match &self.ai_test_status {
             TestStatus::Ok(msg) => {
                 unsafe {
-                    rt.FillRoundedRectangle(&res_r.rounded(8.0), br_green_bg);
-                    rt.DrawRoundedRectangle(&res_r.rounded(8.0), br_green, 1.0, None);
+                    rt.FillRoundedRectangle(&res_r.rounded(12.0), br_success_bg);
+                    rt.DrawRoundedRectangle(&res_r.rounded(12.0), br_success, 1.0, None);
                 }
-                self.d2d.draw_text(rt, &format!("✓  {msg}"), &self.d2d.fmt_body, RectF::new(res_r.x + 14.0, res_r.y + 11.0, res_r.w - 28.0, 20.0), br_green);
+                self.d2d.draw_text(rt, &format!("✓  {msg}"), &self.d2d.fmt_body, RectF::new(res_r.x + 16.0, res_r.y + 12.0, res_r.w - 32.0, 20.0), br_success);
             }
             TestStatus::Err(msg) => {
                 unsafe {
-                    rt.FillRoundedRectangle(&res_r.rounded(8.0), br_red_bg);
-                    rt.DrawRoundedRectangle(&res_r.rounded(8.0), br_crimson, 1.0, None);
+                    rt.FillRoundedRectangle(&res_r.rounded(12.0), br_danger_bg);
+                    rt.DrawRoundedRectangle(&res_r.rounded(12.0), br_danger, 1.0, None);
                 }
-                self.d2d.draw_text(rt, &format!("✕  {msg}"), &self.d2d.fmt_body, RectF::new(res_r.x + 14.0, res_r.y + 11.0, res_r.w - 28.0, 20.0), br_crimson);
+                self.d2d.draw_text(rt, &format!("✕  {msg}"), &self.d2d.fmt_body, RectF::new(res_r.x + 16.0, res_r.y + 12.0, res_r.w - 32.0, 20.0), br_danger);
             }
             TestStatus::Testing => {
                 unsafe {
-                    rt.FillRoundedRectangle(&res_r.rounded(8.0), br_card);
-                    rt.DrawRoundedRectangle(&res_r.rounded(8.0), br_gold, 1.0, None);
+                    rt.FillRoundedRectangle(&res_r.rounded(12.0), br_inset);
+                    rt.DrawRoundedRectangle(&res_r.rounded(12.0), br_gold, 1.0, None);
                 }
-                self.d2d.draw_text(rt, "正在发送轻量 ping 测试请求...", &self.d2d.fmt_body, RectF::new(res_r.x + 14.0, res_r.y + 11.0, res_r.w - 28.0, 20.0), br_gold);
+                self.d2d.draw_text(rt, "正在通过守护进程发送轻量 ping 探测...", &self.d2d.fmt_body, RectF::new(res_r.x + 16.0, res_r.y + 12.0, res_r.w - 32.0, 20.0), br_gold);
             }
             TestStatus::Idle => {
-                unsafe {
-                    rt.FillRoundedRectangle(&res_r.rounded(8.0), br_card);
-                    rt.DrawRoundedRectangle(&res_r.rounded(8.0), br_border, 1.0, None);
-                }
-                self.d2d.draw_text(rt, "提示：打字时按 Tab 翻译选中词，再按 Tab 直接上屏；Shift+Tab 智能续写", &self.d2d.fmt_small, RectF::new(res_r.x + 14.0, res_r.y + 12.0, res_r.w - 28.0, 20.0), br_muted);
+                unsafe { rt.FillRoundedRectangle(&res_r.rounded(12.0), br_inset); }
+                self.d2d.draw_text(rt, "打字时按 Tab 翻译当前选中词，再按 Tab 上屏 · Shift+Tab 续写", &self.d2d.fmt_small, RectF::new(res_r.x + 16.0, res_r.y + 13.0, res_r.w - 32.0, 20.0), br_muted);
             }
         }
 
-        // Target language quick chips
-        self.d2d.draw_text(rt, "默认翻译目标语种", &self.d2d.fmt_body_bold, RectF::new(CONTENT_X, 522.0, 128.0, 20.0), br_sec);
-        let langs = [("en", "English (en)"), ("ja", "日本語 (ja)"), ("ko", "한국어 (ko)"), ("zh", "中文 (zh)")];
-        for (i, (code, lbl)) in langs.into_iter().enumerate() {
-            let lr = RectF::new(CONTENT_X + 136.0 + i as f32 * 124.0, 518.0, 114.0, 28.0);
+        self.d2d.draw_text(rt, "默认翻译目标语种", &self.d2d.fmt_small, RectF::new(card.x + 28.0, card.y + 402.0, 200.0, 18.0), br_sec);
+        for (i, (code, lbl)) in [("en", "English"), ("ja", "日本語"), ("ko", "한국어"), ("zh", "简体中文")].into_iter().enumerate() {
+            let lr = RectF::new(card.x + 28.0 + i as f32 * 116.0, card.y + 430.0, 106.0, 32.0);
             let sel = self.config.translate_target_lang.eq_ignore_ascii_case(code);
             unsafe {
-                rt.FillRoundedRectangle(&lr.rounded(7.0), if sel { br_crimson_dark } else { br_card });
-                rt.DrawRoundedRectangle(&lr.rounded(7.0), if sel { br_border_acc } else { br_border }, 1.0, None);
+                rt.FillRoundedRectangle(&lr.rounded(16.0), if sel { br_crimson_soft } else { br_inset });
+                rt.DrawRoundedRectangle(&lr.rounded(16.0), if sel { br_crimson_rim } else { br_border }, 1.0, None);
             }
             self.d2d.draw_text_centered(rt, lbl, &self.d2d.fmt_small, lr, if sel { br_gold } else { br_sec });
             self.hits.push(HitItem { rect: lr, action: Action::SelectTargetLang(code) });
         }
+
+        // Fixed Right Pane (268 DIP): 11 Popular AI Presets
+        let rx = WIN_W_DIP - SPLIT_LIST_W;
+        unsafe {
+            rt.FillRectangle(&D2D_RECT_F { left: rx, top: 0.0, right: WIN_W_DIP, bottom: WIN_H_DIP }, br_rail);
+            rt.DrawLine(D2D_POINT_2F { x: rx, y: 0.0 }, D2D_POINT_2F { x: rx, y: WIN_H_DIP }, br_hairline, 1.0, None);
+        }
+        self.d2d.draw_text(rt, "热门 AI 预设（11）", &self.d2d.fmt_heading, RectF::new(rx + 20.0, 24.0, 220.0, 22.0), br_text);
+        self.d2d.draw_text(rt, "一键切换，无需手输接口", &self.d2d.fmt_micro, RectF::new(rx + 20.0, 48.0, 220.0, 16.0), br_muted);
+
+        for (i, p) in AI_PRESETS.iter().enumerate() {
+            let pr = RectF::new(rx + 14.0, 76.0 + i as f32 * 52.0, SPLIT_LIST_W - 28.0, 44.0);
+            let sel = self.config.ai_provider.eq_ignore_ascii_case(p.id);
+            let hov = prev_hover == Some(self.hits.len());
+            unsafe {
+                if sel {
+                    rt.FillRoundedRectangle(&pr.rounded(10.0), br_crimson_soft);
+                    rt.DrawRoundedRectangle(&pr.rounded(10.0), br_crimson_rim, 1.0, None);
+                    rt.FillRoundedRectangle(&RectF::new(pr.x + 2.0, pr.y + 10.0, 3.0, pr.h - 20.0).rounded(1.5), br_crimson);
+                } else if hov {
+                    rt.FillRoundedRectangle(&pr.rounded(10.0), br_inset);
+                }
+            }
+            self.d2d.draw_text(rt, p.short_name, &self.d2d.fmt_body_bold, RectF::new(pr.x + 14.0, pr.y + 6.0, pr.w - 72.0, 18.0), if sel { br_text } else { br_sec });
+            self.d2d.draw_text(rt, if p.id == "custom" { "自定义端点" } else { p.default_model }, &self.d2d.fmt_micro, RectF::new(pr.x + 14.0, pr.y + 24.0, pr.w - 24.0, 14.0), br_muted);
+            if !p.requires_key {
+                let tag = RectF::new(pr.x + pr.w - 52.0, pr.y + 7.0, 42.0, 16.0);
+                unsafe { rt.FillRoundedRectangle(&tag.rounded(8.0), br_success_bg); }
+                self.d2d.draw_text_centered(rt, "免Key", &self.d2d.fmt_micro, tag, br_success);
+            }
+            self.hits.push(HitItem { rect: pr, action: Action::SelectAiPreset(p.id) });
+        }
     }
 
+    // -------------------------------------------------------------------------
+    // Tab 4: Layout 03 · Split View Workbench (Game Shield)
+    // -------------------------------------------------------------------------
     #[allow(clippy::too_many_arguments)]
-    fn paint_game_shield(
+    fn paint_split_game_shield(
         &mut self,
         rt: &ID2D1HwndRenderTarget,
-        br_card: &ID2D1SolidColorBrush,
+        br_rail: &ID2D1SolidColorBrush,
+        _br_inset: &ID2D1SolidColorBrush,
         br_border: &ID2D1SolidColorBrush,
+        br_rim: &ID2D1SolidColorBrush,
+        br_hairline: &ID2D1SolidColorBrush,
         br_crimson: &ID2D1SolidColorBrush,
+        br_crimson_soft: &ID2D1SolidColorBrush,
         br_gold: &ID2D1SolidColorBrush,
-        br_green: &ID2D1SolidColorBrush,
+        br_success: &ID2D1SolidColorBrush,
+        br_success_bg: &ID2D1SolidColorBrush,
+        br_danger: &ID2D1SolidColorBrush,
+        br_danger_bg: &ID2D1SolidColorBrush,
         br_text: &ID2D1SolidColorBrush,
         br_sec: &ID2D1SolidColorBrush,
         br_muted: &ID2D1SolidColorBrush,
         br_sw_off: &ID2D1SolidColorBrush,
     ) {
-        self.d2d.draw_text(rt, "游戏护盾与反作弊安全", &self.d2d.fmt_title, RectF::new(CONTENT_X, 24.0, 360.0, 30.0), br_text);
-        self.d2d.draw_text(rt, "专为 CS2 及主流 DX/Vulkan 游戏优化 · 零注入、零钩子、零内核驱动", &self.d2d.fmt_small, RectF::new(CONTENT_X, 54.0, 560.0, 18.0), br_muted);
+        self.d2d.draw_text(rt, "游戏护盾", &self.d2d.fmt_title, RectF::new(MAIN_X, 24.0, 280.0, 30.0), br_text);
+        self.d2d.draw_text(rt, "零注入 · 零渲染钩子 · 零内核驱动 · 强反作弊自动回退", &self.d2d.fmt_small, RectF::new(MAIN_X, 56.0, 440.0, 18.0), br_muted);
 
-        let top = RectF::new(CONTENT_X, 92.0, CONTENT_W, 82.0);
-        unsafe {
-            rt.FillRoundedRectangle(&top.rounded(12.0), br_card);
-            rt.DrawRoundedRectangle(&top.rounded(12.0), br_border, 1.0, None);
-        }
-        self.d2d.draw_text(rt, "启用游戏护盾（自动透传 WASD / 独占全屏与强反作弊自动回退系统默认输入法）", &self.d2d.fmt_body_bold, RectF::new(top.x + 18.0, top.y + 18.0, top.w - 100.0, 22.0), br_text);
-        self.d2d.draw_text(rt, &format!("当前已内置 {} 款游戏护盾规则，支持 games.toml 自定义覆盖", self.game_profiles), &self.d2d.fmt_small, RectF::new(top.x + 18.0, top.y + 46.0, top.w - 100.0, 18.0), br_muted);
-        let sw = RectF::new(top.x + top.w - 64.0, top.y + 29.0, 44.0, 22.0);
+        let card = RectF::new(MAIN_X, 96.0, SPLIT_MAIN_W, WIN_H_DIP - 134.0);
+        self.d2d.draw_glass_card(rt, card, CARD_RADIUS, br_border, br_rim);
+
+        self.d2d.draw_text(rt, "启用智能游戏护盾", &self.d2d.fmt_heading, RectF::new(card.x + 28.0, card.y + 26.0, 300.0, 22.0), br_text);
+        self.d2d.draw_text(rt, "自动识别前景游戏进程并进入英文透传，防止 WASD 锁死", &self.d2d.fmt_small, RectF::new(card.x + 28.0, card.y + 52.0, card.w - 110.0, 18.0), br_muted);
+        let sw = RectF::new(card.x + card.w - 72.0, card.y + 34.0, 44.0, 22.0);
         draw_toggle(rt, sw, self.config.game_shield, br_crimson, br_sw_off, br_text);
         self.hits.push(HitItem { rect: sw, action: Action::ToggleGameShield });
 
-        let pledge = RectF::new(CONTENT_X, 194.0, CONTENT_W, 188.0);
         unsafe {
-            rt.FillRoundedRectangle(&pledge.rounded(12.0), br_card);
-            rt.DrawRoundedRectangle(&pledge.rounded(12.0), br_border, 1.0, None);
+            rt.DrawLine(D2D_POINT_2F { x: card.x + 28.0, y: card.y + 94.0 }, D2D_POINT_2F { x: card.x + card.w - 28.0, y: card.y + 94.0 }, br_hairline, 1.0, None);
+            rt.DrawLine(D2D_POINT_2F { x: card.x + 28.0, y: card.y + 306.0 }, D2D_POINT_2F { x: card.x + card.w - 28.0, y: card.y + 306.0 }, br_hairline, 1.0, None);
         }
-        self.d2d.draw_text(rt, "反作弊安全红线承诺", &self.d2d.fmt_heading, RectF::new(pledge.x + 18.0, pledge.y + 18.0, 260.0, 22.0), br_gold);
-        let lines = [
-            "✓  严格零 DLL 注入、零 DirectX/Vulkan 渲染钩子、零游戏内存读取",
-            "✓  遇 Valorant / Vanguard、FACEIT、5E、完美平台等强反作弊立即自动退回系统默认输入法",
-            "✓  CS2 / 无边框全屏自动英文透传防止 WASD 锁死，按聊天键打中文、回车/Esc 自动归还控制",
-            "✓  ~ 控制台按键自动锁定英文状态，防止误触中文输入法打断操作",
+
+        self.d2d.draw_text(rt, "反作弊安全红线", &self.d2d.fmt_heading, RectF::new(card.x + 28.0, card.y + 114.0, 240.0, 22.0), br_gold);
+        let pledges = [
+            "✓  严格零 DLL 注入、零 DirectX / Vulkan Hook、零内存读取",
+            "✓  遇 Valorant / Vanguard、FACEIT、5E、完美平台立即回退系统默认输入法",
+            "✓  独占全屏且宿主不支持 UILess 时自动切回系统默认输入法",
+            "✓  300 ms 内 TSF 握手未建立自动安全退回，绝不卡死输入",
         ];
-        for (i, line) in lines.iter().enumerate() {
-            self.d2d.draw_text(rt, line, &self.d2d.fmt_body, RectF::new(pledge.x + 18.0, pledge.y + 52.0 + i as f32 * 30.0, pledge.w - 36.0, 24.0), if i == 0 { br_green } else { br_sec });
+        for (i, line) in pledges.iter().enumerate() {
+            self.d2d.draw_text(rt, line, &self.d2d.fmt_body, RectF::new(card.x + 28.0, card.y + 150.0 + i as f32 * 36.0, card.w - 56.0, 24.0), if i == 0 { br_success } else { br_sec });
+        }
+
+        self.d2d.draw_text(rt, "游戏内快捷交互", &self.d2d.fmt_heading, RectF::new(card.x + 28.0, card.y + 328.0, 240.0, 22.0), br_gold);
+        let tips = [
+            "• 聊天键（Y / U / Enter）唤起中文，发送或 Esc 自动回到英文透传",
+            "• ~ 控制台按键锁定英文输入状态，防止误触中文打断指令",
+            "• 游戏模式下候选框自动关闭模糊与动画定时器，确保 0 帧率影响",
+        ];
+        for (i, line) in tips.iter().enumerate() {
+            self.d2d.draw_text(rt, line, &self.d2d.fmt_small, RectF::new(card.x + 28.0, card.y + 362.0 + i as f32 * 28.0, card.w - 56.0, 20.0), br_muted);
+        }
+
+        // Right fixed 268 DIP game rules list
+        let rx = WIN_W_DIP - SPLIT_LIST_W;
+        unsafe {
+            rt.FillRectangle(&D2D_RECT_F { left: rx, top: 0.0, right: WIN_W_DIP, bottom: WIN_H_DIP }, br_rail);
+            rt.DrawLine(D2D_POINT_2F { x: rx, y: 0.0 }, D2D_POINT_2F { x: rx, y: WIN_H_DIP }, br_hairline, 1.0, None);
+        }
+        self.d2d.draw_text(rt, &format!("内置规则（{}）", self.game_profiles), &self.d2d.fmt_heading, RectF::new(rx + 20.0, 24.0, 220.0, 22.0), br_text);
+        self.d2d.draw_text(rt, "支持 games.toml 自定义覆盖", &self.d2d.fmt_micro, RectF::new(rx + 20.0, 48.0, 220.0, 16.0), br_muted);
+
+        for (i, (exe, title, strict)) in GAME_CATALOG.iter().enumerate() {
+            let gy = 76.0 + i as f32 * 36.0;
+            if gy + 32.0 > WIN_H_DIP - 10.0 {
+                break;
+            }
+            if i > 0 {
+                unsafe { rt.DrawLine(D2D_POINT_2F { x: rx + 20.0, y: gy - 3.0 }, D2D_POINT_2F { x: WIN_W_DIP - 20.0, y: gy - 3.0 }, br_hairline, 1.0, None); }
+            }
+            self.d2d.draw_text(rt, title, &self.d2d.fmt_small, RectF::new(rx + 20.0, gy + 2.0, 140.0, 16.0), br_text);
+            self.d2d.draw_text(rt, exe, &self.d2d.fmt_micro, RectF::new(rx + 20.0, gy + 17.0, 150.0, 14.0), br_muted);
+            let b = RectF::new(WIN_W_DIP - 82.0, gy + 8.0, 62.0, 18.0);
+            unsafe { rt.FillRoundedRectangle(&b.rounded(9.0), if *strict { br_danger_bg } else { br_success_bg }); }
+            self.d2d.draw_text_centered(rt, if *strict { "自动回退" } else { "聊天护盾" }, &self.d2d.fmt_micro, b, if *strict { br_danger } else { br_success });
+        }
+        let _ = br_crimson_soft;
+    }
+}
+
+fn theme_display_name(id: &str) -> &'static str {
+    match id {
+        "aurelia_gold" => "圣殿金曜",
+        "lunar_frost" => "冰魄极夜",
+        _ => "玄曜绯红",
+    }
+}
+
+fn scheme_display_name(s: PinyinScheme) -> &'static str {
+    match s {
+        PinyinScheme::FullPinyin => "全拼",
+        PinyinScheme::Xiaohe => "小鹤双拼",
+        PinyinScheme::Ziranma => "自然码双拼",
+        PinyinScheme::Microsoft => "微软双拼",
+    }
+}
+
+fn smoothness_label(lv: u8) -> &'static str {
+    match lv {
+        1 => "极速跟手",
+        3 => "柔和阻尼",
+        _ => "标准丝滑",
+    }
+}
+
+fn theme_preview_colors(id: &str) -> (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F) {
+    match id {
+        "aurelia_gold" => (c_rgb(0x12, 0x11, 0x0F), c_rgb(0xF0, 0xBD, 0x68), c_rgb(0x36, 0x2A, 0x16), c_rgb(0xF7, 0xD4, 0x8A)),
+        "lunar_frost" => (c_rgb(0x11, 0x15, 0x1E), c_rgb(0x78, 0xB4, 0xFF), c_rgb(0x1C, 0x33, 0x54), c_rgb(0x9C, 0xC8, 0xFF)),
+        _ => (c_rgb(0x11, 0x10, 0x15), c_rgb(0xFF, 0x4D, 0x6A), c_rgb(0x3B, 0x17, 0x22), c_rgb(0xF2, 0xC1, 0x66)),
+    }
+}
+
+fn draw_segmented_bars(
+    rt: &ID2D1HwndRenderTarget,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    total: usize,
+    filled: usize,
+    br_on: &ID2D1SolidColorBrush,
+    br_off: &ID2D1SolidColorBrush,
+) {
+    if total == 0 {
+        return;
+    }
+    let gap = 3.0;
+    let bw = ((w - gap * (total as f32 - 1.0)) / total as f32).max(2.0);
+    for i in 0..total {
+        let rr = RectF::new(x + i as f32 * (bw + gap), y, bw, h).rounded(2.0);
+        unsafe {
+            rt.FillRoundedRectangle(&rr, if i < filled { br_on } else { br_off });
+        }
+    }
+}
+
+fn draw_rail_icon(
+    rt: &ID2D1HwndRenderTarget,
+    d2d: &D2dRes,
+    idx: usize,
+    c: D2D_POINT_2F,
+    br: &ID2D1SolidColorBrush,
+    br_acc: &ID2D1SolidColorBrush,
+) {
+    unsafe {
+        match idx {
+            0 => {
+                // Bento Grid icon
+                rt.DrawRoundedRectangle(&RectF::new(c.x - 8.0, c.y - 7.0, 9.0, 6.0).rounded(1.5), br, 1.4, None);
+                rt.DrawRoundedRectangle(&RectF::new(c.x + 3.0, c.y - 7.0, 5.0, 14.0).rounded(1.5), br_acc, 1.4, None);
+                rt.DrawRoundedRectangle(&RectF::new(c.x - 8.0, c.y + 1.0, 9.0, 6.0).rounded(1.5), br, 1.4, None);
+            }
+            1 => {
+                // Appearance / sliders icon
+                rt.DrawLine(D2D_POINT_2F { x: c.x - 8.0, y: c.y - 4.0 }, D2D_POINT_2F { x: c.x + 8.0, y: c.y - 4.0 }, br, 1.4, None);
+                rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: c.x - 2.0, y: c.y - 4.0 }, radiusX: 2.5, radiusY: 2.5 }, br_acc);
+                rt.DrawLine(D2D_POINT_2F { x: c.x - 8.0, y: c.y + 4.0 }, D2D_POINT_2F { x: c.x + 8.0, y: c.y + 4.0 }, br, 1.4, None);
+                rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: c.x + 3.0, y: c.y + 4.0 }, radiusX: 2.5, radiusY: 2.5 }, br);
+            }
+            2 => {
+                // Lexicon / layers icon
+                rt.DrawRoundedRectangle(&RectF::new(c.x - 7.0, c.y - 7.0, 14.0, 14.0).rounded(2.5), br, 1.4, None);
+                rt.DrawLine(D2D_POINT_2F { x: c.x - 3.5, y: c.y - 2.0 }, D2D_POINT_2F { x: c.x + 3.5, y: c.y - 2.0 }, br_acc, 1.4, None);
+                rt.DrawLine(D2D_POINT_2F { x: c.x - 3.5, y: c.y + 2.5 }, D2D_POINT_2F { x: c.x + 2.5, y: c.y + 2.5 }, br, 1.4, None);
+            }
+            3 => {
+                // AI Spark icon
+                d2d.draw_arc(rt, c, 6.5, -PI * 0.4, PI * 1.45, br_acc, 1.6);
+                rt.FillEllipse(&D2D1_ELLIPSE { point: c, radiusX: 2.0, radiusY: 2.0 }, br);
+            }
+            _ => {
+                // Shield icon
+                rt.DrawRoundedRectangle(&RectF::new(c.x - 6.5, c.y - 7.0, 13.0, 13.0).rounded(4.0), br, 1.4, None);
+                rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: c.x, y: c.y - 0.5 }, radiusX: 2.2, radiusY: 2.2 }, br_acc);
+            }
         }
     }
 }
@@ -1367,14 +1748,24 @@ fn draw_toggle(
         rt.FillRoundedRectangle(&r.rounded(rad), if on { br_on } else { br_off });
         let kx = if on { r.x + r.w - rad } else { r.x + rad };
         rt.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: D2D_POINT_2F { x: kx, y: r.y + rad },
-                radiusX: rad - 3.0,
-                radiusY: rad - 3.0,
-            },
+            &D2D1_ELLIPSE { point: D2D_POINT_2F { x: kx, y: r.y + rad }, radiusX: rad - 3.0, radiusY: rad - 3.0 },
             br_knob,
         );
     }
+}
+
+fn measure_active_dict_mb(data_dir: &Path) -> f64 {
+    let ptr = data_dir.join("active_dict.txt");
+    let target = std::fs::read_to_string(&ptr)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
+        .map(|name| data_dir.join(name))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| data_dir.join("active.ddict"));
+    std::fs::metadata(target)
+        .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+        .unwrap_or(0.0)
 }
 
 fn run_sync_worker(data_dir: &Path, explicit_data_dir: bool, pipe_name: &str) -> Result<String, String> {
@@ -1395,10 +1786,7 @@ fn run_sync_worker(data_dir: &Path, explicit_data_dir: bool, pipe_name: &str) ->
         cmd.push_str(&format!(" --pipe-name \"{}\"", pipe_name.trim()));
     }
     let mut cmd_w: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
-    let si = STARTUPINFOW {
-        cb: size_of::<STARTUPINFOW>() as u32,
-        ..Default::default()
-    };
+    let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
     let mut pi = PROCESS_INFORMATION::default();
     unsafe {
         CreateProcessW(
@@ -1420,8 +1808,12 @@ fn run_sync_worker(data_dir: &Path, explicit_data_dir: bool, pipe_name: &str) ->
     }
 
     match fetch_daemon_stats(pipe_name) {
-        Some(st) => Ok(format!("开源词库同步完成，当前词条总数：{} 条", st.dict_entries)),
-        None => Ok("开源词库同步完成（守护进程未运行，启动后自动加载）".to_owned()),
+        Some(st) => Ok(format!(
+            "同步完成 · 词条 {} · 当前常驻 {:.1} MB",
+            st.dict_entries,
+            st.working_set_kb as f64 / 1024.0
+        )),
+        None => Ok("同步完成（守护进程启动后自动映射最新词库）".to_owned()),
     }
 }
 
@@ -1436,10 +1828,7 @@ fn create_dark_edit(parent: HWND, x: i32, y: i32, w: i32, h: i32, id: isize, pas
             w!("EDIT"),
             w!(""),
             WINDOW_STYLE(style),
-            x,
-            y,
-            w,
-            h,
+            x, y, w, h,
             parent,
             HMENU(id as *mut c_void),
             GetModuleHandleW(None).unwrap_or_default(),
@@ -1448,18 +1837,14 @@ fn create_dark_edit(parent: HWND, x: i32, y: i32, w: i32, h: i32, id: isize, pas
         .unwrap_or_default()
     };
     if !hwnd.0.is_null() {
-        unsafe {
-            let _ = SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-        }
+        unsafe { let _ = SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1)); }
     }
     hwnd
 }
 
 fn set_window_text(hwnd: HWND, text: &str) {
     let wide = HSTRING::from(text);
-    unsafe {
-        let _ = SetWindowTextW(hwnd, &wide);
-    }
+    unsafe { let _ = SetWindowTextW(hwnd, &wide); }
 }
 
 fn get_window_text(hwnd: HWND) -> String {
@@ -1493,18 +1878,8 @@ fn try_apply_dwm_dark_chrome(hwnd: HWND) {
     let dark: i32 = 1;
     let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
     unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const _ as *const c_void,
-            size_of::<i32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const c_void,
-            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        );
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, size_of::<i32>() as u32);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const c_void, size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32);
     }
 }
 
@@ -1523,8 +1898,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
             if !ptr.is_null() {
                 let hdc = HDC(wparam.0 as *mut c_void);
-                let _ = SetTextColor(hdc, COLORREF(0x00F1F0F7));
-                let _ = SetBkColor(hdc, COLORREF(0x00241A1E));
+                let _ = SetTextColor(hdc, COLORREF(EDIT_FG_COLORREF));
+                let _ = SetBkColor(hdc, COLORREF(EDIT_BG_COLORREF));
                 return LRESULT((*ptr).edit_bg_brush.0 as isize);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1532,10 +1907,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_SIZE => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
             if !ptr.is_null() {
-                let w = (lparam.0 & 0xFFFF) as u32;
-                let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
-                (*ptr).win_w_px = w.max(1);
-                (*ptr).win_h_px = h.max(1);
+                (*ptr).win_w_px = ((lparam.0 & 0xFFFF) as u32).max(1);
+                (*ptr).win_h_px = (((lparam.0 >> 16) & 0xFFFF) as u32).max(1);
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -1547,8 +1920,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let scale = (st.d2d.dpi / 96.0).max(0.5);
                 let px = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
-                st.hover_pt = (px, py);
-                let _ = InvalidateRect(hwnd, None, false);
+                // Only repaint when the hovered interactive element actually changes.
+                // Prevents any flicker over child EDIT controls or empty canvas.
+                let new_idx = st.hits.iter().position(|h| h.rect.contains(px, py));
+                if new_idx != st.hover_hit_idx {
+                    st.hover_hit_idx = new_idx;
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
             LRESULT(0)
         }
@@ -1585,7 +1963,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if let Some(res) = st.sync_result_shared.lock().ok().and_then(|mut g| g.take()) {
                     st.status_text = match res {
                         Ok(msg) => msg,
-                        Err(err) => format!("词库同步失败：{err}"),
+                        Err(err) => format!("同步失败：{err}"),
                     };
                     st.refresh_stats();
                     let _ = InvalidateRect(hwnd, None, false);
@@ -1651,13 +2029,11 @@ pub fn run_window(data_dir: PathBuf, explicit_data_dir: bool, pipe_name: String)
         }
     }
 
-    let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    // WS_CLIPCHILDREN strictly isolates native EDIT children from Direct2D repaints (zero flicker).
+    let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     let ex_style = WINDOW_EX_STYLE(0);
     let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     let work = if unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() } {
         info.rcWork
     } else {
@@ -1670,8 +2046,7 @@ pub fn run_window(data_dir: PathBuf, explicit_data_dir: bool, pipe_name: String)
             WINDOW_CLASS,
             WINDOW_TITLE,
             style,
-            0,
-            0,
+            0, 0,
             WIN_W_DIP as i32,
             WIN_H_DIP as i32,
             HWND::default(),
@@ -1692,9 +2067,7 @@ pub fn run_window(data_dir: PathBuf, explicit_data_dir: bool, pipe_name: String)
     let client_w = (WIN_W_DIP * scale).ceil() as i32;
     let client_h = (WIN_H_DIP * scale).ceil() as i32;
     let mut rc = RECT { left: 0, top: 0, right: client_w, bottom: client_h };
-    unsafe {
-        let _ = AdjustWindowRectExForDpi(&mut rc, style, false, ex_style, dpi);
-    }
+    unsafe { let _ = AdjustWindowRectExForDpi(&mut rc, style, false, ex_style, dpi); }
     let outer_w = rc.right - rc.left;
     let outer_h = rc.bottom - rc.top;
     let pos_x = work.left + ((work.right - work.left) - outer_w) / 2;
@@ -1703,7 +2076,7 @@ pub fn run_window(data_dir: PathBuf, explicit_data_dir: bool, pipe_name: String)
     let d2d = D2dRes::new(hwnd)?;
     let edit_font = unsafe {
         CreateFontW(
-            -((13.0 * scale).round() as i32),
+            -((13.5 * scale).round() as i32),
             0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0,
             DEFAULT_CHARSET.0 as u32,
             OUT_DEFAULT_PRECIS.0 as u32,
@@ -1713,19 +2086,20 @@ pub fn run_window(data_dir: PathBuf, explicit_data_dir: bool, pipe_name: String)
             w!("Microsoft YaHei UI"),
         )
     };
-    let edit_bg_brush = unsafe { CreateSolidBrush(COLORREF(0x00241A1E)) };
+    let edit_bg_brush = unsafe { CreateSolidBrush(COLORREF(EDIT_BG_COLORREF)) };
 
     let sc = |v: f32| (v * scale).round() as i32;
-    let fc_x = CONTENT_X;
-    let fc_y = 232.0;
-    let fc_w = CONTENT_W;
-    let edt_endpoint = create_dark_edit(hwnd, sc(fc_x + 110.0), sc(fc_y + 22.0), sc(fc_w - 136.0), sc(20.0), ID_EDT_ENDPOINT, false, edit_font);
-    let edt_model = create_dark_edit(hwnd, sc(fc_x + 110.0), sc(fc_y + 64.0), sc(fc_w - 136.0), sc(20.0), ID_EDT_MODEL, false, edit_font);
-    let edt_api_key = create_dark_edit(hwnd, sc(fc_x + 110.0), sc(fc_y + 106.0), sc(fc_w - 264.0), sc(20.0), ID_EDT_API_KEY, true, edit_font);
+    let card_x = MAIN_X;
+    let card_y = 96.0;
+    let card_w = SPLIT_MAIN_W;
+    let edt_endpoint = create_dark_edit(hwnd, sc(card_x + 40.0), sc(card_y + 62.0), sc(card_w - 80.0), sc(22.0), ID_EDT_ENDPOINT, false, edit_font);
+    let edt_model = create_dark_edit(hwnd, sc(card_x + 40.0), sc(card_y + 146.0), sc(card_w - 80.0), sc(22.0), ID_EDT_MODEL, false, edit_font);
+    let edt_api_key = create_dark_edit(hwnd, sc(card_x + 40.0), sc(card_y + 230.0), sc(card_w - 180.0), sc(22.0), ID_EDT_API_KEY, true, edit_font);
 
     let config = SettingsConfig::load_or_default(&data_dir);
     let stats = fetch_daemon_stats(&pipe_name);
     let game_profiles = GameProfileRegistry::load_with_overrides(&data_dir).len();
+    let snapshot_size_mb = measure_active_dict_mb(&data_dir);
 
     let mut state = Box::new(AppState {
         data_dir,
@@ -1734,10 +2108,11 @@ pub fn run_window(data_dir: PathBuf, explicit_data_dir: bool, pipe_name: String)
         config,
         stats,
         game_profiles,
+        snapshot_size_mb,
         active_tab: 0,
-        hover_pt: (-1.0, -1.0),
+        hover_hit_idx: None,
         hits: Vec::new(),
-        status_text: "就绪 · 玄曜绯金原生控制中心".to_owned(),
+        status_text: "就绪 · 暗黑玻璃原生控制中心（zero WebView2）".to_owned(),
         sync_running: false,
         ai_test_status: TestStatus::Idle,
         ai_test_result_shared: Arc::new(Mutex::new(None)),

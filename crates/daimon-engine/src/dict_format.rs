@@ -12,11 +12,22 @@
 use crate::lexicon::Lexicon;
 use crate::scheme::split_syllables;
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::c_void;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use windows::core::HSTRING;
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, GetFileSizeEx, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::Memory::{
+    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ,
+    MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY,
+};
 
 /// Binary magic header for Daimon `.ddict` snapshots.
 pub const DICT_MAGIC: &[u8; 8] = b"DMNDICT1";
@@ -72,23 +83,26 @@ pub struct DictEntry<'a> {
     pub freq: i32,
 }
 
-/// Zero-copy read-only view over a `.ddict` byte slice (compatible with OS mmap or `Vec<u8>`).
 #[derive(Debug, Clone, Copy)]
-pub struct DictView<'a> {
+struct ValidatedLayout {
     key_count: usize,
     entry_count: usize,
     init_key_count: usize,
     init_posting_count: usize,
-    keys_bytes: &'a [u8],
-    entries_bytes: &'a [u8],
-    init_keys_bytes: &'a [u8],
-    init_postings_bytes: &'a [u8],
-    string_pool: &'a str,
+    keys_offset: usize,
+    keys_end: usize,
+    entries_offset: usize,
+    entries_end: usize,
+    init_keys_offset: usize,
+    init_keys_end: usize,
+    init_postings_offset: usize,
+    init_postings_end: usize,
+    string_pool_offset: usize,
+    total_len: usize,
 }
 
-impl<'a> DictView<'a> {
-    /// Parses and validates a `.ddict` byte slice without copying entry strings.
-    pub fn parse(bytes: &'a [u8]) -> Result<Self, DictFormatError> {
+impl ValidatedLayout {
+    fn parse(bytes: &[u8]) -> Result<Self, DictFormatError> {
         if bytes.len() < HEADER_SIZE {
             return Err(DictFormatError::Truncated);
         }
@@ -156,20 +170,66 @@ impl<'a> DictView<'a> {
             return Err(DictFormatError::InvalidTableBounds);
         }
 
-        let string_pool =
-            std::str::from_utf8(&bytes[string_pool_offset..]).map_err(|_| DictFormatError::InvalidUtf8)?;
+        let _ = std::str::from_utf8(&bytes[string_pool_offset..])
+            .map_err(|_| DictFormatError::InvalidUtf8)?;
 
         Ok(Self {
             key_count,
             entry_count,
             init_key_count,
             init_posting_count,
-            keys_bytes: &bytes[keys_offset..keys_end],
-            entries_bytes: &bytes[entries_offset..entries_end],
-            init_keys_bytes: &bytes[init_keys_offset..init_keys_end],
-            init_postings_bytes: &bytes[init_postings_offset..init_postings_end],
-            string_pool,
+            keys_offset,
+            keys_end,
+            entries_offset,
+            entries_end,
+            init_keys_offset,
+            init_keys_end,
+            init_postings_offset,
+            init_postings_end,
+            string_pool_offset,
+            total_len: bytes.len(),
         })
+    }
+}
+
+/// Zero-copy read-only view over a `.ddict` byte slice (backed by OS mmap or `Vec<u8>`).
+#[derive(Debug, Clone, Copy)]
+pub struct DictView<'a> {
+    key_count: usize,
+    entry_count: usize,
+    init_key_count: usize,
+    init_posting_count: usize,
+    keys_bytes: &'a [u8],
+    entries_bytes: &'a [u8],
+    init_keys_bytes: &'a [u8],
+    init_postings_bytes: &'a [u8],
+    string_pool: &'a str,
+}
+
+impl<'a> DictView<'a> {
+    /// Parses and validates a `.ddict` byte slice without copying entry strings.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, DictFormatError> {
+        let layout = ValidatedLayout::parse(bytes)?;
+        Ok(Self::from_validated_parts(bytes, layout))
+    }
+
+    /// O(1) view constructor for bytes already validated once at snapshot load time.
+    #[inline]
+    fn from_validated_parts(bytes: &'a [u8], layout: ValidatedLayout) -> Self {
+        // Safety: `layout` verified section bounds and valid UTF-8 for `string_pool_offset..total_len`.
+        let string_pool =
+            unsafe { std::str::from_utf8_unchecked(&bytes[layout.string_pool_offset..layout.total_len]) };
+        Self {
+            key_count: layout.key_count,
+            entry_count: layout.entry_count,
+            init_key_count: layout.init_key_count,
+            init_posting_count: layout.init_posting_count,
+            keys_bytes: &bytes[layout.keys_offset..layout.keys_end],
+            entries_bytes: &bytes[layout.entries_offset..layout.entries_end],
+            init_keys_bytes: &bytes[layout.init_keys_offset..layout.init_keys_end],
+            init_postings_bytes: &bytes[layout.init_postings_offset..layout.init_postings_end],
+            string_pool,
+        }
     }
 
     pub fn key_count(&self) -> usize {
@@ -205,6 +265,54 @@ impl<'a> DictView<'a> {
         }
         let idx = self.lower_bound_init_key(prefix);
         idx < self.init_key_count && self.init_key_str_at(idx).starts_with(prefix)
+    }
+
+    /// Zero-allocation exact lookup visiting up to `max_items` highest-frequency entries.
+    pub fn visit_exact(&self, key: &str, max_items: usize, mut f: impl FnMut(DictEntry<'a>)) {
+        if max_items == 0 {
+            return;
+        }
+        let Some(idx) = self.find_key_index(key) else {
+            return;
+        };
+        let (_, first, count) = self.key_record_at(idx);
+        let limit = count.min(max_items);
+        for i in 0..limit {
+            if let Some(entry) = self.entry_at(first + i) {
+                f(entry);
+            }
+        }
+    }
+
+    /// Zero-allocation initials lookup with early stop (`f` returns `false` to stop)
+    /// and a hard scan cap (`max_scan`) so single-letter buckets never stall decoding.
+    pub fn visit_initials(
+        &self,
+        initials: &str,
+        max_scan: usize,
+        mut f: impl FnMut(DictEntry<'a>) -> bool,
+    ) {
+        if max_scan == 0 {
+            return;
+        }
+        let Some(idx) = self.find_init_key_index(initials) else {
+            return;
+        };
+        let (_, first, count) = self.init_key_record_at(idx);
+        let limit = count.min(max_scan);
+        for i in 0..limit {
+            let posting_idx = first + i;
+            if posting_idx >= self.init_posting_count {
+                break;
+            }
+            let entry_idx =
+                read_u32(self.init_postings_bytes, posting_idx * INIT_POSTING_SIZE) as usize;
+            if let Some(entry) = self.entry_at(entry_idx) {
+                if !f(entry) {
+                    break;
+                }
+            }
+        }
     }
 
     /// Binary-search exact lookup by compact pinyin key (e.g. `"nihao"`).
@@ -402,23 +510,157 @@ impl<'a> DictView<'a> {
     }
 }
 
-/// Owned `.ddict` binary snapshot backed by an in-memory byte buffer.
-#[derive(Debug, Clone)]
+struct MmapBacking {
+    ptr: *const u8,
+    len: usize,
+    mapping: HANDLE,
+    file: HANDLE,
+}
+
+// Safety: read-only file mapping with immutable backing memory.
+unsafe impl Send for MmapBacking {}
+unsafe impl Sync for MmapBacking {}
+
+impl MmapBacking {
+    fn open(path: &Path) -> Result<Self, DictFormatError> {
+        let wide = HSTRING::from(path.as_os_str());
+        let file = unsafe {
+            CreateFileW(
+                &wide,
+                GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            .map_err(|e| DictFormatError::Io(e.to_string()))?
+        };
+        if file == INVALID_HANDLE_VALUE || file.is_invalid() {
+            return Err(DictFormatError::Io("CreateFileW returned invalid handle".to_owned()));
+        }
+
+        let mut size_i64 = 0i64;
+        if let Err(e) = unsafe { GetFileSizeEx(file, &mut size_i64) } {
+            unsafe {
+                let _ = CloseHandle(file);
+            }
+            return Err(DictFormatError::Io(e.to_string()));
+        }
+        if size_i64 < HEADER_SIZE as i64 {
+            unsafe {
+                let _ = CloseHandle(file);
+            }
+            return Err(DictFormatError::Truncated);
+        }
+        let len = usize::try_from(size_i64).map_err(|_| DictFormatError::InvalidTableBounds)?;
+
+        let mapping = match unsafe { CreateFileMappingW(file, None, PAGE_READONLY, 0, 0, None) } {
+            Ok(h) if !h.is_invalid() && !h.0.is_null() => h,
+            Ok(_) => {
+                unsafe {
+                    let _ = CloseHandle(file);
+                }
+                return Err(DictFormatError::Io("CreateFileMappingW returned null".to_owned()));
+            }
+            Err(e) => {
+                unsafe {
+                    let _ = CloseHandle(file);
+                }
+                return Err(DictFormatError::Io(e.to_string()));
+            }
+        };
+
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len) };
+        if view.Value.is_null() {
+            unsafe {
+                let _ = CloseHandle(mapping);
+                let _ = CloseHandle(file);
+            }
+            return Err(DictFormatError::Io("MapViewOfFile returned null".to_owned()));
+        }
+
+        Ok(Self {
+            ptr: view.Value as *const u8,
+            len,
+            mapping,
+            file,
+        })
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for MmapBacking {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.ptr.is_null() {
+                let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.ptr as *mut c_void,
+                });
+            }
+            if !self.mapping.is_invalid() && !self.mapping.0.is_null() {
+                let _ = CloseHandle(self.mapping);
+            }
+            if !self.file.is_invalid() && !self.file.0.is_null() {
+                let _ = CloseHandle(self.file);
+            }
+        }
+    }
+}
+
+impl fmt::Debug for MmapBacking {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MmapBacking").field("len", &self.len).finish()
+    }
+}
+
+#[derive(Debug)]
+enum DictBacking {
+    Owned(Vec<u8>),
+    Mapped(MmapBacking),
+}
+
+impl DictBacking {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Mapped(m) => m.as_bytes(),
+        }
+    }
+}
+
+/// Owned `.ddict` binary snapshot backed by either an in-memory buffer or a
+/// read-only OS memory-mapped file (`CreateFileMappingW` / `MapViewOfFile`).
+#[derive(Debug)]
 pub struct CompiledDict {
-    bytes: Vec<u8>,
+    backing: DictBacking,
+    layout: ValidatedLayout,
 }
 
 impl CompiledDict {
     /// Wraps and validates an existing `.ddict` byte vector.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, DictFormatError> {
-        let _ = DictView::parse(&bytes)?;
-        Ok(Self { bytes })
+        let layout = ValidatedLayout::parse(&bytes)?;
+        Ok(Self {
+            backing: DictBacking::Owned(bytes),
+            layout,
+        })
     }
 
-    /// Loads and validates a `.ddict` snapshot from disk.
+    /// Opens and validates a `.ddict` snapshot on disk via read-only OS memory mapping.
+    /// Zero heap copy: cold dictionary pages remain managed by the Windows file cache.
     pub fn from_file(path: &Path) -> Result<Self, DictFormatError> {
-        let bytes = fs::read(path).map_err(|e| DictFormatError::Io(e.to_string()))?;
-        Self::from_bytes(bytes)
+        let mmap = MmapBacking::open(path)?;
+        let layout = ValidatedLayout::parse(mmap.as_bytes())?;
+        Ok(Self {
+            backing: DictBacking::Mapped(mmap),
+            layout,
+        })
     }
 
     /// Compiles the built-in `Lexicon::starter()` directly into a `.ddict` snapshot.
@@ -434,7 +676,11 @@ impl CompiledDict {
                 .iter_entries()
                 .map(|(pinyin, word, score)| (word, pinyin, score)),
         );
-        Self { bytes }
+        let layout = ValidatedLayout::parse(&bytes).expect("starter lexicon must compile validly");
+        Self {
+            backing: DictBacking::Owned(bytes),
+            layout,
+        }
     }
 
     /// Compiles Rime `.dict.yaml` or plain tab-separated `word\tpinyin\tfreq` text
@@ -654,14 +900,16 @@ impl CompiledDict {
         Ok(())
     }
 
-    /// Returns a zero-copy `DictView` over the owned byte buffer.
+    /// Returns an O(1) zero-copy `DictView` over the validated snapshot buffer.
+    #[inline]
     pub fn view(&self) -> DictView<'_> {
-        DictView::parse(&self.bytes).expect("CompiledDict bytes were validated at construction")
+        DictView::from_validated_parts(self.backing.as_bytes(), self.layout)
     }
 
     /// Returns the raw `.ddict` snapshot bytes.
+    #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+        self.backing.as_bytes()
     }
 }
 
@@ -841,5 +1089,38 @@ version: \"1.0\"
             DictView::parse(&bytes2),
             Err(DictFormatError::ChecksumMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn visit_initials_early_stops_and_mmap_reads_cleanly() {
+        let rime = "\
+---\n\
+name: mmap_test\n\
+...\n\
+你好\tni hao\t1000\n\
+拟好\tni hao\t900\n\
+你豪\tni hao\t800\n\
+泥号\tni hao\t700\n";
+        let bytes = CompiledDict::compile_rime_text(rime).expect("compile");
+        let path = temp_path("mmap_early.ddict");
+        CompiledDict::write_atomic(&path, &bytes).expect("write");
+
+        let mapped = CompiledDict::from_file(&path).expect("mmap open");
+        let view = mapped.view();
+
+        let mut exact_seen = Vec::new();
+        view.visit_exact("nihao", 2, |e| exact_seen.push(e.word));
+        assert_eq!(exact_seen, vec!["你好", "拟好"]);
+
+        let mut init_seen = Vec::new();
+        view.visit_initials("nh", 10, |e| {
+            init_seen.push(e.word);
+            init_seen.len() < 2
+        });
+        assert_eq!(init_seen.len(), 2);
+
+        // Drop mapping before deleting on Windows.
+        drop(mapped);
+        let _ = fs::remove_file(&path);
     }
 }

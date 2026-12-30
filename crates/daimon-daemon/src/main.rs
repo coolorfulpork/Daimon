@@ -148,12 +148,31 @@ fn main() {
         data_dir.clone(),
     ));
     let mut custom_snapshot_loaded = false;
-    let active_dict_path = data_dir.join("active.ddict");
+    let pointer_path = data_dir.join("active_dict.txt");
+    let active_dict_path = std::fs::read_to_string(&pointer_path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
+        .map(|name| data_dir.join(name))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| data_dir.join("active.ddict"));
     if active_dict_path.is_file() {
         let t0 = Instant::now();
         match engine.load_dict_file(&active_dict_path) {
             Ok(()) => {
                 custom_snapshot_loaded = true;
+                unsafe {
+                    use windows::Win32::System::Memory::{
+                        SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS,
+                    };
+                    use windows::Win32::System::Threading::GetCurrentProcess;
+                    let _ = SetProcessWorkingSetSizeEx(
+                        GetCurrentProcess(),
+                        usize::MAX,
+                        usize::MAX,
+                        SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+                    );
+                }
                 log_diag("dict.load_active", Some(t0.elapsed().as_micros()), Some(0));
             }
             Err(_) => {

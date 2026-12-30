@@ -1,5 +1,9 @@
 use crate::guids::IPC_PROTOCOL_VERSION;
 
+/// Legacy v1 wire protocol version accepted for seamless in-place upgrades
+/// when host apps still hold an older loaded TSF DLL.
+pub const IPC_PROTOCOL_VERSION_V1: u16 = 1;
+
 /// Maximum allowed IPC frame payload size (64 KiB) to guard against malformed reads.
 pub const MAX_FRAME_LEN: usize = 65_536;
 
@@ -316,6 +320,12 @@ impl IpcRequest {
 
 impl IpcResponse {
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_for_version(IPC_PROTOCOL_VERSION)
+    }
+
+    /// Encodes a response using the negotiated client protocol version.
+    /// For legacy `v1` TSF DLL clients, `caret_pos` is omitted from `CompositionState`.
+    pub fn encode_for_version(&self, protocol_version: u16) -> Vec<u8> {
         let mut buf = Vec::with_capacity(64);
         match self {
             Self::Ack(ack) => {
@@ -345,7 +355,9 @@ impl IpcResponse {
                     Some(comp) => {
                         buf.push(1);
                         write_str(&mut buf, &comp.preedit);
-                        buf.extend_from_slice(&comp.caret_pos.to_le_bytes());
+                        if protocol_version >= 3 {
+                            buf.extend_from_slice(&comp.caret_pos.to_le_bytes());
+                        }
                         buf.extend_from_slice(&comp.selected.to_le_bytes());
                         buf.extend_from_slice(&comp.page_index.to_le_bytes());
                         buf.extend_from_slice(&comp.total_candidates.to_le_bytes());
@@ -460,6 +472,10 @@ impl IpcResponse {
 
     pub fn encode_framed(&self) -> Result<Vec<u8>, DecodeError> {
         encode_frame(&self.encode())
+    }
+
+    pub fn encode_framed_for_version(&self, protocol_version: u16) -> Result<Vec<u8>, DecodeError> {
+        encode_frame(&self.encode_for_version(protocol_version))
     }
 }
 
@@ -732,6 +748,28 @@ mod tests {
             message: "ok".to_owned(),
         };
         assert_eq!(IpcResponse::decode(&ai_res.encode()).unwrap(), ai_res);
+
+        // Legacy v1 wire format omits the 2-byte `caret_pos` field in CompositionState.
+        let state_msg = IpcResponse::StateUpdate {
+            consume: true,
+            commit_text: None,
+            composition: Some(CompositionState {
+                preedit: "nihao".to_owned(),
+                caret_pos: 5,
+                candidates: vec![CandidateItem {
+                    text: "你好".to_owned(),
+                    comment: None,
+                }],
+                selected: 0,
+                page_index: 0,
+                total_candidates: 1,
+            }),
+            mode: InputMode::Chinese,
+        };
+        assert_eq!(
+            state_msg.encode_for_version(IPC_PROTOCOL_VERSION_V1).len() + 2,
+            state_msg.encode_for_version(IPC_PROTOCOL_VERSION).len()
+        );
     }
 
     #[test]

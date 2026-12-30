@@ -62,7 +62,7 @@ enabled = true\n\
 name = \"rime_ice_ext\"\n\
 url = \"https://cdn.jsdelivr.net/gh/iDvel/rime-ice@main/cn_dicts/ext.dict.yaml\"\n\
 fallback_url = \"https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/ext.dict.yaml\"\n\
-enabled = true\n";
+enabled = false\n";
 
 /// Ensures `<data_dir>/sync_sources.toml` contains the open-source preset URLs
 /// when the file is missing or has zero enabled sources.

@@ -462,7 +462,11 @@ version: \"1.0\"\n\
         assert_eq!(res.compile.external_entries, 2);
         assert_eq!(res.notify, NotifyOutcome::DaemonUnavailable);
 
-        let snapshot_path = dir.join("active.ddict");
+        let pointer = std::fs::read_to_string(dir.join("active_dict.txt"))
+            .expect("active_dict.txt should exist")
+            .trim()
+            .to_owned();
+        let snapshot_path = dir.join(pointer);
         assert!(snapshot_path.exists());
         assert!(dir.join("habits.dat").exists());
 

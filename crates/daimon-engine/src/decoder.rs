@@ -1012,12 +1012,11 @@ fn emit_matching_words(
 
     if all_full {
         let compact: String = chain.iter().map(|t| t.syllable).collect();
-        let entries = dict.lookup_exact(&compact);
-        for e in entries.into_iter().take(MAX_ENTRIES_PER_EDGE) {
+        dict.visit_exact(&compact, MAX_ENTRIES_PER_EDGE, |e| {
             if syllables_match_chain(e.syllables, chain) {
                 score_and_insert(e.word, e.syllables, e.freq);
             }
-        }
+        });
         if let Some(h) = habits {
             for lw in h.lookup_learned_exact(&compact) {
                 if syllables_match_chain(&lw.syllables, chain) {
@@ -1026,17 +1025,17 @@ fn emit_matching_words(
             }
         }
     } else {
-        let entries = dict.lookup_initials(initials);
         let mut matched = 0usize;
-        for e in entries {
+        dict.visit_initials(initials, 256, |e| {
             if syllables_match_chain(e.syllables, chain) {
                 score_and_insert(e.word, e.syllables, e.freq);
                 matched += 1;
                 if matched >= MAX_ENTRIES_PER_EDGE {
-                    break;
+                    return false;
                 }
             }
-        }
+            true
+        });
         if let Some(h) = habits {
             for lw in h.lookup_learned_initials(initials) {
                 if syllables_match_chain(&lw.syllables, chain) {
