@@ -1,0 +1,30 @@
+[workspace]
+members = [
+    "crates/daimon-ipc",
+    "crates/daimon-tsf",
+    "crates/daimon-engine",
+    "crates/daimon-daemon",
+    "crates/daimon-sync",
+    "crates/daimon-settings",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Daimon Contributors"]
+repository = "https://github.com/daimon-ime/daimon"
+
+[workspace.dependencies]
+daimon-ipc = { path = "crates/daimon-ipc" }
+daimon-engine = { path = "crates/daimon-engine" }
+windows = "0.58"
+windows-core = "0.58"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

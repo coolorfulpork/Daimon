@@ -1,0 +1,20 @@
+# Build artifacts
+/target
+/dist
+*.pdb
+*.lib
+*.exp
+*.ilk
+
+# Logs and temporary files
+*.log
+*.tmp
+
+# Editor / IDE directories
+.vs/
+.vscode/
+.idea/
+
+# Runtime local data and dynamically fetched dictionaries
+data/
+dicts/

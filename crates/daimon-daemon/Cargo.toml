@@ -1,0 +1,11 @@
+[package]
+name = "daimon-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+daimon-ipc = { workspace = true }
+daimon-engine = { workspace = true }
