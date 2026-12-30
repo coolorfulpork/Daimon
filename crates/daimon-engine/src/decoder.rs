@@ -29,13 +29,13 @@ const WORD_BOUNDARY_COST: i32 = 350;
 const PENALTY_DIGRAPH_ABBREV: i32 = -30;
 const PENALTY_SINGLE_ABBREV: i32 = -50;
 const PENALTY_FUZZY: i32 = -45;
-const PENALTY_MISSING_G_INVALID_STEM: i32 = -60;
-const PENALTY_MISSING_G_VALID_STEM: i32 = -110;
-const PENALTY_TRANSPOSE: i32 = -130;
-const PENALTY_TRANSPOSE_MISSING_G: i32 = -160;
-const PENALTY_QWERTY: i32 = -300;
-const PENALTY_DUPLICATE_COLLAPSE: i32 = -50;
-const PENALTY_CROSS_BOUNDARY_SWAP: i32 = -140;
+const PENALTY_MISSING_G_INVALID_STEM: i32 = -120;
+const PENALTY_MISSING_G_VALID_STEM: i32 = -260;
+const PENALTY_TRANSPOSE: i32 = -550;
+const PENALTY_TRANSPOSE_MISSING_G: i32 = -600;
+const PENALTY_QWERTY: i32 = -750;
+const PENALTY_DUPLICATE_COLLAPSE: i32 = -450;
+const PENALTY_CROSS_BOUNDARY_SWAP: i32 = -550;
 
 /// Configurable fuzzy-pinyin and missing-`g` options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -114,6 +114,8 @@ pub struct DecodedCandidate {
     pub compact_key: String,
     pub score: i32,
     pub comment: Option<String>,
+    pub has_abbrev: bool,
+    pub is_typo: bool,
 }
 
 /// Output of `LatticeDecoder::decode`, including ranked candidates and segmented preedit.
@@ -130,6 +132,7 @@ struct SyllableToken {
     syllable: &'static str,
     is_abbrev: bool,
     penalty: i32,
+    is_typo: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -140,6 +143,8 @@ struct WordEdge {
     compact_key: String,
     raw_spans: Vec<(usize, usize)>,
     edge_score: i32,
+    has_abbrev: bool,
+    is_typo: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +155,13 @@ struct BeamState {
     compact_key: String,
     raw_spans: Vec<(usize, usize)>,
     last_word: String,
+    has_abbrev: bool,
+    is_typo: bool,
+}
+
+#[inline]
+fn candidate_tier(has_abbrev: bool, is_typo: bool) -> u8 {
+    u8::from(has_abbrev || is_typo)
 }
 
 /// Stateless lattice decoder operating over a zero-copy `DictView` and optional `HabitStore`.
@@ -185,6 +197,7 @@ impl LatticeDecoder {
 
         let mut merged: HashMap<(String, usize), DecodedCandidate> = HashMap::new();
         let mut best_full_score = i32::MIN;
+        let mut has_exact_full = false;
         let mut best_preedit = if is_english_like {
             raw_trimmed.to_owned()
         } else {
@@ -218,6 +231,7 @@ impl LatticeDecoder {
             if let Some(top) = primary.candidates.first() {
                 if top.matched_len == input.len() {
                     best_full_score = top.score;
+                    has_exact_full = !top.has_abbrev && !top.is_typo;
                     if !is_english_like {
                         best_preedit = primary.formatted_preedit;
                     }
@@ -246,7 +260,7 @@ impl LatticeDecoder {
                         &effective_config,
                     );
                     if let Some(top) = res.candidates.first() {
-                        if top.matched_len == input.len() && top.score > best_full_score {
+                        if !has_exact_full && top.matched_len == input.len() && top.score > best_full_score {
                             best_full_score = top.score;
                             best_preedit = res.formatted_preedit;
                         }
@@ -295,8 +309,11 @@ impl LatticeDecoder {
         candidates.sort_by(|a, b| {
             let a_full = a.matched_len == input.len();
             let b_full = b.matched_len == input.len();
+            let a_tier = candidate_tier(a.has_abbrev, a.is_typo);
+            let b_tier = candidate_tier(b.has_abbrev, b.is_typo);
             b_full
                 .cmp(&a_full)
+                .then_with(|| a_tier.cmp(&b_tier))
                 .then_with(|| b.score.cmp(&a.score))
                 .then_with(|| b.matched_len.cmp(&a.matched_len))
                 .then_with(|| a.text.cmp(&b.text))
@@ -318,6 +335,8 @@ impl LatticeDecoder {
                     compact_key: input.clone(),
                     score: 10_000,
                     comment: Some("EN".to_owned()),
+                    has_abbrev: false,
+                    is_typo: false,
                 });
             }
 
@@ -352,6 +371,8 @@ impl LatticeDecoder {
                         compact_key: input.clone(),
                         score: base + habit_boost,
                         comment: Some("EN".to_owned()),
+                        has_abbrev: false,
+                        is_typo: false,
                     });
                 }
             }
@@ -370,6 +391,8 @@ impl LatticeDecoder {
                         compact_key: input.clone(),
                         score: 3_000 + habit_boost,
                         comment: Some("EN".to_owned()),
+                        has_abbrev: false,
+                        is_typo: false,
                     });
                 }
             }
@@ -421,6 +444,8 @@ impl LatticeDecoder {
                         compact_key: input.clone(),
                         score: -950,
                         comment: None,
+                        has_abbrev: false,
+                        is_typo: false,
                     };
                     let insert_at = candidates.len().min(5);
                     candidates.insert(insert_at, raw_cand);
@@ -463,6 +488,8 @@ fn run_single_lattice(
         compact_key: String::new(),
         raw_spans: Vec::new(),
         last_word: prev_word.unwrap_or("").to_owned(),
+        has_abbrev: false,
+        is_typo: global_penalty != 0,
     });
 
     for pos in 0..n {
@@ -495,6 +522,8 @@ fn run_single_lattice(
                     compact_key: next_compact,
                     raw_spans: next_spans,
                     last_word: edge.word.clone(),
+                    has_abbrev: state.has_abbrev || edge.has_abbrev,
+                    is_typo: state.is_typo || edge.is_typo,
                 });
             }
         }
@@ -529,6 +558,8 @@ fn run_single_lattice(
             compact_key: st.compact_key.clone(),
             score: st.score,
             comment: None,
+            has_abbrev: st.has_abbrev,
+            is_typo: st.is_typo,
         });
     }
 
@@ -552,6 +583,8 @@ fn run_single_lattice(
                 compact_key: edge.compact_key.clone(),
                 score: edge.edge_score,
                 comment: None,
+                has_abbrev: edge.has_abbrev,
+                is_typo: edge.is_typo,
             });
         }
 
@@ -572,6 +605,8 @@ fn run_single_lattice(
                     compact_key: compact,
                     score: (entry.freq / 2) + habit_boost - 300,
                     comment: None,
+                    has_abbrev: false,
+                    is_typo: false,
                 });
             }
         }
@@ -604,6 +639,7 @@ fn build_syllable_lattice(input: &str, config: &DecoderConfig) -> Vec<Vec<Syllab
                             syllable: syl,
                             is_abbrev: false,
                             penalty: 0,
+                            is_typo: false,
                         },
                     );
                     for fuzzy_syl in expand_fuzzy_syllable(syl, config.fuzzy) {
@@ -615,6 +651,7 @@ fn build_syllable_lattice(input: &str, config: &DecoderConfig) -> Vec<Vec<Syllab
                                 syllable: fuzzy_syl,
                                 is_abbrev: false,
                                 penalty: PENALTY_FUZZY,
+                                is_typo: false,
                             },
                         );
                     }
@@ -631,6 +668,7 @@ fn build_syllable_lattice(input: &str, config: &DecoderConfig) -> Vec<Vec<Syllab
                             syllable: init,
                             is_abbrev: true,
                             penalty: PENALTY_SINGLE_ABBREV,
+                            is_typo: false,
                         },
                     );
                 }
@@ -657,6 +695,7 @@ fn build_syllable_lattice(input: &str, config: &DecoderConfig) -> Vec<Vec<Syllab
                         syllable: valid,
                         is_abbrev: false,
                         penalty: 0,
+                        is_typo: false,
                     },
                 );
 
@@ -670,6 +709,7 @@ fn build_syllable_lattice(input: &str, config: &DecoderConfig) -> Vec<Vec<Syllab
                             syllable: fuzzy_syl,
                             is_abbrev: false,
                             penalty: PENALTY_FUZZY,
+                            is_typo: false,
                         },
                     );
                 }
@@ -688,6 +728,7 @@ fn build_syllable_lattice(input: &str, config: &DecoderConfig) -> Vec<Vec<Syllab
                                 syllable: g_syl,
                                 is_abbrev: false,
                                 penalty: PENALTY_MISSING_G_VALID_STEM,
+                                is_typo: false,
                             },
                         );
                     }
@@ -706,6 +747,7 @@ fn build_syllable_lattice(input: &str, config: &DecoderConfig) -> Vec<Vec<Syllab
                             syllable: g_syl,
                             is_abbrev: false,
                             penalty: PENALTY_MISSING_G_INVALID_STEM,
+                            is_typo: false,
                         },
                     );
                 }
@@ -722,6 +764,7 @@ fn build_syllable_lattice(input: &str, config: &DecoderConfig) -> Vec<Vec<Syllab
                     syllable: init_1,
                     is_abbrev: true,
                     penalty: PENALTY_SINGLE_ABBREV,
+                    is_typo: false,
                 },
             );
             if config.fuzzy.l_n {
@@ -734,6 +777,7 @@ fn build_syllable_lattice(input: &str, config: &DecoderConfig) -> Vec<Vec<Syllab
                             syllable: "n",
                             is_abbrev: true,
                             penalty: PENALTY_SINGLE_ABBREV + PENALTY_FUZZY,
+                            is_typo: false,
                         },
                     );
                 } else if init_1 == "n" {
@@ -745,6 +789,7 @@ fn build_syllable_lattice(input: &str, config: &DecoderConfig) -> Vec<Vec<Syllab
                             syllable: "l",
                             is_abbrev: true,
                             penalty: PENALTY_SINGLE_ABBREV + PENALTY_FUZZY,
+                            is_typo: false,
                         },
                     );
                 }
@@ -760,6 +805,7 @@ fn build_syllable_lattice(input: &str, config: &DecoderConfig) -> Vec<Vec<Syllab
                         syllable: init_2,
                         is_abbrev: true,
                         penalty: PENALTY_DIGRAPH_ABBREV,
+                        is_typo: false,
                     },
                 );
                 // Fuzzy digraph <-> flat initial (`zh` -> `z`, `ch` -> `c`, `sh` -> `s`).
@@ -780,6 +826,7 @@ fn build_syllable_lattice(input: &str, config: &DecoderConfig) -> Vec<Vec<Syllab
                             syllable: flat,
                             is_abbrev: true,
                             penalty: PENALTY_DIGRAPH_ABBREV + PENALTY_FUZZY,
+                            is_typo: false,
                         },
                     );
                 }
@@ -809,6 +856,7 @@ fn build_syllable_lattice(input: &str, config: &DecoderConfig) -> Vec<Vec<Syllab
                                     syllable: valid,
                                     is_abbrev: false,
                                     penalty: PENALTY_TRANSPOSE,
+                                    is_typo: true,
                                 },
                             );
                         } else if config.fuzzy.missing_trailing_g && swapped.ends_with('n') {
@@ -824,6 +872,7 @@ fn build_syllable_lattice(input: &str, config: &DecoderConfig) -> Vec<Vec<Syllab
                                         syllable: g_syl,
                                         is_abbrev: false,
                                         penalty: PENALTY_TRANSPOSE_MISSING_G,
+                                        is_typo: true,
                                     },
                                 );
                             }
@@ -847,6 +896,7 @@ fn build_syllable_lattice(input: &str, config: &DecoderConfig) -> Vec<Vec<Syllab
                                         syllable: valid,
                                         is_abbrev: false,
                                         penalty: PENALTY_QWERTY,
+                                        is_typo: true,
                                     },
                                 );
                             }
@@ -972,6 +1022,8 @@ fn emit_matching_words(
 ) {
     let k = chain.len();
     let all_full = chain.iter().all(|t| !t.is_abbrev);
+    let has_abbrev = !all_full;
+    let is_typo = chain.iter().any(|t| t.is_typo);
     let token_penalty: i32 = chain.iter().map(|t| t.penalty).sum();
     let raw_spans: Vec<(usize, usize)> = chain.iter().map(|t| (t.start, t.end)).collect();
 
@@ -992,7 +1044,11 @@ fn emit_matching_words(
 
         let key = (end, word.to_owned());
         let replace = match best_for_span.get(&key) {
-            Some(existing) => edge_score > existing.edge_score,
+            Some(existing) => {
+                let new_tier = candidate_tier(has_abbrev, is_typo);
+                let old_tier = candidate_tier(existing.has_abbrev, existing.is_typo);
+                new_tier < old_tier || (new_tier == old_tier && edge_score > existing.edge_score)
+            }
             None => true,
         };
         if replace {
@@ -1005,6 +1061,8 @@ fn emit_matching_words(
                     compact_key,
                     raw_spans: raw_spans.clone(),
                     edge_score,
+                    has_abbrev,
+                    is_typo,
                 },
             );
         }
@@ -1080,7 +1138,14 @@ fn prune_beam(beam: &mut Vec<BeamState>, width: usize) {
     if beam.len() <= 1 {
         return;
     }
-    beam.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.text.cmp(&b.text)));
+    beam.sort_by(|a, b| {
+        let a_tier = candidate_tier(a.has_abbrev, a.is_typo);
+        let b_tier = candidate_tier(b.has_abbrev, b.is_typo);
+        a_tier
+            .cmp(&b_tier)
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| a.text.cmp(&b.text))
+    });
     let mut deduped: Vec<BeamState> = Vec::with_capacity(beam.len().min(width));
     for state in beam.drain(..) {
         if !deduped.iter().any(|existing| existing.text == state.text) {
@@ -1100,7 +1165,11 @@ fn merge_candidates(
     for cand in incoming {
         let key = (cand.text.clone(), cand.matched_len);
         let replace = match target.get(&key) {
-            Some(existing) => cand.score > existing.score,
+            Some(existing) => {
+                let new_tier = candidate_tier(cand.has_abbrev, cand.is_typo);
+                let old_tier = candidate_tier(existing.has_abbrev, existing.is_typo);
+                new_tier < old_tier || (new_tier == old_tier && cand.score > existing.score)
+            }
             None => true,
         };
         if replace {
@@ -1114,7 +1183,10 @@ fn insert_best_token(list: &mut Vec<SyllableToken>, tok: SyllableToken) {
         .iter_mut()
         .find(|t| t.end == tok.end && t.syllable == tok.syllable && t.is_abbrev == tok.is_abbrev)
     {
-        if tok.penalty > existing.penalty {
+        if (!tok.is_typo && existing.is_typo)
+            || (tok.is_typo == existing.is_typo && tok.penalty > existing.penalty)
+        {
+            existing.is_typo = tok.is_typo;
             existing.penalty = tok.penalty;
         }
     } else {
@@ -1543,5 +1615,48 @@ mod tests {
         let cs2 = LatticeDecoder::decode(&view, None, None, "cs2", 1_000, &cfg);
         assert_eq!(cs2.formatted_preedit, "cs2");
         assert_eq!(cs2.candidates[0].text, "CS2");
+    }
+
+    #[test]
+    fn typo_correction_ranks_strictly_behind_exact_matches() {
+        let dict = starter_dict();
+        let view = dict.view();
+        let cfg = DecoderConfig::default();
+
+        // Exact pinyin `nihai` keeps canonical preedit and places every Tier-0 exact match before hard typos.
+        let nihai = LatticeDecoder::decode(&view, None, None, "nihai", 1_000, &cfg);
+        assert_eq!(nihai.formatted_preedit, "ni'hai");
+        assert!(!nihai.candidates.is_empty());
+        let first_typo = nihai.candidates.iter().position(|c| c.is_typo && c.matched_len == 5);
+        let last_exact = nihai
+            .candidates
+            .iter()
+            .rposition(|c| !c.has_abbrev && !c.is_typo && c.matched_len == 5);
+        if let (Some(lt), Some(le)) = (first_typo, last_exact) {
+            assert!(
+                le < lt,
+                "Tier-0 exact full-span candidates must precede typo candidates: {:?}",
+                nihai.candidates
+            );
+        }
+        if let Some(nihao_cand) = nihai.candidates.iter().find(|c| c.text == "你好") {
+            assert!(nihao_cand.is_typo);
+        }
+
+        // Exact `wanji` -> `玩机` strictly precedes missing-g `忘记`, while `忘记` remains in top 4.
+        let wanji = LatticeDecoder::decode(&view, None, None, "wanji", 1_000, &cfg);
+        let idx_exact = wanji.candidates.iter().position(|c| c.text == "玩机").expect("exact 玩机");
+        let idx_missing_g = wanji.candidates.iter().position(|c| c.text == "忘记").expect("missing-g 忘记");
+        assert!(!wanji.candidates[idx_exact].is_typo);
+        assert!(
+            idx_exact < idx_missing_g,
+            "exact 玩机 must rank ahead of missing-g 忘记: {:?}",
+            wanji.candidates
+        );
+        assert!(
+            idx_missing_g < 4,
+            "missing-g 忘记 should remain reachable in top 4: {:?}",
+            wanji.candidates
+        );
     }
 }

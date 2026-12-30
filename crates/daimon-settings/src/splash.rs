@@ -55,9 +55,9 @@ const CLASS_NAME: PCWSTR = w!("DaimonSettingsAwakeningSplash");
 const TIMER_SPLASH_ID: usize = 1;
 const ANIM_TICK_MS: u32 = 16;
 
-pub const SPLASH_WIDTH_DIP: f32 = 320.0;
-pub const SPLASH_HEIGHT_DIP: f32 = 186.0;
-const CORNER_RADIUS_DIP: f32 = 16.0;
+pub const SPLASH_WIDTH_DIP: f32 = 440.0;
+pub const SPLASH_HEIGHT_DIP: f32 = 260.0;
+const CORNER_RADIUS_DIP: f32 = 20.0;
 
 pub const PHASE_ARC_END_MS: u64 = 420;
 pub const PHASE_SWEEP_END_MS: u64 = 780;
@@ -207,7 +207,7 @@ impl SplashResources {
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    19.0,
+                    28.0,
                     w!("en-us"),
                 )
                 .map_err(|e| format!("CreateTextFormat(wordmark) failed: {e}"))?
@@ -220,7 +220,7 @@ impl SplashResources {
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    11.5,
+                    13.0,
                     w!("zh-cn"),
                 )
                 .map_err(|e| format!("CreateTextFormat(subtitle) failed: {e}"))?
@@ -383,6 +383,8 @@ impl SplashState {
                 Ok(border_brush),
                 Ok(crimson_brush),
                 Ok(gold_brush),
+                Ok(crimson_inner_brush),
+                Ok(gold_inner_brush),
                 Ok(glow_brush),
                 Ok(core_brush),
                 Ok(word_brush),
@@ -393,6 +395,8 @@ impl SplashState {
                 rt.CreateSolidColorBrush(&scale_a(BORDER_COLOR, alpha), None),
                 rt.CreateSolidColorBrush(&scale_a(ARC_CRIMSON, alpha), None),
                 rt.CreateSolidColorBrush(&scale_a(ARC_GOLD, alpha), None),
+                rt.CreateSolidColorBrush(&scale_a(ARC_CRIMSON, 0.42 * alpha), None),
+                rt.CreateSolidColorBrush(&scale_a(ARC_GOLD, 0.42 * alpha), None),
                 rt.CreateSolidColorBrush(&scale_a(CORE_GLOW, frame.arc_progress * alpha), None),
                 rt.CreateSolidColorBrush(&scale_a(CORE_DOT, alpha), None),
                 rt.CreateSolidColorBrush(&scale_a(WORDMARK_COLOR, alpha * (0.25 + 0.75 * frame.sweep_progress)), None),
@@ -420,7 +424,7 @@ impl SplashState {
             rt.DrawRoundedRectangle(&card, &border_brush, 1.25, None);
 
             // Top thin crimson-gold accent bar.
-            let accent_w = 120.0 * frame.sweep_progress;
+            let accent_w = 180.0 * frame.sweep_progress;
             if accent_w > 2.0 {
                 let cx = SPLASH_WIDTH_DIP * 0.5;
                 let line_rr = D2D1_ROUNDED_RECT {
@@ -428,10 +432,10 @@ impl SplashState {
                         left: cx - accent_w * 0.5,
                         top: 2.0,
                         right: cx + accent_w * 0.5,
-                        bottom: 4.0,
+                        bottom: 4.5,
                     },
-                    radiusX: 1.0,
-                    radiusY: 1.0,
+                    radiusX: 1.25,
+                    radiusY: 1.25,
                 };
                 rt.FillRoundedRectangle(&line_rr, &sweep_brush);
             }
@@ -439,17 +443,17 @@ impl SplashState {
             // Dual-Arc Awakening emblem (shadow crimson + guardian gold converging).
             let center = D2D_POINT_2F {
                 x: SPLASH_WIDTH_DIP * 0.5,
-                y: 66.0,
+                y: 96.0,
             };
-            let spread = (1.0 - frame.arc_progress) * 18.0;
+            let spread = (1.0 - frame.arc_progress) * 26.0;
             let sweep_angle = (0.35 + 0.65 * frame.arc_progress) * PI * 0.82;
             let rot = (1.0 - frame.arc_progress) * 0.55;
 
             rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: center,
-                    radiusX: 20.0 * frame.arc_progress,
-                    radiusY: 20.0 * frame.arc_progress,
+                    radiusX: 38.0 * frame.arc_progress,
+                    radiusY: 38.0 * frame.arc_progress,
                 },
                 &glow_brush,
             );
@@ -460,11 +464,11 @@ impl SplashState {
                     x: center.x - spread,
                     y: center.y,
                 },
-                26.0,
+                46.0,
                 PI * 0.58 + rot,
                 sweep_angle,
                 &crimson_brush,
-                3.4,
+                5.2,
             );
             self.resources.draw_arc(
                 &rt,
@@ -472,18 +476,44 @@ impl SplashState {
                     x: center.x + spread,
                     y: center.y,
                 },
-                26.0,
+                46.0,
                 -PI * 0.42 - rot,
                 sweep_angle,
                 &gold_brush,
-                3.4,
+                5.2,
+            );
+
+            // Inner harmonic dual arcs for emblem depth.
+            self.resources.draw_arc(
+                &rt,
+                D2D_POINT_2F {
+                    x: center.x - spread * 0.55,
+                    y: center.y,
+                },
+                31.0,
+                PI * 0.65 + rot * 0.7,
+                sweep_angle * 0.88,
+                &crimson_inner_brush,
+                1.8,
+            );
+            self.resources.draw_arc(
+                &rt,
+                D2D_POINT_2F {
+                    x: center.x + spread * 0.55,
+                    y: center.y,
+                },
+                31.0,
+                -PI * 0.35 - rot * 0.7,
+                sweep_angle * 0.88,
+                &gold_inner_brush,
+                1.8,
             );
 
             rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: center,
-                    radiusX: 3.4 * (0.4 + 0.6 * frame.arc_progress),
-                    radiusY: 3.4 * (0.4 + 0.6 * frame.arc_progress),
+                    radiusX: 5.5 * (0.4 + 0.6 * frame.arc_progress),
+                    radiusY: 5.5 * (0.4 + 0.6 * frame.arc_progress),
                 },
                 &core_brush,
             );
@@ -495,7 +525,7 @@ impl SplashState {
             ) {
                 let wx = (SPLASH_WIDTH_DIP - metrics.widthIncludingTrailingWhitespace) * 0.5;
                 rt.DrawTextLayout(
-                    D2D_POINT_2F { x: wx, y: 112.0 },
+                    D2D_POINT_2F { x: wx, y: 166.0 },
                     &layout,
                     &word_brush,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -510,7 +540,7 @@ impl SplashState {
                 ) {
                     let sx = (SPLASH_WIDTH_DIP - metrics.widthIncludingTrailingWhitespace) * 0.5;
                     rt.DrawTextLayout(
-                        D2D_POINT_2F { x: sx, y: 144.0 },
+                        D2D_POINT_2F { x: sx, y: 208.0 },
                         &layout,
                         &sub_brush,
                         D2D1_DRAW_TEXT_OPTIONS_NONE,

@@ -53,10 +53,11 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW,
-    InvalidateRect, MonitorFromPoint, SetBkColor, SetTextColor, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC,
-    HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    BeginPaint, CreateBitmap, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteObject,
+    EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, SetBkColor, SetTextColor,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DIB_RGB_COLORS, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ,
+    MONITORINFO, MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -68,14 +69,15 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TranslateMessage, CREATESTRUCTW, ES_AUTOHSCROLL, ES_PASSWORD,
-    GWLP_USERDATA, HMENU, IDC_ARROW, MSG, SWP_NOZORDER, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_SETFONT, WM_SIZE,
-    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
+    CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    DispatchMessageW, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CREATESTRUCTW, ES_AUTOHSCROLL,
+    ES_PASSWORD, GWLP_USERDATA, HICON, HMENU, ICONINFO, IDC_ARROW, MSG, SWP_NOZORDER, SW_HIDE,
+    SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CREATE, WM_CTLCOLOREDIT,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCCREATE,
+    WM_PAINT, WM_SETFONT, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
 };
 
 const WINDOW_CLASS: PCWSTR = w!("DaimonImeSettingsHubV3");
@@ -83,7 +85,7 @@ const WINDOW_TITLE: PCWSTR = w!("Daimon IME 控制中心");
 
 const WIN_W_DIP: f32 = 1060.0;
 const WIN_H_DIP: f32 = 680.0;
-const RAIL_W: f32 = 76.0;
+const RAIL_W: f32 = 88.0;
 const PAD: f32 = 24.0;
 const MAIN_X: f32 = RAIL_W + PAD;
 const MAIN_W: f32 = WIN_W_DIP - RAIL_W - PAD * 2.0;
@@ -780,30 +782,53 @@ impl AppState {
                 None,
             );
 
-            // Dual-Arc Brand Emblem
-            let logo_c = D2D_POINT_2F { x: RAIL_W * 0.5, y: 38.0 };
-            self.d2d.draw_arc(&rt, logo_c, 14.0, PI * 0.58, PI * 0.80, &br_crimson, 2.8);
-            self.d2d.draw_arc(&rt, logo_c, 14.0, -PI * 0.42, PI * 0.80, &br_gold, 2.8);
-            rt.FillEllipse(&D2D1_ELLIPSE { point: logo_c, radiusX: 2.3, radiusY: 2.3 }, &br_gold);
+            // Dual-Arc Brand Emblem (48x48 DIP with soft crimson aura + wordmark)
+            let logo_c = D2D_POINT_2F { x: RAIL_W * 0.5, y: 42.0 };
+            rt.FillEllipse(
+                &D2D1_ELLIPSE { point: logo_c, radiusX: 25.0, radiusY: 25.0 },
+                &br_crimson_soft,
+            );
+            rt.DrawEllipse(
+                &D2D1_ELLIPSE { point: logo_c, radiusX: 25.0, radiusY: 25.0 },
+                &br_crimson_rim,
+                0.8,
+                None,
+            );
+            self.d2d.draw_arc(&rt, logo_c, 24.0, PI * 0.58, PI * 0.80, &br_crimson, 4.0);
+            self.d2d.draw_arc(&rt, logo_c, 24.0, -PI * 0.42, PI * 0.80, &br_gold, 4.0);
+            rt.FillEllipse(&D2D1_ELLIPSE { point: logo_c, radiusX: 4.0, radiusY: 4.0 }, &br_gold);
+            self.d2d.draw_text_centered(
+                &rt,
+                "DAIMON",
+                &self.d2d.fmt_micro,
+                RectF::new(4.0, 72.0, RAIL_W - 8.0, 16.0),
+                &br_gold,
+            );
 
             let nav_names = ["总览", "外观", "词库", "AI", "护盾"];
             for (idx, short_lbl) in nav_names.iter().enumerate() {
-                let r = RectF::new(14.0, 92.0 + idx as f32 * 64.0, 48.0, 50.0);
+                let r = RectF::new(14.0, 104.0 + idx as f32 * 64.0, RAIL_W - 28.0, 52.0);
                 let active = idx == self.active_tab;
                 let hovered = prev_hover == Some(self.hits.len());
                 if active {
+                    // Left-edge glowing indicator bar
+                    rt.FillRoundedRectangle(
+                        &RectF::new(2.0, r.y + 12.0, 3.5, r.h - 24.0).rounded(1.75),
+                        &br_crimson,
+                    );
                     rt.FillRoundedRectangle(&r.rounded(12.0), &br_crimson_soft);
                     rt.DrawRoundedRectangle(&r.rounded(12.0), &br_crimson_rim, 1.0, None);
                 } else if hovered {
                     rt.FillRoundedRectangle(&r.rounded(12.0), &br_inset);
+                    rt.DrawRoundedRectangle(&r.rounded(12.0), &br_rim, 1.0, None);
                 }
                 let ic_col = if active { &br_text } else { &br_sec };
-                draw_rail_icon(&rt, &self.d2d, idx, D2D_POINT_2F { x: r.x + r.w * 0.5, y: r.y + 18.0 }, ic_col, if active { &br_crimson } else { &br_muted });
+                draw_rail_icon(&rt, &self.d2d, idx, D2D_POINT_2F { x: r.x + r.w * 0.5, y: r.y + 19.0 }, ic_col, if active { &br_crimson } else { &br_muted });
                 self.d2d.draw_text_centered(
                     &rt,
                     short_lbl,
                     &self.d2d.fmt_micro,
-                    RectF::new(r.x, r.y + 30.0, r.w, 16.0),
+                    RectF::new(r.x, r.y + 31.0, r.w, 16.0),
                     if active { &br_text } else { &br_muted },
                 );
                 self.hits.push(HitItem { rect: r, action: Action::Nav(idx) });
@@ -831,7 +856,7 @@ impl AppState {
                 ),
                 2 => self.paint_master_lexicon(
                     &rt, prev_hover, &br_inset, &br_border, &br_rim, &br_hairline,
-                    &br_crimson, &br_crimson_soft, &br_gold, &br_success, &br_success_bg,
+                    &br_crimson, &br_crimson_soft, &br_crimson_rim, &br_gold, &br_success, &br_success_bg,
                     &br_white, &br_white_hov, &br_btn_dark, &br_text, &br_sec, &br_muted, &br_bar_muted,
                 ),
                 3 => self.paint_split_ai(
@@ -919,6 +944,9 @@ impl AppState {
         let ref_hov = prev_hover == Some(self.hits.len());
         unsafe {
             rt.FillRoundedRectangle(&ref_r.rounded(16.0), if ref_hov { br_white_hov } else { br_white });
+            if ref_hov {
+                rt.DrawRoundedRectangle(&ref_r.rounded(16.0), br_crimson_rim, 1.2, None);
+            }
         }
         self.d2d.draw_text_centered(rt, "刷新", &self.d2d.fmt_body_bold, ref_r, br_btn_dark);
         self.hits.push(HitItem { rect: ref_r, action: Action::Refresh });
@@ -1061,7 +1089,10 @@ impl AppState {
         self.d2d.draw_text(rt, "映射：OS mmap", &self.d2d.fmt_micro, RectF::new(c1.x + 136.0, c1.y + 136.0, cw - 150.0, 16.0), br_muted);
         let sync_link = RectF::new(c1.x + 20.0, c1.y + row2_h - 46.0, cw - 40.0, 30.0);
         let sl_hov = prev_hover == Some(self.hits.len());
-        unsafe { rt.FillRoundedRectangle(&sync_link.rounded(15.0), if sl_hov { br_crimson_soft } else { br_inset }); }
+        unsafe {
+            rt.FillRoundedRectangle(&sync_link.rounded(15.0), if sl_hov { br_crimson_soft } else { br_inset });
+            rt.DrawRoundedRectangle(&sync_link.rounded(15.0), if sl_hov { br_crimson_rim } else { br_border }, 1.0, None);
+        }
         self.d2d.draw_text_centered(rt, if self.sync_running { "正在同步..." } else { "同步雾凇拼音词库 ↗" }, &self.d2d.fmt_small, sync_link, br_text);
         self.hits.push(HitItem { rect: sync_link, action: Action::SyncDict });
 
@@ -1078,7 +1109,10 @@ impl AppState {
         self.d2d.draw_text_centered(rt, if !p.requires_key { "本地免 Key" } else if self.config.has_api_key() { "密钥已加密" } else { "待配置 Key" }, &self.d2d.fmt_micro, kb, if key_ok { br_success } else { br_crimson });
         let ai_link = RectF::new(c2.x + 20.0, c2.y + row2_h - 46.0, cw - 40.0, 30.0);
         let al_hov = prev_hover == Some(self.hits.len());
-        unsafe { rt.FillRoundedRectangle(&ai_link.rounded(15.0), if al_hov { br_crimson_soft } else { br_inset }); }
+        unsafe {
+            rt.FillRoundedRectangle(&ai_link.rounded(15.0), if al_hov { br_crimson_soft } else { br_inset });
+            rt.DrawRoundedRectangle(&ai_link.rounded(15.0), if al_hov { br_crimson_rim } else { br_border }, 1.0, None);
+        }
         self.d2d.draw_text_centered(rt, "选择预设与测连 ↗", &self.d2d.fmt_small, ai_link, br_text);
         self.hits.push(HitItem { rect: ai_link, action: Action::Nav(3) });
 
@@ -1093,7 +1127,10 @@ impl AppState {
         self.hits.push(HitItem { rect: sw, action: Action::ToggleOfflineOnly });
         let gs_link = RectF::new(c3.x + 20.0, c3.y + row2_h - 46.0, cw - 40.0, 30.0);
         let gl_hov = prev_hover == Some(self.hits.len());
-        unsafe { rt.FillRoundedRectangle(&gs_link.rounded(15.0), if gl_hov { br_crimson_soft } else { br_inset }); }
+        unsafe {
+            rt.FillRoundedRectangle(&gs_link.rounded(15.0), if gl_hov { br_crimson_soft } else { br_inset });
+            rt.DrawRoundedRectangle(&gs_link.rounded(15.0), if gl_hov { br_crimson_rim } else { br_border }, 1.0, None);
+        }
         self.d2d.draw_text_centered(rt, "查看反作弊规则 ↗", &self.d2d.fmt_small, gs_link, br_text);
         self.hits.push(HitItem { rect: gs_link, action: Action::Nav(4) });
     }
@@ -1266,6 +1303,7 @@ impl AppState {
         br_hairline: &ID2D1SolidColorBrush,
         _br_crimson: &ID2D1SolidColorBrush,
         _br_crimson_soft: &ID2D1SolidColorBrush,
+        br_crimson_rim: &ID2D1SolidColorBrush,
         br_gold: &ID2D1SolidColorBrush,
         br_success: &ID2D1SolidColorBrush,
         br_success_bg: &ID2D1SolidColorBrush,
@@ -1351,7 +1389,12 @@ impl AppState {
 
         let sync_btn = RectF::new(right.x + 22.0, right.y + h2 - 64.0, right.w - 44.0, 38.0);
         let s_hov = prev_hover == Some(self.hits.len());
-        unsafe { rt.FillRoundedRectangle(&sync_btn.rounded(19.0), if s_hov { br_white_hov } else { br_white }); }
+        unsafe {
+            rt.FillRoundedRectangle(&sync_btn.rounded(19.0), if s_hov { br_white_hov } else { br_white });
+            if s_hov {
+                rt.DrawRoundedRectangle(&sync_btn.rounded(19.0), br_crimson_rim, 1.2, None);
+            }
+        }
         self.d2d.draw_text_centered(
             rt,
             if self.sync_running { "正在同步并编译..." } else { "立即同步大词库" },
@@ -1401,7 +1444,7 @@ impl AppState {
         let t_hov = prev_hover == Some(self.hits.len());
         unsafe {
             rt.FillRoundedRectangle(&btn_test.rounded(17.0), if t_hov { br_crimson_soft } else { br_inset });
-            rt.DrawRoundedRectangle(&btn_test.rounded(17.0), br_border, 1.0, None);
+            rt.DrawRoundedRectangle(&btn_test.rounded(17.0), if t_hov { br_crimson_rim } else { br_border }, 1.0, None);
         }
         self.d2d.draw_text_centered(
             rt,
@@ -1414,7 +1457,12 @@ impl AppState {
 
         let btn_save = RectF::new(MAIN_X + SPLIT_MAIN_W - 118.0, 30.0, 118.0, 34.0);
         let s_hov = prev_hover == Some(self.hits.len());
-        unsafe { rt.FillRoundedRectangle(&btn_save.rounded(17.0), if s_hov { br_white_hov } else { br_white }); }
+        unsafe {
+            rt.FillRoundedRectangle(&btn_save.rounded(17.0), if s_hov { br_white_hov } else { br_white });
+            if s_hov {
+                rt.DrawRoundedRectangle(&btn_save.rounded(17.0), br_crimson_rim, 1.2, None);
+            }
+        }
         self.d2d.draw_text_centered(rt, "保存并生效", &self.d2d.fmt_body_bold, btn_save, br_btn_dark);
         self.hits.push(HitItem { rect: btn_save, action: Action::SaveAi });
 
@@ -1447,7 +1495,7 @@ impl AppState {
         let c_hov = prev_hover == Some(self.hits.len());
         unsafe {
             rt.FillRoundedRectangle(&clr_r.rounded(10.0), if c_hov { br_crimson_soft } else { br_inset });
-            rt.DrawRoundedRectangle(&clr_r.rounded(10.0), br_border, 1.0, None);
+            rt.DrawRoundedRectangle(&clr_r.rounded(10.0), if c_hov { br_crimson_rim } else { br_border }, 1.0, None);
         }
         self.d2d.draw_text_centered(rt, "清除 Key", &self.d2d.fmt_small, clr_r, br_sec);
         self.hits.push(HitItem { rect: clr_r, action: Action::ClearApiKey });
@@ -2003,6 +2051,130 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
+fn create_daimon_app_icon(size: i32) -> HICON {
+    if size <= 0 {
+        return HICON::default();
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size,
+            biHeight: -size, // top-down BGRA
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+    let hbm_color = match unsafe {
+        CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+    } {
+        Ok(bm) if !bits_ptr.is_null() => bm,
+        _ => return HICON::default(),
+    };
+
+    let s = size as f32;
+    let cx = s * 0.5;
+    let cy = s * 0.5;
+    let bg_r = s * 0.46;
+    let arc_r = s * 0.30;
+    let arc_half_w = (s * 0.055).max(1.2);
+    let core_r = (s * 0.068).max(1.5);
+
+    let pixels = unsafe {
+        std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (size * size) as usize)
+    };
+    let blend = |dst: [f32; 4], r: f32, g: f32, b: f32, a: f32| -> [f32; 4] {
+        let sa = a.clamp(0.0, 1.0);
+        let out_a = sa + dst[3] * (1.0 - sa);
+        if out_a <= 1e-5 {
+            return [0.0; 4];
+        }
+        [
+            (r * sa + dst[0] * dst[3] * (1.0 - sa)) / out_a,
+            (g * sa + dst[1] * dst[3] * (1.0 - sa)) / out_a,
+            (b * sa + dst[2] * dst[3] * (1.0 - sa)) / out_a,
+            out_a,
+        ]
+    };
+
+    let in_arc = |ang: f32, start: f32, sweep: f32| -> bool {
+        let mut d = (ang - start).rem_euclid(2.0 * PI);
+        if d > 2.0 * PI {
+            d -= 2.0 * PI;
+        }
+        d <= sweep
+    };
+
+    for y in 0..size {
+        for x in 0..size {
+            let px = x as f32 + 0.5 - cx;
+            let py = y as f32 + 0.5 - cy;
+            let dist = (px * px + py * py).sqrt();
+            let ang = py.atan2(px);
+            let mut col = [0.0f32; 4];
+
+            // Obsidian circular backdrop with subtle crimson rim.
+            let bg_cov = (bg_r + 0.7 - dist).clamp(0.0, 1.0);
+            if bg_cov > 0.0 {
+                col = blend(col, 0x11 as f32 / 255.0, 0x10 as f32 / 255.0, 0x15 as f32 / 255.0, bg_cov);
+            }
+            let rim_d = (dist - (bg_r - 0.8)).abs();
+            let rim_cov = (1.1 - rim_d).clamp(0.0, 1.0);
+            if rim_cov > 0.0 {
+                col = blend(col, 0x68 as f32 / 255.0, 0x2A as f32 / 255.0, 0x3C as f32 / 255.0, rim_cov * 0.9);
+            }
+
+            // Crimson & gold dual arcs matching splash.rs and rail emblem.
+            let arc_d = (dist - arc_r).abs();
+            let ring_cov = (arc_half_w + 0.7 - arc_d).clamp(0.0, 1.0);
+            if ring_cov > 0.0 {
+                if in_arc(ang, PI * 0.58, PI * 0.80) {
+                    col = blend(col, 0xE6 as f32 / 255.0, 0x3E as f32 / 255.0, 0x56 as f32 / 255.0, ring_cov);
+                } else if in_arc(ang, -PI * 0.42, PI * 0.80) {
+                    col = blend(col, 0xF0 as f32 / 255.0, 0xBD as f32 / 255.0, 0x68 as f32 / 255.0, ring_cov);
+                }
+            }
+
+            // Warm golden core dot.
+            let core_cov = (core_r + 0.6 - dist).clamp(0.0, 1.0);
+            if core_cov > 0.0 {
+                col = blend(col, 0xF7 as f32 / 255.0, 0xDA as f32 / 255.0, 0x9C as f32 / 255.0, core_cov);
+            }
+
+            let a = (col[3] * 255.0).round().clamp(0.0, 255.0) as u32;
+            let r = (col[0] * 255.0).round().clamp(0.0, 255.0) as u32;
+            let g = (col[1] * 255.0).round().clamp(0.0, 255.0) as u32;
+            let b = (col[2] * 255.0).round().clamp(0.0, 255.0) as u32;
+            pixels[(y * size + x) as usize] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+
+    let mask_stride = ((size + 15) / 16) * 2;
+    let mask_bytes = vec![0u8; (mask_stride * size) as usize];
+    let hbm_mask = unsafe {
+        CreateBitmap(size, size, 1, 1, Some(mask_bytes.as_ptr() as *const c_void))
+    };
+
+    let ii = ICONINFO {
+        fIcon: true.into(),
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: hbm_mask,
+        hbmColor: hbm_color,
+    };
+    let hicon = unsafe { CreateIconIndirect(&ii).unwrap_or_default() };
+    unsafe {
+        let _ = DeleteObject(HGDIOBJ(hbm_color.0));
+        if !hbm_mask.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(hbm_mask.0));
+        }
+    }
+    hicon
+}
+
 /// Runs the Direct2D Daimon Control Center window loop and exits cleanly on close.
 pub fn run_window(data_dir: PathBuf, explicit_data_dir: bool, pipe_name: String) -> Result<(), String> {
     unsafe {
@@ -2011,11 +2183,15 @@ pub fn run_window(data_dir: PathBuf, explicit_data_dir: bool, pipe_name: String)
     let hinstance = unsafe { GetModuleHandleW(None) }
         .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
+    let icon_lg = create_daimon_app_icon(64);
+    let icon_sm = create_daimon_app_icon(32);
 
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinstance.into(),
+        hIcon: icon_lg,
+        hIconSm: icon_sm,
         hCursor: cursor,
         lpszClassName: WINDOW_CLASS,
         ..Default::default()
@@ -2144,5 +2320,13 @@ pub fn run_window(data_dir: PathBuf, explicit_data_dir: bool, pipe_name: String)
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     }
     drop(state);
+    unsafe {
+        if !icon_lg.0.is_null() {
+            let _ = DestroyIcon(icon_lg);
+        }
+        if !icon_sm.0.is_null() {
+            let _ = DestroyIcon(icon_sm);
+        }
+    }
     Ok(())
 }

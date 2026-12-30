@@ -908,6 +908,8 @@ impl InputSession {
                 compact_key: String::new(),
                 score: 0,
                 comment: None,
+                has_abbrev: false,
+                is_typo: false,
             }];
             self.page_index = 0;
             self.selected_on_page = 0;
