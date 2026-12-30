@@ -28,7 +28,7 @@ const SYLLABLE_BASE_COST: i32 = 700;
 const WORD_BOUNDARY_COST: i32 = 350;
 const PENALTY_DIGRAPH_ABBREV: i32 = -30;
 const PENALTY_SINGLE_ABBREV: i32 = -50;
-const PENALTY_FUZZY: i32 = -45;
+const PENALTY_FUZZY: i32 = -220;
 const PENALTY_MISSING_G_INVALID_STEM: i32 = -120;
 const PENALTY_MISSING_G_VALID_STEM: i32 = -260;
 const PENALTY_TRANSPOSE: i32 = -550;
@@ -453,7 +453,7 @@ impl LatticeDecoder {
             }
         }
 
-        let limit = config.max_candidates.max(1).max(32);
+        let limit = config.max_candidates.max(1).max(168);
         candidates.truncate(limit);
 
         DecodeResult {
@@ -563,6 +563,78 @@ fn run_single_lattice(
         });
     }
 
+    // 1b. Direct full-key lookup bypasses MAX_ENTRIES_PER_EDGE=8 and BEAM_WIDTH=16
+    //     so single-syllable characters (`shi` -> 示/施/诗...) and exact phrases
+    //     (`xianshi` -> 显示...) are completely reachable across up to 24 pages.
+    if global_penalty == 0 && mapped_full_len == n && !config.scheme.is_shuangpin() {
+        let is_single_syl = is_valid_syllable(input);
+        let direct_cap = if is_single_syl { 256 } else { 48 };
+        let prev = prev_word.unwrap_or("");
+        dict.visit_exact(input, direct_cap, |entry| {
+            let compact: String = entry.syllables.split_whitespace().collect();
+            if habits.is_some_and(|h| h.is_suppressed(&compact, entry.word)) {
+                return;
+            }
+            let k = entry.syllables.split_whitespace().count().max(1) as i32;
+            let freq_unit = normalize_freq_score(entry.freq);
+            let habit_boost = habits
+                .map(|h| h.unigram_boost(&compact, entry.word, now_secs))
+                .unwrap_or(0);
+            let bigram = habits
+                .filter(|_| !prev.is_empty())
+                .map(|h| h.bigram_boost(prev, entry.word, now_secs))
+                .unwrap_or(0);
+            let score = (freq_unit - SYLLABLE_BASE_COST) * k - WORD_BOUNDARY_COST + habit_boost + bigram;
+            candidates.push(DecodedCandidate {
+                text: entry.word.to_owned(),
+                matched_len: n,
+                syllables: entry.syllables.to_owned(),
+                compact_key: compact,
+                score,
+                comment: None,
+                has_abbrev: false,
+                is_typo: false,
+            });
+        });
+
+        if is_single_syl {
+            if let Some(valid) = lookup_valid_syllable(input) {
+                for fuzzy_syl in expand_fuzzy_syllable(valid, config.fuzzy) {
+                    dict.visit_exact(fuzzy_syl, 32, |entry| {
+                        let compact: String = entry.syllables.split_whitespace().collect();
+                        if habits.is_some_and(|h| h.is_suppressed(&compact, entry.word)) {
+                            return;
+                        }
+                        let k = entry.syllables.split_whitespace().count().max(1) as i32;
+                        let freq_unit = normalize_freq_score(entry.freq);
+                        let habit_boost = habits
+                            .map(|h| h.unigram_boost(&compact, entry.word, now_secs))
+                            .unwrap_or(0);
+                        let bigram = habits
+                            .filter(|_| !prev.is_empty())
+                            .map(|h| h.bigram_boost(prev, entry.word, now_secs))
+                            .unwrap_or(0);
+                        let score = (freq_unit - SYLLABLE_BASE_COST) * k
+                            - WORD_BOUNDARY_COST
+                            + PENALTY_FUZZY
+                            + habit_boost
+                            + bigram;
+                        candidates.push(DecodedCandidate {
+                            text: entry.word.to_owned(),
+                            matched_len: n,
+                            syllables: entry.syllables.to_owned(),
+                            compact_key: compact,
+                            score,
+                            comment: None,
+                            has_abbrev: false,
+                            is_typo: false,
+                        });
+                    });
+                }
+            }
+        }
+    }
+
     // 2. Include partial prefix words (matched_len < n) only on primary un-transformed pass
     //    to support incremental prefix selection (e.g. picking first word of a long phrase).
     if global_penalty == 0 && mapped_full_len == n {
@@ -586,6 +658,37 @@ fn run_single_lattice(
                 has_abbrev: edge.has_abbrev,
                 is_typo: edge.is_typo,
             });
+        }
+
+        // 2b. Enrich first-syllable partial-prefix characters (e.g. `xianshi` -> `先/现/显/线/...`).
+        if !config.scheme.is_shuangpin() && n > 1 {
+            let max_prefix = 6.min(n - 1);
+            if let Some(first_len) = (1..=max_prefix).rev().find(|&l| is_valid_syllable(&input[..l])) {
+                let first_syl = &input[..first_len];
+                dict.visit_exact(first_syl, 32, |entry| {
+                    let compact: String = entry.syllables.split_whitespace().collect();
+                    if habits.is_some_and(|h| h.is_suppressed(&compact, entry.word)) {
+                        return;
+                    }
+                    let k = entry.syllables.split_whitespace().count().max(1) as i32;
+                    let freq_unit = normalize_freq_score(entry.freq);
+                    let habit_boost = habits
+                        .map(|h| h.unigram_boost(&compact, entry.word, now_secs))
+                        .unwrap_or(0);
+                    let score =
+                        (freq_unit - SYLLABLE_BASE_COST) * k - WORD_BOUNDARY_COST + habit_boost;
+                    candidates.push(DecodedCandidate {
+                        text: entry.word.to_owned(),
+                        matched_len: first_len,
+                        syllables: entry.syllables.to_owned(),
+                        compact_key: compact,
+                        score,
+                        comment: None,
+                        has_abbrev: false,
+                        is_typo: false,
+                    });
+                });
+            }
         }
 
         // 3. Prefix completion fallback if nothing reached `n` (e.g. user is mid-syllable like `zhon` without missing-g or `shur`).
@@ -1658,5 +1761,53 @@ mod tests {
             "missing-g 忘记 should remain reachable in top 4: {:?}",
             wanji.candidates
         );
+    }
+
+    #[test]
+    fn single_syllable_returns_all_characters_beyond_five_pages() {
+        // Build a synthetic dictionary with 45 distinct single-char `shi` entries
+        // (including `示` at rank 30 and `施` at rank 40) plus fuzzy `si` entries.
+        let mut records: Vec<(String, String, i32)> = Vec::new();
+        for i in 0..45 {
+            let ch = match i {
+                29 => "示".to_owned(),
+                39 => "施".to_owned(),
+                _ => char::from_u32(0x4E00 + i as u32).unwrap().to_string(),
+            };
+            records.push((ch, "shi".to_owned(), 1000 - i * 10));
+        }
+        records.push(("四".to_owned(), "si".to_owned(), 995));
+        records.push(("思".to_owned(), "si".to_owned(), 985));
+
+        let bytes = CompiledDict::compile_records(
+            records.iter().map(|(w, s, f)| (w.as_str(), s.as_str(), *f)),
+        );
+        let dict = CompiledDict::from_bytes(bytes).expect("valid synthetic dict");
+        let view = dict.view();
+
+        for fuzzy in [false, true] {
+            let cfg = DecoderConfig {
+                scheme: PinyinScheme::FullPinyin,
+                fuzzy: FuzzyConfig::from_flags(fuzzy, true),
+                enable_typo_correction: true,
+                mixed_english: true,
+                max_candidates: 7,
+            };
+            let res = LatticeDecoder::decode(&view, None, None, "shi", 1_000, &cfg);
+            assert!(
+                res.candidates.len() >= 45,
+                "expected >= 45 candidates (>5 pages) for fuzzy={fuzzy}, got {}",
+                res.candidates.len()
+            );
+            let idx_shi_30 = res.candidates.iter().position(|c| c.text == "示").expect("示 must exist");
+            let idx_shi_40 = res.candidates.iter().position(|c| c.text == "施").expect("施 must exist");
+            if fuzzy {
+                let idx_fuzzy = res.candidates.iter().position(|c| c.text == "四").expect("fuzzy 四");
+                assert!(
+                    idx_shi_30 < idx_fuzzy && idx_shi_40 < idx_fuzzy,
+                    "exact `shi` chars must rank ahead of fuzzy `si` (示@{idx_shi_30}, 施@{idx_shi_40}, 四@{idx_fuzzy})"
+                );
+            }
+        }
     }
 }

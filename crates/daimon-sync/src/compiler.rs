@@ -142,10 +142,12 @@ pub fn parse_rime_text(text: &str) -> Vec<RimeRecord> {
 }
 
 /// Merges `Lexicon::starter()` base entries with all external Rime texts,
-/// filters overly long entries (> 6 syllables) and caps per-key buckets at the
-/// top 24 highest-frequency candidates for a compact fast `.ddict` snapshot,
-/// writes a versioned `dict_<ts>.ddict` (avoiding Windows mmap lock conflicts),
-/// updates `<data_dir>/active_dict.txt`, and best-effort prunes old snapshots.
+/// filters overly long entries (> 6 syllables), preserves up to 512 single-syllable
+/// characters per key (keeping the full 8105 character table intact) and caps
+/// multi-syllable buckets at the top 48 highest-frequency candidates for a compact
+/// fast `.ddict` snapshot, writes a versioned `dict_<ts>.ddict` (avoiding Windows
+/// mmap lock conflicts), updates `<data_dir>/active_dict.txt`, and best-effort
+/// prunes old snapshots.
 pub fn compile_and_write_snapshot(
     data_dir: &Path,
     extra_rime_texts: &[String],
@@ -179,11 +181,15 @@ pub fn compile_and_write_snapshot(
             key_buckets.entry(key).or_default().push(rec);
         }
     }
-    let mut pruned_external: Vec<RimeRecord> = Vec::with_capacity(external_entries.min(180_000));
+    let mut pruned_external: Vec<RimeRecord> = Vec::with_capacity(external_entries.min(240_000));
     for (_k, mut bucket) in key_buckets {
-        if bucket.len() > 24 {
+        let is_single_syllable = bucket
+            .iter()
+            .any(|r| r.pinyin.split_whitespace().count() == 1);
+        let cap = if is_single_syllable { 512 } else { 48 };
+        if bucket.len() > cap {
             bucket.sort_by(|a, b| b.freq.cmp(&a.freq));
-            bucket.truncate(24);
+            bucket.truncate(cap);
         }
         pruned_external.extend(bucket);
     }
@@ -568,5 +574,43 @@ CORRUPTED_LINE_WITHOUT_FIELDS\n";
                 path: expected_path.to_string_lossy().into_owned()
             }
         );
+    }
+
+    #[test]
+    fn single_syllable_bucket_preserves_more_than_24_characters() {
+        let dir = std::env::temp_dir().join(format!(
+            "daimon_sync_single_char_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut lines = String::from("---\nname: test8105\n...\n");
+        let mut expected_chars = Vec::new();
+        for i in 0..40u32 {
+            let ch = char::from_u32(0x4E20 + i).expect("cjk char");
+            expected_chars.push(ch.to_string());
+            lines.push_str(&format!("{ch}\tshi\t{}\n", 2000 - i * 10));
+        }
+
+        let report = compile_and_write_snapshot(&dir, &[lines]).expect("compile succeeds");
+        let dict = CompiledDict::from_file(&report.snapshot_path).expect("load compiled dict");
+        let view = dict.view();
+        let mut found = Vec::new();
+        view.visit_exact("shi", 256, |e| {
+            found.push(e.word.to_owned());
+        });
+        for ch in &expected_chars {
+            assert!(
+                found.contains(ch),
+                "expected single-char entry `{ch}` to survive compiler bucket cap (found {} entries)",
+                found.len()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
