@@ -1,6 +1,7 @@
 # Build artifacts
 /target
 /dist
+/release
 *.pdb
 *.lib
 *.exp

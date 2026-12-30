@@ -46,8 +46,8 @@ fn main() {
     };
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
     let rc_content = r#"1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
 FILEOS 0x40004L
 FILETYPE 0x2L
 BEGIN
@@ -57,12 +57,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Daimon Open Source\0"
       VALUE "FileDescription", "Daimon IME Text Services Framework Module\0"
-      VALUE "FileVersion", "0.1.0.0\0"
+      VALUE "FileVersion", "1.0.0.0\0"
       VALUE "InternalName", "daimon_tsf.dll\0"
       VALUE "LegalCopyright", "Copyright (c) 2026 Daimon Contributors (Apache-2.0)\0"
       VALUE "OriginalFilename", "daimon_tsf.dll\0"
       VALUE "ProductName", "Daimon IME\0"
-      VALUE "ProductVersion", "0.1.0.0\0"
+      VALUE "ProductVersion", "1.0.0.0\0"
     END
   END
   BLOCK "VarFileInfo"

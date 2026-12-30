@@ -1050,13 +1050,32 @@ fn draw_badge_checkmark(
     }
 }
 
-/// Validates and opens an HTTPS release URL via `explorer.exe` (zero network DLLs).
+/// Validates that a URL is a safe `https://` release link with no quotes,
+/// whitespace, or control characters.
+fn is_safe_https_release_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("https://")
+        && trimmed.len() > "https://".len()
+        && !trimmed
+            .chars()
+            .any(|c| c == '"' || c.is_whitespace() || c.is_control())
+}
+
+/// Validates and opens an HTTPS release URL via `%SystemRoot%\explorer.exe`
+/// (zero network DLLs).
 pub fn open_https_release_url(url: &str) -> bool {
     let trimmed = url.trim();
-    if !trimmed.starts_with("https://") || trimmed.contains('"') || trimmed.contains('\r') || trimmed.contains('\n') {
+    if !is_safe_https_release_url(trimmed) {
         return false;
     }
-    let mut cmd_w: Vec<u16> = format!("explorer.exe \"{trimmed}\"")
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let explorer = std::path::PathBuf::from(sys_root).join("explorer.exe");
+    let app_w: Vec<u16> = explorer
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut cmd_w: Vec<u16> = format!("\"{}\" \"{}\"", explorer.display(), trimmed)
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -1067,7 +1086,7 @@ pub fn open_https_release_url(url: &str) -> bool {
     let mut pi = windows::Win32::System::Threading::PROCESS_INFORMATION::default();
     unsafe {
         if windows::Win32::System::Threading::CreateProcessW(
-            None,
+            windows::core::PCWSTR(app_w.as_ptr()),
             windows::core::PWSTR(cmd_w.as_mut_ptr()),
             None,
             None,
@@ -1138,5 +1157,19 @@ mod tests {
             m.step(1.0 / 60.0, (10.0, 10.0), true);
         }
         assert!(m.badges[0].rot_x.x.abs() < 0.05);
+    }
+
+    #[test]
+    fn release_url_validator_rejects_whitespace_quotes_and_control_chars() {
+        assert!(is_safe_https_release_url(
+            "https://github.com/coolorfulpork/Daimon/releases/tag/v1.0.0"
+        ));
+        assert!(!is_safe_https_release_url("http://github.com/coolorfulpork/Daimon"));
+        assert!(!is_safe_https_release_url("https://"));
+        assert!(!is_safe_https_release_url("https://example.com/a b"));
+        assert!(!is_safe_https_release_url("https://example.com/a\tb"));
+        assert!(!is_safe_https_release_url("https://example.com/a\nb"));
+        assert!(!is_safe_https_release_url("https://example.com/\"x\""));
+        assert!(!is_safe_https_release_url("https://example.com/\x00bad"));
     }
 }

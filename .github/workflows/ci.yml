@@ -13,11 +13,13 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-D warnings"
+  RUSTFLAGS: "-C target-feature=+crt-static -D warnings"
 
 jobs:
   build-and-verify:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -49,7 +51,7 @@ jobs:
       - name: Verify PE architecture, exports, CRT, and import red lines
         shell: pwsh
         run: |
-          python - <<'PY'
+          @'
           import pathlib, struct
 
           def inspect_pe(path):
@@ -97,6 +99,7 @@ jobs:
 
           expected = ['DllCanUnloadNow', 'DllGetClassObject', 'DllRegisterServer', 'DllUnregisterServer']
           tsf_ban = ('winhttp', 'wininet', 'ws2_32', 'mswsock', 'webview', 'electron')
+          settings_ban = ('winhttp', 'wininet', 'ws2_32', 'mswsock')
 
           for name, exp_arch in [('daimon_tsf_x64.dll', 'AMD64'), ('daimon_tsf_x86.dll', 'I386')]:
               arch, subsys, kb, exports, imports = inspect_pe(f'dist/{name}')
@@ -116,14 +119,24 @@ jobs:
                   low = imp.lower()
                   assert 'vcruntime' not in low and 'msvcp' not in low, f'{name}: dynamic CRT {imp}'
                   assert 'webview' not in low and 'electron' not in low, f'{name}: banned runtime {imp}'
+                  if name == 'daimon-settings.exe':
+                      assert not any(b in low for b in settings_ban), f'{name}: banned network import {imp}'
 
           print('PE gate passed for all 5 artifacts.')
-          PY
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Validate PowerShell scripts syntax
         shell: pwsh
         run: |
-          foreach ($script in @('scripts/install.ps1', 'scripts/uninstall.ps1', 'scripts/build-all.ps1', 'scripts/register-dev.ps1')) {
+          foreach ($script in @(
+            'scripts/install.ps1',
+            'scripts/uninstall.ps1',
+            'scripts/build-all.ps1',
+            'scripts/register-dev.ps1',
+            'scripts/register-tasks.ps1',
+            'scripts/package-installer.ps1'
+          )) {
               $tokens = $null
               $errors = $null
               [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script), [ref]$tokens, [ref]$errors)
@@ -132,36 +145,56 @@ jobs:
               }
           }
 
-      - name: Package release bundle and checksums
+      - name: Ensure Inno Setup 6 is available
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path stage | Out-Null
-          Copy-Item dist\* stage\
-          Copy-Item scripts\install.ps1, scripts\uninstall.ps1 stage\
-          Copy-Item LICENSE, PRIVACY.md, README.md stage\
-          Compress-Archive -Path stage\* -DestinationPath daimon-ime-windows-x64.zip -Force
-          $sums = Get-ChildItem dist\* | Sort-Object Name | ForEach-Object {
-              $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
-              "$h  $($_.Name)"
+          $found = (Get-Command iscc -ErrorAction SilentlyContinue) -or
+            (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -or
+            (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")
+          if (-not $found) {
+              choco install innosetup -y --no-progress
           }
-          $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath daimon-ime-windows-x64.zip).Hash.ToLowerInvariant()
-          $sums += "$zipHash  daimon-ime-windows-x64.zip"
-          $sums | Set-Content -Path SHA256SUMS.txt -Encoding ASCII
+
+      - name: Package installer, portable bundle, and checksums
+        shell: pwsh
+        run: .\scripts\package-installer.ps1
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: daimon-ime-windows-x64
           path: |
-            daimon-ime-windows-x64.zip
-            SHA256SUMS.txt
+            release/DaimonIME-Setup-*.exe
+            release/daimon-ime-windows-x64.zip
+            release/SHA256SUMS.txt
 
       - name: Publish GitHub Release on version tags
         if: startsWith(github.ref, 'refs/tags/v')
-        permissions:
-          contents: write
-        uses: softprops/action-release@v2
+        uses: softprops/action-gh-release@v3
         with:
+          name: Daimon IME ${{ github.ref_name }}
+          body: |
+            ## Daimon IME ${{ github.ref_name }}
+
+            Pure-Rust, ultra-lightweight (`~10.5 MB` resident RAM, `0%` idle CPU), gaming-compatible Windows input method (TSF + Direct2D + D3D11 + DirectComposition + Windows 11 Acrylic).
+
+            ### Highlights
+            - **Zero bloat**: Static CRT (`+crt-static`), zero VC++ redistributable, zero WebView2/Electron, zero network DLLs in `daimon_tsf_*.dll` and `daimon-settings.exe`.
+            - **7 input schemes**: Full Pinyin, Xiaohe, Ziranma, Microsoft, Wubi 86, Japanese Romaji, Korean 2-Set + mixed CN/EN input.
+            - **Symbols & special fonts**: `/` symbol palette (`/bd`, `/fh`, `/jt`, `/sx`, `/xh`, `/xl`, `/dw`, `/bq`), `/f<text>` 10 Unicode font styles, `Ctrl + .` CN/EN punctuation toggle.
+            - **Liquid-glass Control Center & Acrylic Tray**: 3 themes (`CrimsonObsidian`, `AmethystNight`, `IvoryGold`), bilingual Zh/En UI, crystal decanter live memory gauge, refractive crystal lens sliders, Windows 11 Acrylic tray menu, reserved local upgrade modal.
+            - **Game Shield**: Safe English pass-through and fallback on strict anti-cheat / exclusive fullscreen; zero DLL injection or hooks.
+
+            ### Downloads
+            - `DaimonIME-Setup-${{ github.ref_name }}-x64.exe` — Recommended one-click Windows installer (registers x64 + x86 TSF DLLs & logon tasks).
+            - `daimon-ime-windows-x64.zip` — Portable archive with `install.ps1` / `uninstall.ps1`.
+            - `SHA256SUMS.txt` — SHA-256 verification checksums.
+
+            ### Quick Start
+            1. Run `DaimonIME-Setup-${{ github.ref_name }}-x64.exe`.
+            2. Switch input method with **`Win + Space` → Daimon IME**.
+            3. Right-click the tray icon or open **Daimon IME 控制中心** to customize themes, schemes, and AI translation.
           files: |
-            daimon-ime-windows-x64.zip
-            SHA256SUMS.txt
+            release/DaimonIME-Setup-*.exe
+            release/daimon-ime-windows-x64.zip
+            release/SHA256SUMS.txt

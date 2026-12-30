@@ -41,7 +41,7 @@ fn main() {
     let manifest_path = out_dir.join("daimon.manifest");
     let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.1.0.0" processorArchitecture="*" name="DaimonOpenSource.DaimonIme.Daemon" type="win32"/>
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="DaimonOpenSource.DaimonIme.Daemon" type="win32"/>
   <description>Daimon IME Daemon</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -67,8 +67,8 @@ fn main() {
     let rc_content = format!(
         r#"1 24 "{manifest_esc}"
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
 FILEOS 0x40004L
 FILETYPE 0x1L
 BEGIN
@@ -78,12 +78,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Daimon Open Source\0"
       VALUE "FileDescription", "Daimon IME Core Daemon\0"
-      VALUE "FileVersion", "0.1.0.0\0"
+      VALUE "FileVersion", "1.0.0.0\0"
       VALUE "InternalName", "daimon-daemon.exe\0"
       VALUE "LegalCopyright", "Copyright (c) 2026 Daimon Contributors (Apache-2.0)\0"
       VALUE "OriginalFilename", "daimon-daemon.exe\0"
       VALUE "ProductName", "Daimon IME\0"
-      VALUE "ProductVersion", "0.1.0.0\0"
+      VALUE "ProductVersion", "1.0.0.0\0"
     END
   END
   BLOCK "VarFileInfo"
