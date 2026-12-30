@@ -51,6 +51,9 @@ if (-not $Silent) {
 
 # Remove scheduled logon tasks if present.
 foreach ($taskName in @("DaimonImeDaemon", "DaimonImeBootSync")) {
+    if (Get-Command Unregister-ScheduledTask -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+    }
     schtasks.exe /Delete /F /TN $taskName 2>$null | Out-Null
 }
 

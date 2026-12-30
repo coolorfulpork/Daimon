@@ -158,15 +158,17 @@ if (-not $NoAutoStart) {
     $SyncExe = Join-Path $InstallDir "daimon-sync.exe"
     $CurrentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 
-    # Register least-privilege (non-elevated) logon tasks.
-    $null = schtasks.exe /Create /F /TN "DaimonImeDaemon" /SC ONLOGON /RL LIMITED /RU "$CurrentUser" /TR "`"$DaemonExe`""
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to create DaimonImeDaemon logon task."
-    }
-    $null = schtasks.exe /Create /F /TN "DaimonImeBootSync" /SC ONLOGON /RL LIMITED /RU "$CurrentUser" /TR "`"$SyncExe`" --boot-delay 15"
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to create DaimonImeBootSync logon task."
-    }
+    # Register least-privilege (non-elevated) logon tasks using structured cmdlets
+    # to avoid Windows PowerShell 5.1 schtasks.exe quoting issues on paths with spaces.
+    $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $CurrentUser
+    $Principal = New-ScheduledTaskPrincipal -UserId $CurrentUser -LogonType Interactive -RunLevel Limited
+    $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+
+    $DaemonAction = New-ScheduledTaskAction -Execute $DaemonExe
+    Register-ScheduledTask -TaskName "DaimonImeDaemon" -Action $DaemonAction -Trigger $Trigger -Principal $Principal -Settings $Settings -Force | Out-Null
+
+    $SyncAction = New-ScheduledTaskAction -Execute $SyncExe -Argument "--boot-delay 15"
+    Register-ScheduledTask -TaskName "DaimonImeBootSync" -Action $SyncAction -Trigger $Trigger -Principal $Principal -Settings $Settings -Force | Out-Null
 }
 
 if (-not $Silent) {
