@@ -9,6 +9,7 @@ mod game_shield;
 mod motion;
 mod pipe_server;
 mod security;
+mod tray;
 
 use app_memory::AppMemory;
 use aux_provider::{AuxConfig, AuxKind, AuxProvider, AuxSlot};
@@ -21,7 +22,7 @@ use game_shield::{diagnose_foreground, GameShieldMonitor, HandshakeRegistry};
 use pipe_server::{run_pipe_server, DaemonMetrics};
 use security::default_pipe_name;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::System::Console::{
@@ -314,11 +315,7 @@ fn main() {
 
     let ui_handle = ui.as_ref().map(|u| {
         let h = u.handle();
-        h.update_appearance(
-            &daemon_cfg.theme,
-            daemon_cfg.caret_smoothness,
-            &daemon_cfg.candidate_layout,
-        );
+        h.update_appearance(candidate_ui::CandidateAppearance::from_config(&daemon_cfg));
         h
     });
     let mut shield_monitor = if !opts.headless && daemon_cfg.game_shield {
@@ -346,6 +343,28 @@ fn main() {
         custom_snapshot_loaded,
     ));
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let config_generation = Arc::new(AtomicU64::new(1));
+    let mut tray_icon = if !opts.headless && !opts.demo_ui {
+        match tray::TrayIcon::start(
+            data_dir.clone(),
+            opts.pipe_name.clone(),
+            Arc::clone(&engine),
+            Arc::clone(&aux_provider),
+            ui_handle.clone(),
+            Arc::clone(&config_generation),
+            Arc::clone(&stop_flag),
+        ) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                log_diag("tray.start_failed", None, Some(-1));
+                attach_parent_console_if_needed();
+                eprintln!("warning: system tray disabled: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let server_res = run_pipe_server(
         &opts.pipe_name,
@@ -357,8 +376,13 @@ fn main() {
         Arc::clone(&aux_provider),
         metrics,
         ui_handle,
+        config_generation,
         stop_flag,
     );
+
+    if let Some(ref mut t) = tray_icon {
+        t.shutdown();
+    }
 
     aux_provider.shutdown();
     if let Some(ref mut monitor) = shield_monitor {

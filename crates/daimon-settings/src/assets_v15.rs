@@ -117,10 +117,11 @@ pub fn build_combined_mark_bgra(
     for i in 0..sil_a.len() {
         let off = i * 4;
         if rim_a[i] > 0 {
-            blend(&mut out[off..off + 4], rim_rgb.0, rim_rgb.1, rim_rgb.2, (rim_a[i] as f32 * 0.90) as u8);
+            let boost = (rim_a[i] as f32 * 1.15).min(255.0) as u8;
+            blend(&mut out[off..off + 4], rim_rgb.0, rim_rgb.1, rim_rgb.2, boost);
         }
         if sil_a[i] > 0 {
-            blend(&mut out[off..off + 4], 6, 5, 9, sil_a[i]);
+            blend(&mut out[off..off + 4], 10, 8, 15, sil_a[i]);
         }
     }
     out

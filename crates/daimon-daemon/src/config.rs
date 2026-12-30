@@ -33,12 +33,19 @@ pub struct DaemonConfig {
     pub theme: String,
     pub candidate_layout: String,
     pub caret_smoothness: u8,
+    pub glass_opacity: u8,
+    pub page_size: u8,
+    pub candidate_font_size: u8,
+    pub candidate_radius: u8,
     pub ai_provider: String,
     pub translate_target_lang: String,
     pub ai_endpoint: String,
     pub ai_model: String,
     pub api_key_dpapi_hex: String,
     pub aux_auto_debounce_ms: u32,
+    pub ai_timeout_ms: u32,
+    pub ai_continuation_enabled: bool,
+    pub ai_cache_enabled: bool,
 }
 
 impl Default for DaemonConfig {
@@ -54,12 +61,19 @@ impl Default for DaemonConfig {
             theme: "crimson_obsidian".to_owned(),
             candidate_layout: "horizontal".to_owned(),
             caret_smoothness: 2,
+            glass_opacity: 82,
+            page_size: 7,
+            candidate_font_size: 16,
+            candidate_radius: 12,
             ai_provider: "deepseek".to_owned(),
             translate_target_lang: "en".to_owned(),
             ai_endpoint: String::new(),
             ai_model: String::new(),
             api_key_dpapi_hex: String::new(),
             aux_auto_debounce_ms: 0,
+            ai_timeout_ms: 4000,
+            ai_continuation_enabled: true,
+            ai_cache_enabled: true,
         }
     }
 }
@@ -148,6 +162,45 @@ impl DaemonConfig {
                         cfg.caret_smoothness = v.clamp(1, 3);
                     }
                 }
+                "glass_opacity" => {
+                    if let Ok(v) = val.trim().parse::<u8>() {
+                        cfg.glass_opacity = v.clamp(50, 95);
+                    }
+                }
+                "page_size" => {
+                    if let Ok(v) = val.trim().parse::<u8>() {
+                        cfg.page_size = match v {
+                            5 => 5,
+                            9 => 9,
+                            _ => 7,
+                        };
+                    }
+                }
+                "candidate_font_size" => {
+                    if let Ok(v) = val.trim().parse::<u8>() {
+                        cfg.candidate_font_size = v.clamp(14, 20);
+                    }
+                }
+                "candidate_radius" => {
+                    if let Ok(v) = val.trim().parse::<u8>() {
+                        cfg.candidate_radius = v.clamp(6, 20);
+                    }
+                }
+                "ai_timeout_ms" => {
+                    if let Ok(ms) = val.trim().parse::<u32>() {
+                        cfg.ai_timeout_ms = ms.clamp(2000, 15000);
+                    }
+                }
+                "ai_continuation_enabled" => {
+                    if let Some(b) = parse_bool(&val) {
+                        cfg.ai_continuation_enabled = b;
+                    }
+                }
+                "ai_cache_enabled" => {
+                    if let Some(b) = parse_bool(&val) {
+                        cfg.ai_cache_enabled = b;
+                    }
+                }
                 "ai_provider" => {
                     let trimmed = val.trim();
                     if !trimmed.is_empty() {
@@ -195,12 +248,19 @@ impl DaemonConfig {
              theme = \"{}\"\n\
              candidate_layout = \"{}\"\n\
              caret_smoothness = {}\n\
+             glass_opacity = {}\n\
+             page_size = {}\n\
+             candidate_font_size = {}\n\
+             candidate_radius = {}\n\
              ai_provider = \"{}\"\n\
              translate_target_lang = \"{}\"\n\
              ai_endpoint = \"{}\"\n\
              ai_model = \"{}\"\n\
              api_key_dpapi_hex = \"{}\"\n\
-             aux_auto_debounce_ms = {}\n",
+             aux_auto_debounce_ms = {}\n\
+             ai_timeout_ms = {}\n\
+             ai_continuation_enabled = {}\n\
+             ai_cache_enabled = {}\n",
             self.offline_only,
             format_scheme(self.scheme),
             self.fuzzy_pinyin,
@@ -211,12 +271,19 @@ impl DaemonConfig {
             escape_toml_string(&self.theme),
             escape_toml_string(&self.candidate_layout),
             self.caret_smoothness.clamp(1, 3),
+            self.glass_opacity.clamp(50, 95),
+            self.page_size,
+            self.candidate_font_size.clamp(14, 20),
+            self.candidate_radius.clamp(6, 20),
             escape_toml_string(&self.ai_provider),
             escape_toml_string(&self.translate_target_lang),
             escape_toml_string(&self.ai_endpoint),
             escape_toml_string(&self.ai_model),
             escape_toml_string(&self.api_key_dpapi_hex),
             self.aux_auto_debounce_ms,
+            self.ai_timeout_ms.clamp(2000, 15000),
+            self.ai_continuation_enabled,
+            self.ai_cache_enabled,
         )
     }
 
@@ -235,6 +302,7 @@ impl DaemonConfig {
         engine_cfg.fuzzy_pinyin = self.fuzzy_pinyin;
         engine_cfg.enable_typo_correction = self.enable_typo_correction;
         engine_cfg.mixed_english = self.mixed_english;
+        engine_cfg.max_candidates = self.page_size.clamp(5, 9) as usize;
         engine_cfg
     }
 }
@@ -431,6 +499,9 @@ fn parse_scheme(val: &str) -> Option<PinyinScheme> {
         "xiaohe" => Some(PinyinScheme::Xiaohe),
         "ziranma" => Some(PinyinScheme::Ziranma),
         "microsoft" | "ms" => Some(PinyinScheme::Microsoft),
+        "wubi86" | "wubi" => Some(PinyinScheme::Wubi86),
+        "japanese" | "jp" | "romaji" => Some(PinyinScheme::JapaneseRomaji),
+        "korean" | "kr" | "hangul" => Some(PinyinScheme::Korean2Set),
         _ => None,
     }
 }
@@ -442,6 +513,9 @@ fn format_scheme(scheme: PinyinScheme) -> &'static str {
         PinyinScheme::Xiaohe => "xiaohe",
         PinyinScheme::Ziranma => "ziranma",
         PinyinScheme::Microsoft => "microsoft",
+        PinyinScheme::Wubi86 => "wubi86",
+        PinyinScheme::JapaneseRomaji => "japanese",
+        PinyinScheme::Korean2Set => "korean",
     }
 }
 
@@ -481,12 +555,19 @@ mod tests {
             theme: "aurelia_gold".to_owned(),
             candidate_layout: "vertical".to_owned(),
             caret_smoothness: 3,
+            glass_opacity: 72,
+            page_size: 9,
+            candidate_font_size: 18,
+            candidate_radius: 16,
             ai_provider: "openai".to_owned(),
             translate_target_lang: "ja".to_owned(),
             ai_endpoint: "https://api.example.com/v1/chat/completions".to_owned(),
             ai_model: "gpt-4o-mini".to_owned(),
             api_key_dpapi_hex: "01020304abcdef".to_owned(),
             aux_auto_debounce_ms: 350,
+            ai_timeout_ms: 6000,
+            ai_continuation_enabled: false,
+            ai_cache_enabled: false,
         };
         let toml = cfg.to_toml();
         let parsed = DaemonConfig::parse_toml(&toml);
@@ -566,6 +647,7 @@ mod tests {
             ai_model: "model-x".to_owned(),
             api_key_dpapi_hex: "deadbeef".to_owned(),
             aux_auto_debounce_ms: 0,
+            ..DaemonConfig::default()
         };
         let saved = cfg.save(&dir).expect("first save");
         assert!(saved.exists());

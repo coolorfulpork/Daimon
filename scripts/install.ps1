@@ -31,15 +31,20 @@ function Assert-NoReparsePoint {
     }
 }
 
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public static class DaimonNativeMove {
-    public const int MOVEFILE_DELAY_UNTIL_REBOOT = 0x4;
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, int dwFlags);
+function Register-PendingDelete {
+    param([string]$FilePath)
+    try {
+        $regPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager"
+        $existing = @()
+        try {
+            $val = (Get-ItemProperty -Path $regPath -Name "PendingFileRenameOperations" -ErrorAction Stop).PendingFileRenameOperations
+            if ($val) { $existing = @($val) }
+        } catch {}
+        $entry = "\??\$FilePath"
+        $updated = $existing + @($entry, "")
+        Set-ItemProperty -Path $regPath -Name "PendingFileRenameOperations" -Value ([string[]]$updated) -Type MultiString
+    } catch {}
 }
-"@
 
 function Copy-WithLockedFallback {
     param(
@@ -57,7 +62,7 @@ function Copy-WithLockedFallback {
         $stamp = Get-Date -Format "yyyyMMddHHmmss"
         $backup = "$Destination.old.$stamp"
         Rename-Item -LiteralPath $Destination -NewName (Split-Path -Leaf $backup) -Force
-        [void][DaimonNativeMove]::MoveFileExW($backup, $null, [DaimonNativeMove]::MOVEFILE_DELAY_UNTIL_REBOOT)
+        Register-PendingDelete -FilePath $backup
         Copy-Item -LiteralPath $Source -Destination $Destination -Force
         return $true
     }
@@ -190,9 +195,6 @@ if (-not $NoAutoStart) {
     if (-not $Silent) {
         try {
             Start-ScheduledTask -TaskName "DaimonImeDaemon" -ErrorAction SilentlyContinue
-        } catch {}
-        try {
-            Start-Process -FilePath "explorer.exe" -ArgumentList "`"$SettingsExe`"" | Out-Null
         } catch {}
     }
 }

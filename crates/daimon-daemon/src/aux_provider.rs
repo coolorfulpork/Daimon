@@ -211,6 +211,8 @@ pub struct AuxConfig {
     pub api_key_dpapi_hex: String,
     pub aux_auto_debounce_ms: u32,
     pub timeout_ms: i32,
+    pub continuation_enabled: bool,
+    pub cache_enabled: bool,
 }
 
 impl AuxConfig {
@@ -226,7 +228,9 @@ impl AuxConfig {
             ai_model: cfg.ai_model.trim().to_owned(),
             api_key_dpapi_hex: cfg.api_key_dpapi_hex.trim().to_owned(),
             aux_auto_debounce_ms: cfg.aux_auto_debounce_ms,
-            timeout_ms: DEFAULT_HTTP_TIMEOUT_MS,
+            timeout_ms: cfg.ai_timeout_ms.clamp(2000, 15000) as i32,
+            continuation_enabled: cfg.ai_continuation_enabled,
+            cache_enabled: cfg.ai_cache_enabled,
         }
     }
 
@@ -312,8 +316,19 @@ impl AuxProvider {
 
     /// Hot-updates runtime AI configuration (offline flag, endpoint, model, DPAPI key, target lang).
     pub fn update_config(&self, config: AuxConfig) {
+        let should_clear_cache = self.config.read().ok().is_some_and(|old| {
+            !config.cache_enabled
+                || old.ai_endpoint != config.ai_endpoint
+                || old.ai_model != config.ai_model
+                || old.translate_target_lang != config.translate_target_lang
+        });
         if let Ok(mut g) = self.config.write() {
             *g = config;
+        }
+        if should_clear_cache {
+            if let Ok(mut c) = self.cache.lock() {
+                c.entries.clear();
+            }
         }
         self.generation.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut st) = self.active_state.lock() {
@@ -333,6 +348,8 @@ impl AuxProvider {
                 api_key_dpapi_hex: String::new(),
                 aux_auto_debounce_ms: 0,
                 timeout_ms: DEFAULT_HTTP_TIMEOUT_MS,
+                continuation_enabled: true,
+                cache_enabled: true,
             })
     }
 
@@ -521,19 +538,34 @@ impl AuxProvider {
             source_text: source_text.to_owned(),
         };
 
-        // 1. Check 256-entry LRU cache first (0ms / 0 token).
-        if let Ok(mut guard) = self.cache.lock() {
-            if let Some(cached) = guard.get(&cache_key) {
-                let slot = AuxSlot::ready(kind, cached, target_lang);
-                self.set_active_state(AuxActiveState {
-                    client_id,
-                    generation: gen,
-                    source_text: source_text.to_owned(),
-                    slot: slot.clone(),
-                    committable: true,
-                });
-                log_diag("aux.cache_hit", Some(0), Some(0));
-                return slot;
+        // 0. Block continuation if explicitly disabled by user.
+        if kind == AuxKind::Continuation && !cfg.continuation_enabled {
+            let slot = AuxSlot::notice(kind, "续写已关", target_lang);
+            self.set_active_state(AuxActiveState {
+                client_id,
+                generation: gen,
+                source_text: source_text.to_owned(),
+                slot: slot.clone(),
+                committable: false,
+            });
+            return slot;
+        }
+
+        // 1. Check 256-entry LRU cache first (0ms / 0 token) when caching is enabled.
+        if cfg.cache_enabled {
+            if let Ok(mut guard) = self.cache.lock() {
+                if let Some(cached) = guard.get(&cache_key) {
+                    let slot = AuxSlot::ready(kind, cached, target_lang);
+                    self.set_active_state(AuxActiveState {
+                        client_id,
+                        generation: gen,
+                        source_text: source_text.to_owned(),
+                        slot: slot.clone(),
+                        committable: true,
+                    });
+                    log_diag("aux.cache_hit", Some(0), Some(0));
+                    return slot;
+                }
             }
         }
 
@@ -673,15 +705,17 @@ fn run_aux_worker(
 
         match result {
             Ok(text) => {
-                if let Ok(mut c) = cache.lock() {
-                    c.put(
-                        AuxCacheKey {
-                            kind: job.kind,
-                            target_lang: job.target_lang.clone(),
-                            source_text: job.source_text.clone(),
-                        },
-                        text.clone(),
-                    );
+                if config.cache_enabled {
+                    if let Ok(mut c) = cache.lock() {
+                        c.put(
+                            AuxCacheKey {
+                                kind: job.kind,
+                                target_lang: job.target_lang.clone(),
+                                source_text: job.source_text.clone(),
+                            },
+                            text.clone(),
+                        );
+                    }
                 }
                 let slot = AuxSlot::ready(job.kind, text, job.target_lang);
                 let mut should_update_ui = false;
@@ -1478,6 +1512,8 @@ mod tests {
             api_key_dpapi_hex: "deadbeef".to_owned(),
             aux_auto_debounce_ms: 0,
             timeout_ms: 500,
+            continuation_enabled: true,
+            cache_enabled: true,
         };
         let provider = AuxProvider::new(cfg);
 
@@ -1520,6 +1556,8 @@ mod tests {
             api_key_dpapi_hex: String::new(),
             aux_auto_debounce_ms: 0,
             timeout_ms: 500,
+            continuation_enabled: true,
+            cache_enabled: true,
         };
         let provider = AuxProvider::new(cfg);
         provider.insert_cache(AuxKind::Translation, "en", "你好", "Hello");

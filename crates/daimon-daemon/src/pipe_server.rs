@@ -162,6 +162,7 @@ pub fn run_pipe_server(
     aux_provider: Arc<AuxProvider>,
     metrics: Arc<DaemonMetrics>,
     ui: Option<CandidateUiHandle>,
+    config_generation: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let pipe_name_w = HSTRING::from(pipe_name);
@@ -189,9 +190,9 @@ pub fn run_pipe_server(
     };
 
     let active_client_id = Arc::new(AtomicU64::new(0));
-    let config_generation = Arc::new(AtomicU64::new(1));
     let habits_dirty = Arc::new(AtomicBool::new(false));
     let last_habit_save = Arc::new(Mutex::new(Instant::now()));
+    let last_ws_trim = Arc::new(Mutex::new(Instant::now()));
     let next_client_id = AtomicU64::new(1);
     let data_dir_shared = Arc::new(data_dir);
     let mut first_instance = true;
@@ -252,6 +253,7 @@ pub fn run_pipe_server(
         let cfg_gen_clone = Arc::clone(&config_generation);
         let dirty_clone = Arc::clone(&habits_dirty);
         let last_save_clone = Arc::clone(&last_habit_save);
+        let last_trim_clone = Arc::clone(&last_ws_trim);
         let ui_clone = ui.clone();
         let stop_clone = Arc::clone(&stop_flag);
         let _ = thread::Builder::new()
@@ -271,6 +273,7 @@ pub fn run_pipe_server(
                     cfg_gen_clone,
                     dirty_clone,
                     last_save_clone,
+                    last_trim_clone,
                     ui_clone,
                     stop_clone,
                 );
@@ -362,6 +365,7 @@ fn handle_client(
     config_generation: Arc<AtomicU64>,
     habits_dirty: Arc<AtomicBool>,
     last_habit_save: Arc<Mutex<Instant>>,
+    last_ws_trim: Arc<Mutex<Instant>>,
     ui: Option<CandidateUiHandle>,
     stop_flag: Arc<AtomicBool>,
 ) {
@@ -448,6 +452,7 @@ fn handle_client(
                     ));
                     session.set_typo_correction(ecfg.enable_typo_correction);
                     session.set_mixed_english(ecfg.mixed_english);
+                    session.set_page_size(ecfg.max_candidates);
                     synced_config_gen = cur_cfg_gen;
                 }
                 let ctrl_or_alt = (ev.modifiers & (modifiers::CTRL | modifiers::ALT)) != 0;
@@ -477,6 +482,7 @@ fn handle_client(
                     ));
                     session.set_typo_correction(ecfg.enable_typo_correction);
                     session.set_mixed_english(ecfg.mixed_english);
+                    session.set_page_size(ecfg.max_candidates);
                     synced_config_gen = cur_cfg_gen;
                 }
                 active_client_id.store(client_id, Ordering::Release);
@@ -584,6 +590,24 @@ fn handle_client(
                     if !is_password && response_has_commit(&resp) {
                         habits_dirty.store(true, Ordering::Release);
                         maybe_flush_habits(&engine, &habits_dirty, &last_habit_save, false);
+                    }
+                    if session.composition().is_none() {
+                        if let Ok(mut lt) = last_ws_trim.lock() {
+                            if lt.elapsed().as_secs() >= 4 && query_working_set_kb() > 20 * 1024 {
+                                *lt = Instant::now();
+                                unsafe {
+                                    use windows::Win32::System::Memory::{
+                                        SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS,
+                                    };
+                                    let _ = SetProcessWorkingSetSizeEx(
+                                        GetCurrentProcess(),
+                                        usize::MAX,
+                                        usize::MAX,
+                                        SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+                                    );
+                                }
+                            }
+                        }
                     }
 
                     if let IpcResponse::StateUpdate {
@@ -729,9 +753,7 @@ fn handle_client(
                 metrics.update_flags(cfg.offline_only, cfg.game_shield);
                 if let Some(ref handle) = ui {
                     handle.update_appearance(
-                        &cfg.theme,
-                        cfg.caret_smoothness,
-                        &cfg.candidate_layout,
+                        crate::candidate_ui::CandidateAppearance::from_config(&cfg),
                     );
                 }
                 config_generation.fetch_add(1, Ordering::AcqRel);

@@ -243,13 +243,20 @@ impl LatticeDecoder {
         config: &DecoderConfig,
     ) -> DecodeResult {
         let raw_trimmed = raw_input.trim();
-        let input = raw_trimmed.to_ascii_lowercase();
-        if input.is_empty() {
+        if raw_trimmed.is_empty() {
             return DecodeResult {
                 candidates: Vec::new(),
                 formatted_preedit: String::new(),
             };
         }
+        if config.scheme.is_alt_scheme() {
+            return crate::alt_schemes::decode_alt_scheme(
+                raw_trimmed,
+                config.scheme,
+                config.max_candidates,
+            );
+        }
+        let input = raw_trimmed.to_ascii_lowercase();
 
         let is_english_like =
             config.mixed_english && config.scheme == PinyinScheme::FullPinyin && looks_like_english(raw_trimmed);
@@ -333,8 +340,9 @@ impl LatticeDecoder {
             }
 
             // 2b. Single adjacent transposition across the full string (handles cross-boundary swaps like `nhiao` -> `nihao`).
+            // Skipped when exact full match already succeeded or on long sentences (>10 chars) to prevent typing lag.
             let bytes = input.as_bytes();
-            if bytes.len() >= 2 && bytes.len() <= 16 {
+            if !has_exact_full && bytes.len() >= 2 && bytes.len() <= 10 {
                 for i in 0..bytes.len() - 1 {
                     if bytes[i] == bytes[i + 1] {
                         continue;
@@ -1100,7 +1108,11 @@ fn build_syllable_lattice(input: &str, config: &DecoderConfig) -> Vec<Vec<Syllab
         }
 
         // 3. In-syllable typo correction edges (adjacent transposition & QWERTY neighbor substitution).
-        if config.enable_typo_correction {
+        // On long sentences (>10 chars), only probe typo variants at positions without an exact len>=2 syllable.
+        let has_exact_multi = by_pos[pos]
+            .iter()
+            .any(|t| !t.is_abbrev && !t.is_typo && (t.end - t.start) >= 2);
+        if config.enable_typo_correction && (n <= 10 || !has_exact_multi) {
             for len in 2..=max_len {
                 let slice = &input[pos..pos + len];
                 let sb = slice.as_bytes();
@@ -1187,6 +1199,9 @@ fn build_syllable_lattice(input: &str, config: &DecoderConfig) -> Vec<Vec<Syllab
     by_pos
 }
 
+const MAX_VISITS_PER_START: usize = 180;
+const MAX_EDGES_PER_START: usize = 24;
+
 fn build_word_lattice(
     dict: &DictView<'_>,
     habits: Option<&HabitStore>,
@@ -1200,6 +1215,8 @@ fn build_word_lattice(
 
     for start in 0..n {
         let mut best_for_span: HashMap<(usize, String), WordEdge> = HashMap::new();
+        let mut visits = 0usize;
+        let visit_cap = if n > 10 { MAX_VISITS_PER_START } else { usize::MAX };
         expand_word_chains(
             dict,
             habits,
@@ -1207,11 +1224,19 @@ fn build_word_lattice(
             start,
             &mut chain,
             &mut initials,
+            0,
+            0,
+            visit_cap,
+            n > 10,
+            &mut visits,
             now_secs,
             &mut best_for_span,
         );
         let mut list: Vec<WordEdge> = best_for_span.into_values().collect();
         list.sort_by(|a, b| b.edge_score.cmp(&a.edge_score));
+        if n > 10 {
+            list.truncate(MAX_EDGES_PER_START);
+        }
         edges_by_pos[start] = list;
     }
 
@@ -1226,17 +1251,34 @@ fn expand_word_chains<'a>(
     cur_pos: usize,
     chain: &mut Vec<&'a SyllableToken>,
     initials: &mut String,
+    typo_count: usize,
+    abbrev_count: usize,
+    visit_cap: usize,
+    prune_long: bool,
+    visits: &mut usize,
     now_secs: u64,
     best_for_span: &mut HashMap<(usize, String), WordEdge>,
 ) {
-    if cur_pos >= tokens_by_pos.len() || chain.len() >= MAX_WORD_SYLLABLES {
+    if cur_pos >= tokens_by_pos.len()
+        || chain.len() >= MAX_WORD_SYLLABLES
+        || *visits >= visit_cap
+    {
         return;
     }
 
     for tok in &tokens_by_pos[cur_pos] {
+        if *visits >= visit_cap {
+            break;
+        }
+        let next_typos = typo_count + usize::from(tok.is_typo);
+        let next_abbrevs = abbrev_count + usize::from(tok.is_abbrev);
+        if prune_long && (next_typos > 1 || ((next_typos > 0 || next_abbrevs > 0) && chain.len() >= 4)) {
+            continue;
+        }
         let Some(first_ch) = tok.syllable.chars().next() else {
             continue;
         };
+        *visits += 1;
         initials.push(first_ch);
 
         // Prune early using O(log I) binary search on the `.ddict` initials index (and learned words).
@@ -1266,6 +1308,11 @@ fn expand_word_chains<'a>(
                 tok.end,
                 chain,
                 initials,
+                next_typos,
+                next_abbrevs,
+                visit_cap,
+                prune_long,
+                visits,
                 now_secs,
                 best_for_span,
             );
@@ -2064,5 +2111,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn long_sentence_decodes_fast_under_budget() {
+        let dict = CompiledDict::from_starter();
+        let view = dict.view();
+        let cfg = DecoderConfig {
+            scheme: PinyinScheme::FullPinyin,
+            fuzzy: FuzzyConfig::all(),
+            enable_typo_correction: true,
+            mixed_english: true,
+            max_candidates: 7,
+        };
+        let t0 = std::time::Instant::now();
+        let res = LatticeDecoder::decode(
+            &view,
+            None,
+            None,
+            "womendeshurufazaiyouxilimianyeshifeichangliuchangde",
+            1_000,
+            &cfg,
+        );
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(!res.candidates.is_empty());
+        assert!(
+            elapsed_ms < 250,
+            "long sentence decode took {elapsed_ms}ms (must stay well under 250ms)"
+        );
     }
 }

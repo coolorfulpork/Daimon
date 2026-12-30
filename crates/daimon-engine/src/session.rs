@@ -260,6 +260,14 @@ impl InputSession {
         }
     }
 
+    pub fn set_page_size(&mut self, page_size: usize) {
+        let clamped = page_size.clamp(5, 9);
+        self.page_size = clamped;
+        self.decoder_config.max_candidates = clamped;
+        self.page_index = 0;
+        self.selected_on_page = 0;
+    }
+
     pub fn habits(&self) -> Arc<Mutex<HabitStore>> {
         Arc::clone(&self.habits)
     }

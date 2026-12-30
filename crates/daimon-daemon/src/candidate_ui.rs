@@ -58,12 +58,13 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA,
-    HWND_TOPMOST, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WM_APP, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE, WM_PAINT,
-    WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    CREATESTRUCTW, GWLP_USERDATA, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, MSG,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_APP_UPDATE: u32 = WM_APP + 1;
@@ -71,7 +72,7 @@ const WM_APP_QUIT: u32 = WM_APP + 2;
 const TIMER_ANIM: usize = 1;
 const TIMER_TRIM_MEM: usize = 2;
 const ANIM_TICK_MS: u32 = 16;
-const IDLE_TRIM_MS: u32 = 15_000;
+const IDLE_TRIM_MS: u32 = 2_500;
 
 // Spring frequencies (rad/s) and motion timings per docs/MOTION_SPEC.md.
 const PILL_SPRING_OMEGA: f32 = 36.0;
@@ -102,7 +103,6 @@ const AUX_LABEL_GAP: f32 = 8.0;
 const CANDIDATE_GAP: f32 = 8.0;
 const ITEM_PAD_X: f32 = 10.0;
 const ITEM_PAD_Y: f32 = 3.0;
-const CORNER_RADIUS: f32 = 12.0;
 const GAME_CORNER_RADIUS: f32 = 6.0;
 const ITEM_RADIUS: f32 = 7.0;
 const MIN_WIDTH: f32 = 216.0;
@@ -422,6 +422,29 @@ fn draw_corner_ticks(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateAppearance {
+    pub theme: String,
+    pub layout: String,
+    pub caret_smoothness: u8,
+    pub glass_opacity: u8,
+    pub font_size: u8,
+    pub corner_radius: u8,
+}
+
+impl CandidateAppearance {
+    pub fn from_config(cfg: &crate::config::DaemonConfig) -> Self {
+        Self {
+            theme: cfg.theme.clone(),
+            layout: cfg.candidate_layout.clone(),
+            caret_smoothness: cfg.caret_smoothness.clamp(1, 3),
+            glass_opacity: cfg.glass_opacity.clamp(50, 95),
+            font_size: cfg.candidate_font_size.clamp(14, 20),
+            corner_radius: cfg.candidate_radius.clamp(6, 20),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiSnapshot {
     pub composition: Option<CompositionState>,
     pub caret: CaretRect,
@@ -432,6 +455,9 @@ pub struct UiSnapshot {
     pub theme: DaimonTheme,
     pub layout: CandidateLayout,
     pub caret_smoothness: u8,
+    pub glass_opacity: u8,
+    pub font_size: u8,
+    pub corner_radius: u8,
 }
 
 fn compute_window_dip_height_for_layout(
@@ -572,11 +598,14 @@ impl CandidateUiHandle {
         }
     }
 
-    pub fn update_appearance(&self, theme_name: &str, caret_smoothness: u8, layout_name: &str) {
+    pub fn update_appearance(&self, app: CandidateAppearance) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.theme = DaimonTheme::from_name(theme_name);
-            guard.layout = CandidateLayout::from_name(layout_name);
-            guard.caret_smoothness = caret_smoothness.clamp(1, 3);
+            guard.theme = DaimonTheme::from_name(&app.theme);
+            guard.layout = CandidateLayout::from_name(&app.layout);
+            guard.caret_smoothness = app.caret_smoothness.clamp(1, 3);
+            guard.glass_opacity = app.glass_opacity.clamp(50, 95);
+            guard.font_size = app.font_size.clamp(14, 20);
+            guard.corner_radius = app.corner_radius.clamp(6, 20);
         }
         let hwnd = HWND(self.hwnd_raw as *mut c_void);
         unsafe {
@@ -614,6 +643,9 @@ impl CandidateUi {
             theme: DaimonTheme::CrimsonObsidian,
             layout: CandidateLayout::Horizontal,
             caret_smoothness: 2,
+            glass_opacity: 82,
+            font_size: 16,
+            corner_radius: 12,
         }));
         let state_thread = Arc::clone(&state);
         let (tx, rx) = mpsc::sync_channel::<Result<isize, String>>(1);
@@ -661,6 +693,7 @@ struct WindowResources {
     mode_format: IDWriteTextFormat,
     index_format: IDWriteTextFormat,
     cand_format: IDWriteTextFormat,
+    cand_font_size: u8,
     aux_label_format: IDWriteTextFormat,
     aux_text_format: IDWriteTextFormat,
     render_target: Option<ID2D1HwndRenderTarget>,
@@ -789,11 +822,33 @@ impl WindowResources {
             mode_format,
             index_format,
             cand_format,
+            cand_font_size: 16,
             aux_label_format,
             aux_text_format,
             render_target: None,
             dpi,
         })
+    }
+
+    fn ensure_cand_font(&mut self, font_size: u8) {
+        let clamped = font_size.clamp(14, 20);
+        if self.cand_font_size == clamped {
+            return;
+        }
+        if let Ok(fmt) = unsafe {
+            self.dwrite_factory.CreateTextFormat(
+                w!("Microsoft YaHei UI"),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                clamped as f32,
+                w!("zh-cn"),
+            )
+        } {
+            self.cand_format = fmt;
+            self.cand_font_size = clamped;
+        }
     }
 
     fn ensure_target(&mut self, hwnd: HWND, width_px: u32, height_px: u32) -> Result<ID2D1HwndRenderTarget, ()> {
@@ -1115,6 +1170,7 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
         }
     }
     ws.motion.caret_x.omega = caret_omega_for_smoothness(snap.caret_smoothness);
+    ws.resources.ensure_cand_font(snap.font_size);
 
     if ws.motion.last_game_mode != Some(is_game_mode) {
         try_apply_dwm_polarity(hwnd, is_game_mode, is_light_theme);
@@ -1152,7 +1208,7 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
             .map(|(_, m)| m.widthIncludingTrailingWhitespace)
             .unwrap_or(28.0);
         let tag_extra = match item.comment.as_deref() {
-            Some("荐") => 22.0,
+            Some("荐") => 19.0,
             Some("EN") => 26.0,
             _ => 0.0,
         };
@@ -1469,7 +1525,13 @@ fn paint_window(
     };
 
     let is_game_mode = snap.mode == InputMode::GamePassThrough;
-    let pal = palette_for(snap.theme);
+    let mut pal = palette_for(snap.theme);
+    if !is_game_mode {
+        let smoke = (snap.glass_opacity.clamp(50, 95) as f32) / 100.0;
+        pal.bg.a = smoke;
+        pal.bg_top.a = (smoke - 0.04).clamp(0.42, 0.96);
+        pal.bg_bot.a = (smoke + 0.04).clamp(0.48, 0.98);
+    }
     let entrance = if is_game_mode {
         1.0
     } else {
@@ -1591,7 +1653,7 @@ fn paint_window(
     let radius = if is_game_mode {
         GAME_CORNER_RADIUS
     } else {
-        CORNER_RADIUS
+        snap.corner_radius.clamp(6, 20) as f32
     };
     let border_stroke = if is_game_mode { 1.5 } else { 1.0 };
 
@@ -1950,12 +2012,12 @@ fn paint_window(
                     .map(|(_, m)| m.widthIncludingTrailingWhitespace)
                     .unwrap_or(28.0);
                 let tag_label = match item.comment.as_deref() {
-                    Some("荐") => Some("荐"),
+                    Some("荐") => Some("✦"),
                     Some("EN") => Some("EN"),
                     _ => None,
                 };
                 let tag_w = match tag_label {
-                    Some("荐") => 18.0,
+                    Some("✦") => 15.0,
                     Some("EN") => 22.0,
                     _ => 0.0,
                 };
@@ -2224,6 +2286,13 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_SETCURSOR => {
+            if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
+                let _ = SetCursor(cur);
+            }
+            LRESULT(1)
+        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_APP_UPDATE => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
@@ -2410,10 +2479,12 @@ fn run_ui_thread(snapshot: Arc<Mutex<UiSnapshot>>, ready_tx: mpsc::SyncSender<Re
         }
     };
 
+    let arrow = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinstance.into(),
+        hCursor: arrow,
         lpszClassName: CLASS_NAME,
         ..Default::default()
     };
@@ -2545,6 +2616,9 @@ mod tests {
             theme: DaimonTheme::CrimsonObsidian,
             layout: CandidateLayout::Horizontal,
             caret_smoothness: 2,
+            glass_opacity: 82,
+            font_size: 16,
+            corner_radius: 12,
         }
     }
 

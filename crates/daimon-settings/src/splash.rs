@@ -17,7 +17,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
@@ -27,18 +27,13 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1BitmapRenderTarget, ID2D1Factory, ID2D1HwndRenderTarget,
     ID2D1SolidColorBrush, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
-    D2D1_CAP_STYLE_ROUND, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_CAP_STYLE_ROUND, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-};
-use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_METRICS,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
@@ -71,8 +66,8 @@ pub const SPLASH_HEIGHT_DIP: f32 = 520.0;
 const CORNER_RADIUS_DIP: f32 = 18.0;
 
 pub const SPLASH_DURATION_MS: u64 = 2850;
+#[cfg(test)]
 const ACT1_END_MS: u64 = 620;
-const ACT2_END_MS: u64 = 1580;
 const ACT3_END_MS: u64 = 2500;
 
 static SPLASH_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -374,8 +369,6 @@ fn try_apply_dwm_chrome(hwnd: HWND) {
 
 struct SplashResources {
     d2d_factory: ID2D1Factory,
-    dwrite_factory: IDWriteFactory,
-    phase_format: IDWriteTextFormat,
     round_stroke: Option<windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle>,
     render_target: Option<ID2D1HwndRenderTarget>,
     sil_rt: Option<ID2D1BitmapRenderTarget>,
@@ -403,23 +396,6 @@ impl SplashResources {
                 Some(&D2D1_FACTORY_OPTIONS::default()),
             )
             .map_err(|e| format!("D2D1CreateFactory failed: {e}"))?
-        };
-        let dwrite_factory: IDWriteFactory = unsafe {
-            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
-                .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?
-        };
-        let phase_format = unsafe {
-            dwrite_factory
-                .CreateTextFormat(
-                    w!("Microsoft YaHei UI"),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    11.5,
-                    w!("zh-cn"),
-                )
-                .map_err(|e| format!("CreateTextFormat(phase) failed: {e}"))?
         };
         let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
             startCap: D2D1_CAP_STYLE_ROUND,
@@ -464,8 +440,6 @@ impl SplashResources {
 
         Ok(Self {
             d2d_factory,
-            dwrite_factory,
-            phase_format,
             round_stroke,
             render_target: None,
             sil_rt: None,
@@ -577,20 +551,6 @@ impl SplashResources {
 
         self.render_target = Some(rt.clone());
         Ok(rt)
-    }
-
-    fn create_layout(&self, text: &str, max_w: f32) -> Option<(IDWriteTextLayout, DWRITE_TEXT_METRICS)> {
-        let wide: Vec<u16> = HSTRING::from(text).as_wide().to_vec();
-        let layout = unsafe {
-            self.dwrite_factory
-                .CreateTextLayout(&wide, &self.phase_format, max_w, 32.0)
-                .ok()?
-        };
-        let mut metrics = DWRITE_TEXT_METRICS::default();
-        unsafe {
-            layout.GetMetrics(&mut metrics).ok()?;
-        }
-        Some((layout, metrics))
     }
 }
 
@@ -1091,28 +1051,6 @@ fn paint_splash(hwnd: HWND, st: &mut SplashState) {
                         fill_star4(&st.res.d2d_factory, &rt, tx, ty, 9.5, &core_br);
                     }
                 }
-            }
-        }
-
-        // Subtle act caption at top center
-        let phase_txt = if elapsed_ms <= ACT1_END_MS {
-            "序 · 蚀 月 降 临"
-        } else if elapsed_ms <= ACT2_END_MS {
-            "影 · 栖 月 掣 镰"
-        } else {
-            "印 · 灵 契 成 徽"
-        };
-        if let Some((layout, metrics)) = st.res.create_layout(phase_txt, 260.0) {
-            if let Ok(pb) = rt.CreateSolidColorBrush(&color_rgba(0xE8, 0xD2, 0xD8, 0.72 * opacity), None) {
-                rt.DrawTextLayout(
-                    D2D_POINT_2F {
-                        x: cx - metrics.widthIncludingTrailingWhitespace * 0.5,
-                        y: 16.0,
-                    },
-                    &layout,
-                    &pb,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                );
             }
         }
 

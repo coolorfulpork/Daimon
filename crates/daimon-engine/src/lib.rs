@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Daimon IME core decoding engine (M2).
 
+pub mod alt_schemes;
 pub mod decoder;
 pub mod dict_format;
 pub mod english;
@@ -10,6 +11,7 @@ pub mod lexicon;
 pub mod scheme;
 pub mod session;
 
+pub use alt_schemes::{compose_korean_2set, load_optional_wubi_table, romaji_to_hiragana};
 pub use decoder::{DecodeResult, DecodedCandidate, DecoderConfig, FuzzyConfig, LatticeDecoder};
 pub use dict_format::{
     CompiledDict, DictEntry, DictFormatError, DictView, DICT_MAGIC, DICT_VERSION,
@@ -77,6 +79,7 @@ impl Engine {
 
     /// Creates an engine storing persistent user habits in a custom directory (e.g. non-C: drive).
     pub fn with_data_dir(config: EngineConfig, data_dir: PathBuf) -> Self {
+        alt_schemes::load_optional_wubi_table(&data_dir);
         let fuzzy = FuzzyConfig::from_flags(config.fuzzy_pinyin, config.enable_typo_correction);
         Self {
             config: RwLock::new(config),

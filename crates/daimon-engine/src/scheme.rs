@@ -11,22 +11,37 @@ pub enum PinyinScheme {
     Xiaohe,
     Ziranma,
     Microsoft,
+    Wubi86,
+    JapaneseRomaji,
+    Korean2Set,
 }
 
 impl PinyinScheme {
     /// Returns true if the scheme uses two-key Shuangpin encoding.
     pub fn is_shuangpin(self) -> bool {
-        !matches!(self, Self::FullPinyin)
+        matches!(self, Self::Xiaohe | Self::Ziranma | Self::Microsoft)
+    }
+
+    /// Returns true if the scheme uses a dedicated non-pinyin decoder.
+    pub fn is_alt_scheme(self) -> bool {
+        matches!(
+            self,
+            Self::Wubi86 | Self::JapaneseRomaji | Self::Korean2Set
+        )
     }
 
     /// Returns true if the given ASCII character can appear as a valid raw input
     /// character for this scheme (e.g. `;` for `ing` in Microsoft Shuangpin).
     pub fn accepts_preedit_char(self, ch: char, current_len: usize) -> bool {
-        if ch.is_ascii_lowercase() {
-            return true;
+        match self {
+            Self::Wubi86 => ch.is_ascii_lowercase(),
+            Self::JapaneseRomaji => ch.is_ascii_lowercase() || ch == '-' || ch == '\'',
+            Self::Korean2Set => ch.is_ascii_alphabetic(),
+            Self::Microsoft => {
+                ch.is_ascii_lowercase() || (ch == ';' && (current_len % 2 == 1))
+            }
+            _ => ch.is_ascii_lowercase(),
         }
-        // In Microsoft Shuangpin, ';' represents the final "ing" as the second key of a pair.
-        matches!(self, Self::Microsoft) && ch == ';' && (current_len % 2 == 1)
     }
 }
 
@@ -133,7 +148,7 @@ pub fn split_syllables(compact: &str) -> Vec<&str> {
 pub fn shuangpin_initial_candidates(scheme: PinyinScheme, ch: char) -> &'static [&'static str] {
     let c = ch.to_ascii_lowercase();
     match scheme {
-        PinyinScheme::FullPinyin => single_letter_slice(c),
+        PinyinScheme::FullPinyin | PinyinScheme::Wubi86 | PinyinScheme::JapaneseRomaji | PinyinScheme::Korean2Set => single_letter_slice(c),
         PinyinScheme::Xiaohe | PinyinScheme::Ziranma => match c {
             'u' => &["sh"],
             'i' => &["ch"],
@@ -192,7 +207,7 @@ pub fn decode_shuangpin_pair(scheme: PinyinScheme, first: char, second: char) ->
     let k2 = second.to_ascii_lowercase();
 
     match scheme {
-        PinyinScheme::FullPinyin => {
+        PinyinScheme::FullPinyin | PinyinScheme::Wubi86 | PinyinScheme::JapaneseRomaji | PinyinScheme::Korean2Set => {
             let mut buf = [0u8; 2];
             if k1.is_ascii_lowercase() && k2.is_ascii_lowercase() {
                 buf[0] = k1 as u8;
