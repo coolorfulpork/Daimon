@@ -37,7 +37,11 @@ pub struct SettingsConfig {
     pub scheme: PinyinScheme,
     pub fuzzy_pinyin: bool,
     pub enable_typo_correction: bool,
+    pub mixed_english: bool,
     pub default_mode: InputMode,
+    pub theme: String,
+    pub caret_smoothness: u8,
+    pub ai_provider: String,
     pub translate_target_lang: String,
     pub ai_endpoint: String,
     pub ai_model: String,
@@ -53,10 +57,14 @@ impl Default for SettingsConfig {
             scheme: PinyinScheme::FullPinyin,
             fuzzy_pinyin: false,
             enable_typo_correction: true,
+            mixed_english: true,
             default_mode: InputMode::Chinese,
+            theme: "crimson_obsidian".to_owned(),
+            caret_smoothness: 2,
+            ai_provider: "deepseek".to_owned(),
             translate_target_lang: "en".to_owned(),
-            ai_endpoint: String::new(),
-            ai_model: String::new(),
+            ai_endpoint: "https://api.deepseek.com/v1/chat/completions".to_owned(),
+            ai_model: "deepseek-chat".to_owned(),
             api_key_dpapi_hex: String::new(),
             aux_auto_debounce_ms: 0,
         }
@@ -139,9 +147,31 @@ impl SettingsConfig {
                         cfg.enable_typo_correction = b;
                     }
                 }
+                "mixed_english" => {
+                    if let Some(b) = parse_bool(&val) {
+                        cfg.mixed_english = b;
+                    }
+                }
                 "default_mode" => {
                     if let Some(mode) = parse_input_mode(&val) {
                         cfg.default_mode = mode;
+                    }
+                }
+                "theme" => {
+                    let trimmed = val.trim();
+                    if matches!(trimmed, "crimson_obsidian" | "aurelia_gold" | "lunar_frost") {
+                        cfg.theme = trimmed.to_owned();
+                    }
+                }
+                "caret_smoothness" => {
+                    if let Ok(v) = val.trim().parse::<u8>() {
+                        cfg.caret_smoothness = v.clamp(1, 3);
+                    }
+                }
+                "ai_provider" => {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        cfg.ai_provider = trimmed.to_owned();
                     }
                 }
                 "translate_target_lang" => {
@@ -184,7 +214,11 @@ impl SettingsConfig {
              scheme = \"{}\"\n\
              fuzzy_pinyin = {}\n\
              enable_typo_correction = {}\n\
+             mixed_english = {}\n\
              default_mode = \"{}\"\n\
+             theme = \"{}\"\n\
+             caret_smoothness = {}\n\
+             ai_provider = \"{}\"\n\
              translate_target_lang = \"{}\"\n\
              ai_endpoint = \"{}\"\n\
              ai_model = \"{}\"\n\
@@ -195,7 +229,11 @@ impl SettingsConfig {
             format_scheme(self.scheme),
             self.fuzzy_pinyin,
             self.enable_typo_correction,
+            self.mixed_english,
             format_input_mode(self.default_mode),
+            escape_toml_string(&self.theme),
+            self.caret_smoothness.clamp(1, 3),
+            escape_toml_string(&self.ai_provider),
             escape_toml_string(target_lang),
             escape_toml_string(self.ai_endpoint.trim()),
             escape_toml_string(self.ai_model.trim()),
@@ -697,7 +735,11 @@ mod tests {
             scheme: PinyinScheme::Xiaohe,
             fuzzy_pinyin: true,
             enable_typo_correction: false,
+            mixed_english: false,
             default_mode: InputMode::English,
+            theme: "aurelia_gold".to_owned(),
+            caret_smoothness: 3,
+            ai_provider: "openai".to_owned(),
             translate_target_lang: "ja".to_owned(),
             ai_endpoint: "https://api.example.com/v1/chat/completions".to_owned(),
             ai_model: "gpt-4o-mini".to_owned(),
@@ -776,7 +818,11 @@ mod tests {
             scheme: PinyinScheme::Ziranma,
             fuzzy_pinyin: true,
             enable_typo_correction: true,
+            mixed_english: true,
             default_mode: InputMode::Chinese,
+            theme: "crimson_obsidian".to_owned(),
+            caret_smoothness: 2,
+            ai_provider: "openai".to_owned(),
             translate_target_lang: "en".to_owned(),
             ai_endpoint: "https://api.openai.com/v1/chat/completions".to_owned(),
             ai_model: "gpt-4o-mini".to_owned(),

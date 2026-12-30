@@ -72,6 +72,7 @@ pub struct CandidateItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompositionState {
     pub preedit: String,
+    pub caret_pos: u16,
     pub candidates: Vec<CandidateItem>,
     pub selected: u16,
     pub page_index: u16,
@@ -107,6 +108,12 @@ pub enum IpcRequest {
     UiLessVisibility { host_renders_ui: bool },
     ReloadSnapshot { path: String },
     GetStats,
+    ReloadConfig,
+    TestAiConnection {
+        endpoint: String,
+        model: String,
+        api_key_dpapi_hex: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +128,11 @@ pub enum IpcResponse {
     },
     Ok,
     Stats(DaemonStats),
+    AiTestResult {
+        ok: bool,
+        latency_ms: u32,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +153,8 @@ const TAG_REQ_RESET: u8 = 0x05;
 const TAG_REQ_UILESS_VISIBILITY: u8 = 0x06;
 const TAG_REQ_RELOAD_SNAPSHOT: u8 = 0x07;
 const TAG_REQ_GET_STATS: u8 = 0x08;
+const TAG_REQ_RELOAD_CONFIG: u8 = 0x09;
+const TAG_REQ_TEST_AI: u8 = 0x0A;
 
 const TAG_RESP_ACK: u8 = 0x81;
 const TAG_RESP_ACTION_PASS: u8 = 0x82;
@@ -148,6 +162,7 @@ const TAG_RESP_ACTION_CONSUME: u8 = 0x83;
 const TAG_RESP_OK: u8 = 0x84;
 const TAG_RESP_STATE_UPDATE: u8 = 0x85;
 const TAG_RESP_STATS: u8 = 0x86;
+const TAG_RESP_AI_TEST_RESULT: u8 = 0x87;
 
 pub fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, DecodeError> {
     if payload.len() > MAX_FRAME_LEN {
@@ -233,6 +248,17 @@ impl IpcRequest {
                 write_str(&mut buf, path);
             }
             Self::GetStats => buf.push(TAG_REQ_GET_STATS),
+            Self::ReloadConfig => buf.push(TAG_REQ_RELOAD_CONFIG),
+            Self::TestAiConnection {
+                endpoint,
+                model,
+                api_key_dpapi_hex,
+            } => {
+                buf.push(TAG_REQ_TEST_AI);
+                write_str(&mut buf, endpoint);
+                write_str(&mut buf, model);
+                write_str(&mut buf, api_key_dpapi_hex);
+            }
         }
         buf
     }
@@ -271,6 +297,12 @@ impl IpcRequest {
                 path: cursor.read_string()?,
             },
             TAG_REQ_GET_STATS => Self::GetStats,
+            TAG_REQ_RELOAD_CONFIG => Self::ReloadConfig,
+            TAG_REQ_TEST_AI => Self::TestAiConnection {
+                endpoint: cursor.read_string()?,
+                model: cursor.read_string()?,
+                api_key_dpapi_hex: cursor.read_string()?,
+            },
             _ => return Err(DecodeError::InvalidTag(tag)),
         };
         cursor.finish()?;
@@ -313,6 +345,7 @@ impl IpcResponse {
                     Some(comp) => {
                         buf.push(1);
                         write_str(&mut buf, &comp.preedit);
+                        buf.extend_from_slice(&comp.caret_pos.to_le_bytes());
                         buf.extend_from_slice(&comp.selected.to_le_bytes());
                         buf.extend_from_slice(&comp.page_index.to_le_bytes());
                         buf.extend_from_slice(&comp.total_candidates.to_le_bytes());
@@ -337,6 +370,16 @@ impl IpcResponse {
                 buf.push(u8::from(st.offline_only));
                 buf.push(u8::from(st.game_shield_enabled));
                 buf.push(u8::from(st.custom_snapshot_loaded));
+            }
+            Self::AiTestResult {
+                ok,
+                latency_ms,
+                message,
+            } => {
+                buf.push(TAG_RESP_AI_TEST_RESULT);
+                buf.push(u8::from(*ok));
+                buf.extend_from_slice(&latency_ms.to_le_bytes());
+                write_str(&mut buf, message);
             }
         }
         buf
@@ -363,6 +406,7 @@ impl IpcResponse {
                 let has_comp = cursor.read_bool()?;
                 let composition = if has_comp {
                     let preedit = cursor.read_string()?;
+                    let caret_pos = cursor.read_u16()?;
                     let selected = cursor.read_u16()?;
                     let page_index = cursor.read_u16()?;
                     let total_candidates = cursor.read_u16()?;
@@ -375,6 +419,7 @@ impl IpcResponse {
                     }
                     Some(CompositionState {
                         preedit,
+                        caret_pos,
                         candidates,
                         selected,
                         page_index,
@@ -402,6 +447,11 @@ impl IpcResponse {
                 game_shield_enabled: cursor.read_bool()?,
                 custom_snapshot_loaded: cursor.read_bool()?,
             }),
+            TAG_RESP_AI_TEST_RESULT => Self::AiTestResult {
+                ok: cursor.read_bool()?,
+                latency_ms: cursor.read_u32()?,
+                message: cursor.read_string()?,
+            },
             _ => return Err(DecodeError::InvalidTag(tag)),
         };
         cursor.finish()?;
@@ -603,6 +653,7 @@ mod tests {
             commit_text: Some("你好".to_owned()),
             composition: Some(CompositionState {
                 preedit: "zhongwen".to_owned(),
+                caret_pos: 5,
                 candidates: vec![
                     CandidateItem {
                         text: "中文".to_owned(),
@@ -657,7 +708,30 @@ mod tests {
         assert_eq!(IpcResponse::decode(&pass.encode()).unwrap(), pass);
 
         let ok = IpcResponse::Ok;
-        assert_eq!(IpcResponse::decode(&ok.encode()).unwrap(), ok);
+        assert_eq!(
+            IpcResponse::decode(&ok.encode()).unwrap(),
+            ok
+        );
+
+        let reload_cfg = IpcRequest::ReloadConfig;
+        assert_eq!(
+            IpcRequest::decode(&reload_cfg.encode()).unwrap(),
+            reload_cfg
+        );
+
+        let test_ai = IpcRequest::TestAiConnection {
+            endpoint: "https://api.deepseek.com/v1/chat/completions".to_owned(),
+            model: "deepseek-chat".to_owned(),
+            api_key_dpapi_hex: "deadbeef".to_owned(),
+        };
+        assert_eq!(IpcRequest::decode(&test_ai.encode()).unwrap(), test_ai);
+
+        let ai_res = IpcResponse::AiTestResult {
+            ok: true,
+            latency_ms: 218,
+            message: "ok".to_owned(),
+        };
+        assert_eq!(IpcResponse::decode(&ai_res.encode()).unwrap(), ai_res);
     }
 
     #[test]

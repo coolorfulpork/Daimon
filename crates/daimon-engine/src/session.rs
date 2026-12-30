@@ -24,7 +24,11 @@ const VK_ESCAPE: u16 = 0x1B;
 const VK_SPACE: u16 = 0x20;
 const VK_PRIOR: u16 = 0x21; // Page Up
 const VK_NEXT: u16 = 0x22; // Page Down
+const VK_END: u16 = 0x23;
+const VK_HOME: u16 = 0x24;
+const VK_LEFT: u16 = 0x25;
 const VK_UP: u16 = 0x26;
+const VK_RIGHT: u16 = 0x27;
 const VK_DOWN: u16 = 0x28;
 const VK_DELETE: u16 = 0x2E;
 const VK_LSHIFT: u16 = 0xA0;
@@ -100,6 +104,7 @@ pub struct InputSession {
     is_password: bool,
     preedit: String,
     formatted_preedit: String,
+    caret_pos: usize,
     candidates: Vec<DecodedCandidate>,
     page_size: usize,
     page_index: usize,
@@ -145,6 +150,7 @@ impl InputSession {
             is_password: false,
             preedit: String::new(),
             formatted_preedit: String::new(),
+            caret_pos: 0,
             candidates: Vec::new(),
             page_size,
             page_index: 0,
@@ -235,6 +241,20 @@ impl InputSession {
 
     pub fn set_fuzzy_config(&mut self, fuzzy: FuzzyConfig) {
         self.decoder_config.fuzzy = fuzzy;
+        if !self.preedit.is_empty() {
+            self.refresh_candidates(true, HabitStore::now_secs());
+        }
+    }
+
+    pub fn set_typo_correction(&mut self, enabled: bool) {
+        self.decoder_config.enable_typo_correction = enabled;
+        if !self.preedit.is_empty() {
+            self.refresh_candidates(true, HabitStore::now_secs());
+        }
+    }
+
+    pub fn set_mixed_english(&mut self, enabled: bool) {
+        self.decoder_config.mixed_english = enabled;
         if !self.preedit.is_empty() {
             self.refresh_candidates(true, HabitStore::now_secs());
         }
@@ -474,7 +494,8 @@ impl InputSession {
             return self.consumed(Some(punct.to_owned()));
         }
 
-        // Shift + A..Z passes through as uppercase English letter.
+        // Shift + A..Z passes through when preedit is empty (preserves normal Shift+A chord behavior
+        // and prevents hijacking single capital letters); once composing, Shift+A..Z stays inside preedit.
         if shift_held {
             self.last_committed_digit = false;
             return self.passthrough();
@@ -487,7 +508,7 @@ impl InputSession {
                 h.clear_retraction_window();
             }
             let ch = (event.virtual_key as u8 + 32) as char;
-            self.preedit.push(ch);
+            self.insert_preedit_char(ch);
             self.refresh_candidates(true, now_secs);
             return self.consumed(None);
         }
@@ -574,7 +595,7 @@ impl InputSession {
                 .scheme
                 .accepts_preedit_char(';', self.preedit.len())
         {
-            self.preedit.push(';');
+            self.insert_preedit_char(';');
             self.refresh_candidates(true, now_secs);
             return self.consumed(None);
         }
@@ -591,16 +612,49 @@ impl InputSession {
 
         match event.virtual_key {
             0x41..=0x5A => {
-                if shift_held {
-                    return self.passthrough();
-                }
-                let ch = (event.virtual_key as u8 + 32) as char;
-                self.preedit.push(ch);
+                // Keep both lowercase and uppercase letters inside preedit for mixed-case English
+                // tokens (e.g. `GitHub`, `iPhone`, `Daimon`) instead of leaking to the host app.
+                let ch = if shift_held {
+                    event.virtual_key as u8 as char
+                } else {
+                    (event.virtual_key as u8 + 32) as char
+                };
+                self.insert_preedit_char(ch);
                 self.refresh_candidates(true, now_secs);
                 self.consumed(None)
             }
+            VK_LEFT => {
+                if self.caret_pos > 0 {
+                    self.caret_pos -= 1;
+                }
+                self.consumed(None)
+            }
+            VK_RIGHT => {
+                let max_pos = self.preedit.chars().count();
+                if self.caret_pos < max_pos {
+                    self.caret_pos += 1;
+                }
+                self.consumed(None)
+            }
+            VK_HOME => {
+                self.caret_pos = 0;
+                self.consumed(None)
+            }
+            VK_END => {
+                self.caret_pos = self.preedit.chars().count();
+                self.consumed(None)
+            }
             VK_BACK => {
-                self.preedit.pop();
+                self.remove_char_before_caret();
+                if self.preedit.is_empty() {
+                    self.clear_composition();
+                } else {
+                    self.refresh_candidates(true, now_secs);
+                }
+                self.consumed(None)
+            }
+            VK_DELETE => {
+                self.remove_char_at_caret();
                 if self.preedit.is_empty() {
                     self.clear_composition();
                 } else {
@@ -614,22 +668,41 @@ impl InputSession {
             }
             VK_RETURN => {
                 let raw = std::mem::take(&mut self.preedit);
+                if !self.is_password && !raw.is_empty() {
+                    if let Ok(mut h) = self.habits.lock() {
+                        h.record_english_commit(&raw, &raw, now_secs);
+                        h.break_composition_chain();
+                    }
+                }
                 self.clear_composition();
                 self.last_committed_word = None;
-                if let Ok(mut h) = self.habits.lock() {
-                    h.break_composition_chain();
-                    h.clear_retraction_window();
-                }
                 self.consumed(Some(raw))
             }
             VK_SPACE => {
                 let commit = self.commit_candidate_at(self.selected_on_page, now_secs);
                 self.consumed(commit)
             }
+            0x30 | 0x38 | 0x39 if !shift_held => {
+                let ch = event.virtual_key as u8 as char;
+                self.insert_preedit_char(ch);
+                self.refresh_candidates(true, now_secs);
+                self.consumed(None)
+            }
             0x31..=0x37 if !shift_held => {
                 let idx = (event.virtual_key - 0x31) as usize;
-                let commit = self.commit_candidate_at(idx, now_secs);
-                self.consumed(commit)
+                let has_item = self.page_index * self.page_size + idx < self.candidates.len();
+                let english_pref = self.decoder_config.mixed_english
+                    && crate::english::looks_like_english(&self.preedit)
+                    && !has_item;
+                if english_pref {
+                    let ch = event.virtual_key as u8 as char;
+                    self.insert_preedit_char(ch);
+                    self.refresh_candidates(true, now_secs);
+                    self.consumed(None)
+                } else {
+                    let commit = self.commit_candidate_at(idx, now_secs);
+                    self.consumed(commit)
+                }
             }
             VK_UP => {
                 self.move_selection(-1);
@@ -903,28 +976,43 @@ impl InputSession {
         let global_idx = self.page_index * self.page_size + index_on_page;
         if let Some(m) = self.candidates.get(global_idx).cloned() {
             let consume_len = m.matched_len.min(self.preedit.len());
-            if !self.is_password && !m.compact_key.is_empty() {
-                if let Ok(mut h) = self.habits.lock() {
-                    h.record_commit_at(
-                        &m.compact_key,
-                        &m.syllables,
-                        &m.text,
-                        self.last_committed_word.as_deref(),
-                        now_secs,
-                    );
+            if !self.is_password {
+                if !m.syllables.is_empty() && !m.compact_key.is_empty() {
+                    if let Ok(mut h) = self.habits.lock() {
+                        h.record_commit_at(
+                            &m.compact_key,
+                            &m.syllables,
+                            &m.text,
+                            self.last_committed_word.as_deref(),
+                            now_secs,
+                        );
+                    }
+                    self.last_committed_word = Some(m.text.clone());
+                } else if !m.compact_key.is_empty() {
+                    if let Ok(mut h) = self.habits.lock() {
+                        h.record_english_commit(&m.compact_key, &m.text, now_secs);
+                        h.break_composition_chain();
+                    }
+                    self.last_committed_word = None;
                 }
-                self.last_committed_word = Some(m.text.clone());
             }
 
             if consume_len >= self.preedit.len() {
                 self.clear_composition();
             } else {
                 self.preedit.drain(..consume_len);
+                self.caret_pos = self.preedit.chars().count();
                 self.refresh_candidates(true, now_secs);
             }
             Some(m.text)
         } else if self.candidates.is_empty() && index_on_page == 0 {
             let raw = std::mem::take(&mut self.preedit);
+            if !self.is_password && !raw.is_empty() {
+                if let Ok(mut h) = self.habits.lock() {
+                    h.record_english_commit(&raw, &raw, now_secs);
+                    h.break_composition_chain();
+                }
+            }
             self.clear_composition();
             self.last_committed_word = None;
             Some(raw)
@@ -1028,9 +1116,40 @@ impl InputSession {
     fn clear_composition(&mut self) {
         self.preedit.clear();
         self.formatted_preedit.clear();
+        self.caret_pos = 0;
         self.candidates.clear();
         self.page_index = 0;
         self.selected_on_page = 0;
+    }
+
+    fn insert_preedit_char(&mut self, ch: char) {
+        let len = self.preedit.chars().count();
+        let clamped = self.caret_pos.min(len);
+        let byte_idx = char_to_byte_idx(&self.preedit, clamped);
+        self.preedit.insert(byte_idx, ch);
+        self.caret_pos = clamped + 1;
+    }
+
+    fn remove_char_before_caret(&mut self) {
+        if self.caret_pos == 0 {
+            return;
+        }
+        let len = self.preedit.chars().count();
+        let pos = self.caret_pos.min(len);
+        let start = char_to_byte_idx(&self.preedit, pos - 1);
+        let end = char_to_byte_idx(&self.preedit, pos);
+        self.preedit.replace_range(start..end, "");
+        self.caret_pos = pos - 1;
+    }
+
+    fn remove_char_at_caret(&mut self) {
+        let len = self.preedit.chars().count();
+        if self.caret_pos >= len {
+            return;
+        }
+        let start = char_to_byte_idx(&self.preedit, self.caret_pos);
+        let end = char_to_byte_idx(&self.preedit, self.caret_pos + 1);
+        self.preedit.replace_range(start..end, "");
     }
 
     fn build_composition(&self) -> Option<CompositionState> {
@@ -1056,9 +1175,11 @@ impl InputSession {
         } else {
             self.formatted_preedit.clone()
         };
+        let display_caret = map_raw_caret_to_display(&display_preedit, self.caret_pos);
 
         Some(CompositionState {
             preedit: display_preedit,
+            caret_pos: display_caret.min(u16::MAX as usize) as u16,
             candidates,
             selected: self.selected_on_page as u16,
             page_index: self.page_index as u16,
@@ -1083,6 +1204,32 @@ impl InputSession {
             mode: self.mode,
         }
     }
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(idx, _)| idx)
+        .unwrap_or(s.len())
+}
+
+/// Maps a raw character caret index (excluding inserted syllable separators `'`)
+/// onto the formatted display preedit character offset.
+fn map_raw_caret_to_display(display: &str, raw_caret: usize) -> usize {
+    if raw_caret == 0 {
+        return 0;
+    }
+    let mut seen_raw = 0usize;
+    for (display_idx, ch) in display.chars().enumerate() {
+        if ch == '\'' {
+            continue;
+        }
+        if seen_raw == raw_caret {
+            return display_idx;
+        }
+        seen_raw += 1;
+    }
+    display.chars().count()
 }
 
 fn is_shift_vk(vk: u16) -> bool {

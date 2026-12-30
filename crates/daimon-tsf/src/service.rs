@@ -785,6 +785,7 @@ fn response_should_consume(resp: &IpcResponse) -> bool {
         IpcResponse::Action(KeyAction::PassThrough)
         | IpcResponse::Ack(_)
         | IpcResponse::Ok
-        | IpcResponse::Stats(_) => false,
+        | IpcResponse::Stats(_)
+        | IpcResponse::AiTestResult { .. } => false,
     }
 }

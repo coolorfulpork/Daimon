@@ -21,7 +21,7 @@ pub const IPC_PIPE_NAME: &str = r"\\.\pipe\DaimonImeIpcV1";
 pub const IPC_PIPE_SDDL: &str = "D:(A;;GRGW;;;WD)(A;;GRGW;;;AC)S:(ML;;NW;;;LW)";
 
 /// Binary IPC wire format version.
-pub const IPC_PROTOCOL_VERSION: u16 = 1;
+pub const IPC_PROTOCOL_VERSION: u16 = 3;
 
 /// Returns the session-scoped Named Pipe path for `session_id`.
 pub fn session_pipe_name(session_id: u32) -> String {

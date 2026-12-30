@@ -8,6 +8,7 @@
 //! and `HabitStore` unigram/bigram/learned-word signals in a single lattice.
 
 use crate::dict_format::DictView;
+use crate::english::{lookup_english_exact, lookup_english_prefix, looks_like_english};
 use crate::habits::HabitStore;
 use crate::scheme::{
     decode_shuangpin_pair, is_valid_syllable, lookup_valid_syllable, shuangpin_initial_candidates,
@@ -88,6 +89,7 @@ pub struct DecoderConfig {
     pub scheme: PinyinScheme,
     pub fuzzy: FuzzyConfig,
     pub enable_typo_correction: bool,
+    pub mixed_english: bool,
     pub max_candidates: usize,
 }
 
@@ -97,6 +99,7 @@ impl Default for DecoderConfig {
             scheme: PinyinScheme::FullPinyin,
             fuzzy: FuzzyConfig::from_flags(false, true),
             enable_typo_correction: true,
+            mixed_english: true,
             max_candidates: 7,
         }
     }
@@ -164,7 +167,8 @@ impl LatticeDecoder {
         now_secs: u64,
         config: &DecoderConfig,
     ) -> DecodeResult {
-        let input = raw_input.trim().to_ascii_lowercase();
+        let raw_trimmed = raw_input.trim();
+        let input = raw_trimmed.to_ascii_lowercase();
         if input.is_empty() {
             return DecodeResult {
                 candidates: Vec::new(),
@@ -172,32 +176,61 @@ impl LatticeDecoder {
             };
         }
 
+        let is_english_like =
+            config.mixed_english && config.scheme == PinyinScheme::FullPinyin && looks_like_english(raw_trimmed);
+        let has_explicit_upper_or_digit = config.scheme == PinyinScheme::FullPinyin
+            && raw_trimmed
+                .bytes()
+                .any(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+
         let mut merged: HashMap<(String, usize), DecodedCandidate> = HashMap::new();
         let mut best_full_score = i32::MIN;
-        let mut best_preedit = input.clone();
+        let mut best_preedit = if is_english_like {
+            raw_trimmed.to_owned()
+        } else {
+            input.clone()
+        };
 
-        // 1. Primary lattice pass on original input.
-        let primary = run_single_lattice(
-            dict,
-            habits,
-            prev_word,
-            &input,
-            0,
-            input.len(),
-            config.scheme.is_shuangpin(),
-            now_secs,
-            config,
-        );
-        if let Some(top) = primary.candidates.first() {
-            if top.matched_len == input.len() {
-                best_full_score = top.score;
-                best_preedit = primary.formatted_preedit;
+        // Disable aggressive QWERTY pinyin rewriting when input looks like English
+        // (e.g. `what`, `hello`, `GitHub`, `cs2`) so it never gets mangled into `wha't`.
+        let effective_config = if is_english_like {
+            DecoderConfig {
+                enable_typo_correction: false,
+                ..*config
             }
+        } else {
+            *config
+        };
+
+        // 1. Primary lattice pass on original input (skip if explicit uppercase/digit identifier).
+        if !has_explicit_upper_or_digit {
+            let primary = run_single_lattice(
+                dict,
+                habits,
+                prev_word,
+                &input,
+                0,
+                input.len(),
+                effective_config.scheme.is_shuangpin(),
+                now_secs,
+                &effective_config,
+            );
+            if let Some(top) = primary.candidates.first() {
+                if top.matched_len == input.len() {
+                    best_full_score = top.score;
+                    if !is_english_like {
+                        best_preedit = primary.formatted_preedit;
+                    }
+                }
+            }
+            merge_candidates(&mut merged, primary.candidates);
         }
-        merge_candidates(&mut merged, primary.candidates);
 
         // 2. FullPinyin whole-string typo normalization passes (duplicate collapse + cross-boundary swap).
-        if config.scheme == PinyinScheme::FullPinyin && config.enable_typo_correction {
+        if !is_english_like
+            && effective_config.scheme == PinyinScheme::FullPinyin
+            && effective_config.enable_typo_correction
+        {
             // 2a. Repeated letter collapse (e.g. `nihhaoo` -> `nihao`).
             if let Some(collapsed) = collapse_repeated_ascii(&input) {
                 if collapsed != input {
@@ -210,7 +243,7 @@ impl LatticeDecoder {
                         input.len(),
                         true,
                         now_secs,
-                        config,
+                        &effective_config,
                     );
                     if let Some(top) = res.candidates.first() {
                         if top.matched_len == input.len() && top.score > best_full_score {
@@ -243,7 +276,7 @@ impl LatticeDecoder {
                                 input.len(),
                                 true,
                                 now_secs,
-                                config,
+                                &effective_config,
                             );
                             if let Some(top) = res.candidates.first() {
                                 if top.matched_len == input.len() && top.score > best_full_score {
@@ -268,6 +301,132 @@ impl LatticeDecoder {
                 .then_with(|| b.matched_len.cmp(&a.matched_len))
                 .then_with(|| a.text.cmp(&b.text))
         });
+
+        // 3. Mixed Chinese-English candidate fusion (disabled in Shuangpin schemes where raw keys are coded pairs).
+        if config.mixed_english && config.scheme == PinyinScheme::FullPinyin {
+            let mut english_items: Vec<DecodedCandidate> = Vec::new();
+            let has_chinese_full = candidates.iter().any(|c| c.matched_len == input.len());
+
+            if has_explicit_upper_or_digit {
+                let exact_display = lookup_english_exact(&input)
+                    .filter(|_| !raw_trimmed.bytes().any(|b| b.is_ascii_uppercase()))
+                    .unwrap_or(raw_trimmed);
+                english_items.push(DecodedCandidate {
+                    text: exact_display.to_owned(),
+                    matched_len: raw_trimmed.len(),
+                    syllables: String::new(),
+                    compact_key: input.clone(),
+                    score: 10_000,
+                    comment: Some("EN".to_owned()),
+                });
+            }
+
+            if is_english_like || !has_chinese_full || lookup_english_exact(&input).is_some() {
+                for (idx, word) in lookup_english_prefix(&input, 4).into_iter().enumerate() {
+                    let display = if has_explicit_upper_or_digit && word.eq_ignore_ascii_case(raw_trimmed) {
+                        raw_trimmed.to_owned()
+                    } else {
+                        word.to_owned()
+                    };
+                    if english_items.iter().any(|e| e.text == display) {
+                        continue;
+                    }
+                    let exact = word.eq_ignore_ascii_case(&input);
+                    let habit_boost = habits
+                        .map(|h| h.english_boost(&input, &display, now_secs))
+                        .unwrap_or(0);
+                    let base = if is_english_like && exact {
+                        5_000
+                    } else if is_english_like {
+                        3_500 - (idx as i32 * 40)
+                    } else if exact && !has_chinese_full {
+                        2_000
+                    } else {
+                        // Coexist nicely with valid Chinese pinyin (e.g. `he`, `can`, `me`).
+                        -900 - (idx as i32 * 30)
+                    };
+                    english_items.push(DecodedCandidate {
+                        text: display,
+                        matched_len: raw_trimmed.len(),
+                        syllables: String::new(),
+                        compact_key: input.clone(),
+                        score: base + habit_boost,
+                        comment: Some("EN".to_owned()),
+                    });
+                }
+            }
+
+            // Ensure raw ASCII input is always selectable for English-like input or fallback.
+            if is_english_like || has_explicit_upper_or_digit {
+                let raw_str = raw_trimmed.to_owned();
+                if !english_items.iter().any(|e| e.text.eq_ignore_ascii_case(&raw_str)) {
+                    let habit_boost = habits
+                        .map(|h| h.english_boost(&input, &raw_str, now_secs))
+                        .unwrap_or(0);
+                    english_items.push(DecodedCandidate {
+                        text: raw_str,
+                        matched_len: raw_trimmed.len(),
+                        syllables: String::new(),
+                        compact_key: input.clone(),
+                        score: 3_000 + habit_boost,
+                        comment: Some("EN".to_owned()),
+                    });
+                }
+            }
+
+            // Keep English completions ordered highest-score-first so exact/prefix matches beat raw fallback.
+            english_items.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.text.cmp(&b.text)));
+
+            if is_english_like || has_explicit_upper_or_digit {
+                let has_exact_english = !english_items.is_empty()
+                    && english_items.iter().any(|e| {
+                        let el = e.text.to_ascii_lowercase();
+                        (lookup_english_exact(&el).is_some() && (el == input || (input.len() >= 3 && el.starts_with(&input))))
+                            || has_explicit_upper_or_digit
+                    });
+                if has_exact_english || !has_chinese_full {
+                    let mut combined = english_items;
+                    for c in candidates {
+                        if !combined.iter().any(|e| e.text == c.text) {
+                            combined.push(c);
+                        }
+                    }
+                    candidates = combined;
+                    best_preedit = raw_trimmed.to_owned();
+                } else {
+                    // Initialism with no English word match (e.g. `yxlm` -> `英雄联盟`):
+                    // keep Chinese initialism #1 and place raw English cleanly behind.
+                    for item in english_items {
+                        if !candidates.iter().any(|c| c.text == item.text) {
+                            candidates.push(item);
+                        }
+                    }
+                }
+            } else {
+                // Append English option cleanly inside the visible page if not already present.
+                for item in english_items {
+                    if !candidates.iter().any(|c| c.text == item.text) {
+                        candidates.push(item);
+                    }
+                }
+                // Always keep raw English token reachable on page 1 if not already in top 6.
+                let raw_str = raw_trimmed.to_owned();
+                if input.len() >= 2
+                    && !candidates.iter().take(6).any(|c| c.text == raw_str)
+                {
+                    let raw_cand = DecodedCandidate {
+                        text: raw_str,
+                        matched_len: raw_trimmed.len(),
+                        syllables: String::new(),
+                        compact_key: input.clone(),
+                        score: -950,
+                        comment: None,
+                    };
+                    let insert_at = candidates.len().min(5);
+                    candidates.insert(insert_at, raw_cand);
+                }
+            }
+        }
 
         let limit = config.max_candidates.max(1).max(32);
         candidates.truncate(limit);
@@ -825,7 +984,7 @@ fn emit_matching_words(
             .map(|h| h.unigram_boost(&compact_key, word, now_secs))
             .unwrap_or(0);
 
-        let freq_unit = (freq.clamp(1, 1200)) / 2;
+        let freq_unit = normalize_freq_score(freq);
         let edge_score = (freq_unit - SYLLABLE_BASE_COST) * (k as i32)
             - WORD_BOUNDARY_COST
             + token_penalty
@@ -885,6 +1044,19 @@ fn emit_matching_words(
                 }
             }
         }
+    }
+}
+
+fn normalize_freq_score(freq: i32) -> i32 {
+    if freq <= 0 {
+        return 0;
+    }
+    if freq <= 1200 {
+        freq / 2
+    } else {
+        // Log-compress large Rime corpus weights (up to tens of millions) into 600..=1200 / 2.
+        let extra = ((freq as f64) / 1200.0).ln().max(0.0) * 62.0;
+        ((600.0 + extra).clamp(600.0, 1200.0) as i32) / 2
     }
 }
 
@@ -1227,6 +1399,7 @@ mod tests {
             scheme: PinyinScheme::FullPinyin,
             fuzzy: FuzzyConfig::all(),
             enable_typo_correction: true,
+            mixed_english: true,
             max_candidates: 7,
         };
 
@@ -1348,5 +1521,28 @@ mod tests {
         }
         let with_ctx = LatticeDecoder::decode(&view, Some(&habits), Some("游戏"), "shijie", 2_010, &cfg);
         assert_eq!(with_ctx.candidates[0].text, "视角");
+    }
+
+    #[test]
+    fn english_words_like_what_are_not_mangled_into_pinyin_fragments() {
+        let dict = starter_dict();
+        let view = dict.view();
+        let cfg = DecoderConfig::default();
+
+        let what = LatticeDecoder::decode(&view, None, None, "what", 1_000, &cfg);
+        assert_eq!(what.formatted_preedit, "what");
+        assert_eq!(what.candidates[0].text, "what");
+
+        let wha = LatticeDecoder::decode(&view, None, None, "wha", 1_000, &cfg);
+        assert_eq!(wha.formatted_preedit, "wha");
+        assert_eq!(wha.candidates[0].text, "what");
+
+        let github = LatticeDecoder::decode(&view, None, None, "GitHub", 1_000, &cfg);
+        assert_eq!(github.formatted_preedit, "GitHub");
+        assert_eq!(github.candidates[0].text, "GitHub");
+
+        let cs2 = LatticeDecoder::decode(&view, None, None, "cs2", 1_000, &cfg);
+        assert_eq!(cs2.formatted_preedit, "cs2");
+        assert_eq!(cs2.candidates[0].text, "CS2");
     }
 }

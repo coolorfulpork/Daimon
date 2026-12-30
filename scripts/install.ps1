@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$InstallDir = "$env:ProgramFiles\DaimonIme",
     [string]$DataDir = "",
     [switch]$NoAutoStart,
@@ -53,7 +53,7 @@ function Copy-WithLockedFallback {
     try {
         Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
         return $false
-    } catch [System.IO.IOException] {
+    } catch {
         $stamp = Get-Date -Format "yyyyMMddHHmmss"
         $backup = "$Destination.old.$stamp"
         Rename-Item -LiteralPath $Destination -NewName (Split-Path -Leaf $backup) -Force
@@ -156,6 +156,7 @@ if (Test-Path -LiteralPath $RegSvr32) {
 if (-not $NoAutoStart) {
     $DaemonExe = Join-Path $InstallDir "daimon-daemon.exe"
     $SyncExe = Join-Path $InstallDir "daimon-sync.exe"
+    $SettingsExe = Join-Path $InstallDir "daimon-settings.exe"
     $CurrentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 
     # Register least-privilege (non-elevated) logon tasks using structured cmdlets
@@ -169,6 +170,31 @@ if (-not $NoAutoStart) {
 
     $SyncAction = New-ScheduledTaskAction -Execute $SyncExe -Argument "--boot-delay 15"
     Register-ScheduledTask -TaskName "DaimonImeBootSync" -Action $SyncAction -Trigger $Trigger -Principal $Principal -Settings $Settings -Force | Out-Null
+
+    # Create Start Menu shortcut for the Daimon Control Center.
+    try {
+        $ProgramsDir = [Environment]::GetFolderPath("CommonPrograms")
+        if (-not [string]::IsNullOrWhiteSpace($ProgramsDir)) {
+            $ShortcutPath = Join-Path $ProgramsDir "Daimon IME 控制中心.lnk"
+            $WshShell = New-Object -ComObject WScript.Shell
+            $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
+            $Shortcut.TargetPath = $SettingsExe
+            $Shortcut.WorkingDirectory = $InstallDir
+            $Shortcut.Description = "Daimon IME 设置与性能控制中心"
+            $Shortcut.Save()
+        }
+    } catch {
+        Write-Warning "Failed to create Start Menu shortcut: $($_.Exception.Message)"
+    }
+
+    if (-not $Silent) {
+        try {
+            Start-ScheduledTask -TaskName "DaimonImeDaemon" -ErrorAction SilentlyContinue
+        } catch {}
+        try {
+            Start-Process -FilePath "explorer.exe" -ArgumentList "`"$SettingsExe`"" | Out-Null
+        } catch {}
+    }
 }
 
 if (-not $Silent) {

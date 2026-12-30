@@ -202,7 +202,8 @@ fn main() {
             }
         };
         let mut demo_comp = CompositionState {
-            preedit: "nihao".to_owned(),
+            preedit: "ni'hao".to_owned(),
+            caret_pos: 6,
             candidates: vec![
                 CandidateItem {
                     text: "你好".to_owned(),
@@ -286,7 +287,11 @@ fn main() {
         }
     };
 
-    let ui_handle = ui.as_ref().map(|u| u.handle());
+    let ui_handle = ui.as_ref().map(|u| {
+        let h = u.handle();
+        h.update_appearance(&daemon_cfg.theme, daemon_cfg.caret_smoothness);
+        h
+    });
     let mut shield_monitor = if !opts.headless && daemon_cfg.game_shield {
         match GameShieldMonitor::start(
             Arc::clone(&handshake_registry),
@@ -315,13 +320,13 @@ fn main() {
 
     let server_res = run_pipe_server(
         &opts.pipe_name,
+        data_dir.clone(),
         Arc::clone(&engine),
         app_memory,
         game_profiles,
         handshake_registry,
         Arc::clone(&aux_provider),
         metrics,
-        daemon_cfg.game_shield,
         ui_handle,
         stop_flag,
     );

@@ -6,7 +6,10 @@
 //! WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED`) with PerMonitorV2
 //! HiDPI scaling. Plays a ~1.2 s choreography (dual-arc emblem convergence,
 //! light sweep + `DAIMON` wordmark reveal, smooth fade-out) and destroys itself
-//! immediately so steady-state memory returns to 0 MB.
+//! Retained splash configuration types and timing helpers.
+//! The rendered opening splash window now plays in `daimon-settings` when
+//! the user opens the settings dashboard.
+#![allow(dead_code)]
 
 use std::f32::consts::PI;
 use std::ffi::c_void;

@@ -121,8 +121,14 @@ pub fn parse_rime_text(text: &str) -> Vec<RimeRecord> {
         let freq = cols
             .next()
             .map(str::trim)
-            .and_then(|s| s.parse::<i32>().ok())
-            .filter(|&v| v >= 0)
+            .and_then(|s| {
+                if s.ends_with('%') {
+                    None
+                } else {
+                    s.parse::<u64>().ok()
+                }
+            })
+            .map(|v| v.min(i32::MAX as u64) as i32)
             .unwrap_or(DEFAULT_RIME_FREQ);
 
         records.push(RimeRecord {

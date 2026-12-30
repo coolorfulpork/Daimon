@@ -12,10 +12,9 @@ use compiler::{
 };
 use daimon_ipc::guids::IPC_PROTOCOL_VERSION;
 use fetcher::{
-    fetch_sources, mark_splash_shown, read_offline_only, read_splash_mode, FetchSummary,
+    ensure_default_sources, fetch_sources, read_offline_only, read_splash_mode, FetchSummary,
     SyncSourcesConfig, SyncState, DEFAULT_SYNC_SOURCES_TEMPLATE,
 };
-use splash::{run_dual_arc_splash, should_play_splash};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
@@ -32,6 +31,7 @@ const DIAG_LOG_ENV: &str = "DAIMON_DIAG_LOG";
 struct CliOptions {
     show_version: bool,
     dry_run: bool,
+    force_online: bool,
     boot_delay_secs: u64,
     silent: bool,
     demo_card: bool,
@@ -46,6 +46,7 @@ impl Default for CliOptions {
         Self {
             show_version: false,
             dry_run: false,
+            force_online: false,
             boot_delay_secs: 0,
             silent: false,
             demo_card: false,
@@ -78,6 +79,7 @@ where
         match list[i].as_str() {
             "--version" => opts.show_version = true,
             "--dry-run" => opts.dry_run = true,
+            "--force-online" => opts.force_online = true,
             "--silent" => opts.silent = true,
             "--demo-card" => opts.demo_card = true,
             "--demo-splash" => opts.demo_splash = true,
@@ -186,10 +188,16 @@ fn run_sync_pipeline(
     data_dir: &Path,
     pipe_name: &str,
     source_file: Option<&Path>,
+    force_online: bool,
     card: Option<&SyncCard>,
 ) -> Result<SyncRunResult, String> {
     let started = Instant::now();
-    let offline_only = read_offline_only(data_dir);
+    let offline_only = if force_online {
+        let _ = ensure_default_sources(data_dir);
+        false
+    } else {
+        read_offline_only(data_dir)
+    };
 
     if let Some(c) = card {
         if source_file.is_some() {
@@ -296,13 +304,8 @@ fn main() -> ExitCode {
     }
 
     if opts.demo_splash {
-        if opts.silent {
-            return ExitCode::SUCCESS;
-        }
-        return match run_dual_arc_splash() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::FAILURE,
-        };
+        // Opening splash now lives in daimon-settings; keep flag as clean no-op for compatibility.
+        return ExitCode::SUCCESS;
     }
 
     let data_dir = resolve_data_dir(opts.data_dir.as_deref());
@@ -339,13 +342,6 @@ fn main() -> ExitCode {
         thread::sleep(Duration::from_secs(opts.boot_delay_secs));
     }
 
-    let splash_mode = read_splash_mode(&data_dir);
-    let sync_state = SyncState::load_or_default(&data_dir);
-    if should_play_splash(splash_mode, sync_state.splash_shown, opts.silent) {
-        let _ = run_dual_arc_splash();
-        let _ = mark_splash_shown(&data_dir);
-    }
-
     let card = if opts.silent {
         None
     } else {
@@ -356,6 +352,7 @@ fn main() -> ExitCode {
         &data_dir,
         &pipe_name,
         opts.source_file.as_deref(),
+        opts.force_online,
         card.as_ref(),
     );
 
@@ -456,7 +453,7 @@ version: \"1.0\"\n\
                 .as_nanos()
         );
 
-        let res = run_sync_pipeline(&dir, &missing_pipe, Some(&rime_path), None)
+        let res = run_sync_pipeline(&dir, &missing_pipe, Some(&rime_path), false, None)
             .expect("e2e sync pipeline should succeed");
 
         assert_eq!(res.fetch.downloaded_count, 1);

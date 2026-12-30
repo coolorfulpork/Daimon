@@ -3,6 +3,7 @@
 
 pub mod decoder;
 pub mod dict_format;
+pub mod english;
 pub mod game_profile;
 pub mod habits;
 pub mod lexicon;
@@ -13,6 +14,7 @@ pub use decoder::{DecodeResult, DecodedCandidate, DecoderConfig, FuzzyConfig, La
 pub use dict_format::{
     CompiledDict, DictEntry, DictFormatError, DictView, DICT_MAGIC, DICT_VERSION,
 };
+pub use english::{is_english_exact, lookup_english_exact, lookup_english_prefix, looks_like_english};
 pub use game_profile::{GameProfile, GameProfileRegistry};
 pub use habits::{HabitError, HabitLoadReport, HabitStore, LastCommit, LearnedWord};
 pub use lexicon::{Lexicon, LexiconMatch};
@@ -34,6 +36,7 @@ pub struct EngineConfig {
     pub scheme: PinyinScheme,
     pub fuzzy_pinyin: bool,
     pub enable_typo_correction: bool,
+    pub mixed_english: bool,
     pub max_candidates: usize,
 }
 
@@ -43,6 +46,7 @@ impl Default for EngineConfig {
             scheme: PinyinScheme::FullPinyin,
             fuzzy_pinyin: false,
             enable_typo_correction: true,
+            mixed_english: true,
             max_candidates: 7,
         }
     }
@@ -51,8 +55,8 @@ impl Default for EngineConfig {
 /// Core engine holding the shared dictionary snapshot, user habit store, and configuration.
 #[derive(Debug)]
 pub struct Engine {
-    config: EngineConfig,
-    fuzzy: FuzzyConfig,
+    config: RwLock<EngineConfig>,
+    fuzzy: RwLock<FuzzyConfig>,
     lexicon: Arc<Lexicon>,
     dict: Arc<RwLock<Arc<CompiledDict>>>,
     habits: Arc<Mutex<HabitStore>>,
@@ -63,8 +67,8 @@ impl Engine {
     pub fn new(config: EngineConfig) -> Self {
         let fuzzy = FuzzyConfig::from_flags(config.fuzzy_pinyin, config.enable_typo_correction);
         Self {
-            config,
-            fuzzy,
+            config: RwLock::new(config),
+            fuzzy: RwLock::new(fuzzy),
             lexicon: Arc::new(Lexicon::starter()),
             dict: Arc::new(RwLock::new(session::starter_compiled_dict())),
             habits: Arc::new(Mutex::new(HabitStore::in_memory())),
@@ -75,8 +79,8 @@ impl Engine {
     pub fn with_data_dir(config: EngineConfig, data_dir: PathBuf) -> Self {
         let fuzzy = FuzzyConfig::from_flags(config.fuzzy_pinyin, config.enable_typo_correction);
         Self {
-            config,
-            fuzzy,
+            config: RwLock::new(config),
+            fuzzy: RwLock::new(fuzzy),
             lexicon: Arc::new(Lexicon::starter()),
             dict: Arc::new(RwLock::new(session::starter_compiled_dict())),
             habits: Arc::new(Mutex::new(HabitStore::load_or_new(data_dir))),
@@ -84,17 +88,30 @@ impl Engine {
     }
 
     /// Overrides the fine-grained fuzzy-pinyin configuration on this engine.
-    pub fn with_fuzzy_config(mut self, fuzzy: FuzzyConfig) -> Self {
-        self.fuzzy = fuzzy;
+    pub fn with_fuzzy_config(self, fuzzy: FuzzyConfig) -> Self {
+        if let Ok(mut g) = self.fuzzy.write() {
+            *g = fuzzy;
+        }
         self
     }
 
-    pub fn config(&self) -> &EngineConfig {
-        &self.config
+    pub fn config(&self) -> EngineConfig {
+        self.config.read().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn fuzzy_config(&self) -> FuzzyConfig {
-        self.fuzzy
+        self.fuzzy.read().map(|g| *g).unwrap_or_default()
+    }
+
+    /// Hot-updates engine scheme, fuzzy, typo correction, and mixed-English settings.
+    pub fn update_config(&self, config: EngineConfig) {
+        let fuzzy = FuzzyConfig::from_flags(config.fuzzy_pinyin, config.enable_typo_correction);
+        if let Ok(mut g) = self.config.write() {
+            *g = config;
+        }
+        if let Ok(mut g) = self.fuzzy.write() {
+            *g = fuzzy;
+        }
     }
 
     pub fn lexicon(&self) -> Arc<Lexicon> {
@@ -134,11 +151,14 @@ impl Engine {
     }
 
     pub fn decoder_config(&self) -> DecoderConfig {
+        let cfg = self.config();
+        let fuzzy = self.fuzzy_config();
         DecoderConfig {
-            scheme: self.config.scheme,
-            fuzzy: self.fuzzy,
-            enable_typo_correction: self.config.enable_typo_correction,
-            max_candidates: self.config.max_candidates,
+            scheme: cfg.scheme,
+            fuzzy,
+            enable_typo_correction: cfg.enable_typo_correction,
+            mixed_english: cfg.mixed_english,
+            max_candidates: cfg.max_candidates,
         }
     }
 
@@ -169,10 +189,11 @@ impl Engine {
 
     /// Look up candidates for a pinyin query.
     pub fn query(&self, preedit: &str) -> Vec<Candidate> {
+        let max_cands = self.config().max_candidates;
         self.decode(preedit)
             .candidates
             .into_iter()
-            .take(self.config.max_candidates)
+            .take(max_cands)
             .map(|m| Candidate {
                 text: m.text,
                 comment: m.comment,

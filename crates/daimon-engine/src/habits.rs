@@ -24,9 +24,9 @@ pub const DEFAULT_HALF_LIFE_SECS: f64 = 14.0 * 86_400.0;
 /// Maximum time gap (seconds) for consecutive commits to be combined in auto word formation.
 const AUTO_WORD_BURST_WINDOW_SECS: u64 = 30;
 /// Maximum time window (seconds) for a trailing Backspace to retract the previous commit.
-const RETRACTION_WINDOW_SECS: u64 = 15;
+const RETRACTION_WINDOW_SECS: u64 = 4;
 /// Minimum repeated observations required to promote an auto-formed phrase.
-const AUTO_WORD_THRESHOLD: u32 = 2;
+const AUTO_WORD_THRESHOLD: u32 = 1;
 
 static HABIT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -190,7 +190,7 @@ impl HabitStore {
         self.record_commit_at(pinyin, syllables, text, prev_word, Self::now_secs());
     }
 
-    /// Records a committed word at an explicit timestamp (deterministic for unit tests).
+    /// Records a committed word (Chinese, English, or mixed) at an explicit timestamp.
     pub fn record_commit_at(
         &mut self,
         pinyin: &str,
@@ -200,7 +200,25 @@ impl HabitStore {
         now_secs: u64,
     ) {
         let text = text.trim();
-        if text.is_empty() || !contains_cjk(text) {
+        let char_len = text.chars().count();
+        if text.is_empty()
+            || char_len > 32
+            || text.chars().any(|c| c.is_control() || c == '\t')
+        {
+            self.break_composition_chain();
+            return;
+        }
+
+        // Pure ASCII / English / mixed identifier commit: store under lowercase key.
+        if !contains_cjk(text) {
+            let raw_key = pinyin.trim().to_ascii_lowercase();
+            let fallback_key = text.to_ascii_lowercase();
+            let key = if !raw_key.is_empty() && raw_key.is_ascii() {
+                raw_key
+            } else {
+                fallback_key
+            };
+            self.record_english_commit(&key, text, now_secs);
             self.break_composition_chain();
             return;
         }
@@ -234,7 +252,13 @@ impl HabitStore {
         uni.penalty *= factor;
         uni.last_ts = now_secs;
 
-        // 2. Update bigram context (`prev_word -> text`) with decay.
+        // 2. Instant personal word promotion for 2..=8 char CJK words/phrases on first commit.
+        let cjk_len = text.chars().count();
+        if (2..=8).contains(&cjk_len) && !self.is_suppressed(&compact_key, text) {
+            self.promote_learned_word_with_base(&compact_key, &norm_syllables, text, 920, now_secs);
+        }
+
+        // 3. Update bigram context (`prev_word -> text`) with decay.
         if let Some(prev) = prev_word.map(str::trim).filter(|s| !s.is_empty() && contains_cjk(s)) {
             let bi = self
                 .bigrams
@@ -248,7 +272,7 @@ impl HabitStore {
             bi.last_ts = now_secs;
         }
 
-        // 3. Record last commit for potential backspace-after-commit retraction.
+        // 4. Record last commit for potential backspace-after-commit retraction.
         self.last_commit = Some(LastCommit {
             pinyin: compact_key.clone(),
             syllables: norm_syllables.clone(),
@@ -258,8 +282,57 @@ impl HabitStore {
             retracted: false,
         });
 
-        // 4. Auto word formation from consecutive short CJK commits in the same burst.
+        // 5. Auto word formation from consecutive short CJK commits in the same burst.
         self.update_auto_word_formation(&norm_syllables, text, now_secs);
+    }
+
+    /// Records a committed English or mixed-case token so repeated words rank higher.
+    pub fn record_english_commit(&mut self, raw_lower: &str, text: &str, now_secs: u64) {
+        let key = raw_lower.trim().to_ascii_lowercase();
+        let text = text.trim();
+        if key.is_empty()
+            || text.is_empty()
+            || key.chars().any(|c| c.is_control() || c == '\t')
+            || text.chars().any(|c| c.is_control() || c == '\t')
+        {
+            return;
+        }
+        self.suppressed.remove(&(key.clone(), text.to_owned()));
+        let uni = self
+            .unigrams
+            .entry((key.clone(), text.to_owned()))
+            .or_insert(UnigramRecord {
+                count: 0.0,
+                last_ts: now_secs,
+                penalty: 0.0,
+            });
+        let factor = decay_factor(uni.last_ts, now_secs, self.half_life_secs);
+        uni.count = uni.count * factor + 1.0;
+        uni.penalty *= factor;
+        uni.last_ts = now_secs;
+
+        self.last_commit = Some(LastCommit {
+            pinyin: key,
+            syllables: String::new(),
+            text: text.to_owned(),
+            prev_word: None,
+            timestamp: now_secs,
+            retracted: false,
+        });
+    }
+
+    /// Returns time-decayed habit boost for an English / mixed token.
+    pub fn english_boost(&self, raw_lower: &str, text: &str, now_secs: u64) -> i32 {
+        let key = raw_lower.trim().to_ascii_lowercase();
+        let Some(rec) = self.unigrams.get(&(key, text.to_owned())) else {
+            return 0;
+        };
+        let factor = decay_factor(rec.last_ts, now_secs, self.half_life_secs);
+        let eff_count = rec.count * factor;
+        let eff_penalty = rec.penalty * factor;
+        let pos = (eff_count.ln_1p() * 680.0).round() as i32;
+        let neg = (eff_penalty * 180.0).round() as i32;
+        pos - neg
     }
 
     /// Explicitly observes a custom phrase; promotes it into `learned_words` once
@@ -311,7 +384,8 @@ impl HabitStore {
         let text = last.text.clone();
         let prev_word = last.prev_word.clone();
 
-        // Revert unigram increment and apply demotion penalty so mistakes do not float up.
+        // Revert unigram increment and apply a gentle demotion penalty so mistakes do not float up
+        // without killing normal high-frequency words.
         let uni = self
             .unigrams
             .entry((pinyin, text.clone()))
@@ -322,7 +396,7 @@ impl HabitStore {
             });
         let factor = decay_factor(uni.last_ts, now_secs, self.half_life_secs);
         uni.count = (uni.count * factor - 1.0).max(0.0);
-        uni.penalty = uni.penalty * factor + 2.5;
+        uni.penalty = uni.penalty * factor + 0.6;
         uni.last_ts = now_secs;
 
         // Revert bigram increment if applicable.
@@ -393,8 +467,8 @@ impl HabitStore {
         let factor = decay_factor(rec.last_ts, now_secs, self.half_life_secs);
         let eff_count = rec.count * factor;
         let eff_penalty = rec.penalty * factor;
-        let pos = (eff_count.ln_1p() * 420.0).round() as i32;
-        let neg = (eff_penalty * 260.0).round() as i32;
+        let pos = (eff_count.ln_1p() * 680.0).round() as i32;
+        let neg = (eff_penalty * 180.0).round() as i32;
         pos - neg
     }
 
@@ -537,19 +611,7 @@ impl HabitStore {
         word: &str,
         now_secs: u64,
     ) {
-        let initials = extract_initials(syllables);
-        let entry = self
-            .learned_words
-            .entry((compact_key.to_owned(), word.to_owned()))
-            .or_insert_with(|| LearnedWord {
-                compact_key: compact_key.to_owned(),
-                syllables: syllables.to_owned(),
-                initials,
-                word: word.to_owned(),
-                freq: 860,
-            });
-        entry.freq = (entry.freq + 40).min(1200);
-
+        self.promote_learned_word_with_base(compact_key, syllables, word, 780, now_secs);
         let uni = self
             .unigrams
             .entry((compact_key.to_owned(), word.to_owned()))
@@ -560,6 +622,29 @@ impl HabitStore {
             });
         uni.count += 1.0;
         uni.last_ts = now_secs;
+    }
+
+    fn promote_learned_word_with_base(
+        &mut self,
+        compact_key: &str,
+        syllables: &str,
+        word: &str,
+        base_freq: i32,
+        _now_secs: u64,
+    ) {
+        let initials = extract_initials(syllables);
+        let entry = self
+            .learned_words
+            .entry((compact_key.to_owned(), word.to_owned()))
+            .or_insert_with(|| LearnedWord {
+                compact_key: compact_key.to_owned(),
+                syllables: syllables.to_owned(),
+                initials,
+                word: word.to_owned(),
+                freq: base_freq,
+            });
+        entry.freq = entry.freq.max(base_freq);
+        entry.freq = (entry.freq + 40).min(1200);
     }
 
     fn serialize(&self) -> String {
@@ -774,29 +859,39 @@ mod tests {
     }
 
     #[test]
-    fn auto_word_formation_promotes_after_two_observations() {
+    fn auto_word_formation_promotes_immediately_and_boosts_repeats() {
         let mut store = HabitStore::in_memory();
-        // First time typing "大" + "明" consecutively
+        // First time typing "大" + "明" consecutively promotes immediately.
         store.record_commit_at("da", "da", "大", None, 1_000);
         store.record_commit_at("ming", "ming", "明", Some("大"), 1_002);
-        assert!(store.lookup_learned_exact("daming").is_empty());
-
-        store.break_composition_chain();
-
-        // Second time typing "大" + "明" consecutively -> promotes to learned word!
-        store.record_commit_at("da", "da", "大", None, 2_000);
-        store.record_commit_at("ming", "ming", "明", Some("大"), 2_002);
         let learned = store.lookup_learned_exact("daming");
         assert_eq!(learned.len(), 1);
         assert_eq!(learned[0].word, "大明");
         assert_eq!(learned[0].initials, "dm");
+        let freq1 = learned[0].freq;
+
+        store.break_composition_chain();
+
+        // Second time boosts frequency further.
+        store.record_commit_at("da", "da", "大", None, 2_000);
+        store.record_commit_at("ming", "ming", "明", Some("大"), 2_002);
+        let learned2 = store.lookup_learned_exact("daming");
+        assert_eq!(learned2.len(), 1);
+        assert!(learned2[0].freq > freq1);
+    }
+
+    #[test]
+    fn english_commit_is_recorded_and_boosted() {
+        let mut store = HabitStore::in_memory();
+        store.record_commit_at("github", "", "GitHub", None, 5_000);
+        assert!(store.english_boost("github", "GitHub", 5_005) > 0);
+        assert_eq!(store.english_boost("github", "gitlab", 5_005), 0);
     }
 
     #[test]
     fn demote_or_delete_suppresses_and_removes_learned_word() {
         let mut store = HabitStore::in_memory();
-        assert!(!store.record_custom_phrase("da ming", "大明", 100));
-        assert!(store.record_custom_phrase("da ming", "大明", 101));
+        assert!(store.record_custom_phrase("da ming", "大明", 100));
         assert_eq!(store.lookup_learned_exact("daming").len(), 1);
 
         store.demote_or_delete("daming", "大明");

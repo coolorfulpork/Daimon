@@ -15,6 +15,8 @@ use std::f32::consts::TAU;
 pub const FAST_TYPING_SNAP_MS: u64 = 60;
 
 /// Sinusoidal breathing cycle period for the preedit caret (seconds).
+/// Retained for optional subtle indicator modes; the preedit caret itself stays solid.
+#[allow(dead_code)]
 pub const CARET_BREATH_PERIOD_SECS: f32 = 1.05;
 
 /// Scanning shimmer cycle period for the loading auxiliary slot (seconds).
@@ -113,6 +115,7 @@ pub fn should_glide_caret(prev_x: i32, prev_y: i32, next_x: i32, next_y: i32) ->
 
 /// Computes smooth sinusoidal breathing opacity in `[0.25, 1.0]` with a ~1.05 s period.
 /// Starts at `1.0` when `elapsed_secs == 0.0`.
+#[allow(dead_code)]
 pub fn caret_breath_alpha(elapsed_secs: f32) -> f32 {
     if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
         return 1.0;

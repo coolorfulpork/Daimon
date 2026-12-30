@@ -21,7 +21,7 @@ use std::ffi::c_void;
 use std::hash::Hash;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use windows::core::{w, HSTRING, PCWSTR};
@@ -231,7 +231,16 @@ impl AuxConfig {
     }
 
     pub fn is_api_configured(&self) -> bool {
-        !self.ai_endpoint.is_empty() && !self.api_key_dpapi_hex.is_empty()
+        if self.ai_endpoint.is_empty() {
+            return false;
+        }
+        if !self.api_key_dpapi_hex.is_empty() {
+            return true;
+        }
+        // Allow keyless requests strictly to loopback hosts (e.g. local Ollama).
+        parse_endpoint_url(&self.ai_endpoint)
+            .map(|u| is_loopback_host(&u.host))
+            .unwrap_or(false)
     }
 }
 
@@ -257,7 +266,7 @@ struct AuxJob {
 /// Asynchronous BYOK translation & continuation provider with 256-entry LRU cache
 /// and generation-based stale-response discarding.
 pub struct AuxProvider {
-    config: AuxConfig,
+    config: Arc<RwLock<AuxConfig>>,
     cache: Arc<Mutex<LruCache<AuxCacheKey, String>>>,
     offline_nmt: Arc<dyn OfflineNmtSlot>,
     generation: Arc<AtomicU64>,
@@ -272,12 +281,13 @@ impl AuxProvider {
     }
 
     pub fn with_offline_nmt(config: AuxConfig, offline_nmt: Arc<dyn OfflineNmtSlot>) -> Self {
+        let shared_cfg = Arc::new(RwLock::new(config));
         let cache = Arc::new(Mutex::new(LruCache::new(DEFAULT_LRU_CAPACITY)));
         let generation = Arc::new(AtomicU64::new(1));
         let active_state = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::channel::<AuxJob>();
 
-        let worker_cfg = config.clone();
+        let worker_cfg = Arc::clone(&shared_cfg);
         let worker_cache = Arc::clone(&cache);
         let worker_gen = Arc::clone(&generation);
         let worker_state = Arc::clone(&active_state);
@@ -290,13 +300,140 @@ impl AuxProvider {
             .ok();
 
         Self {
-            config,
+            config: shared_cfg,
             cache,
             offline_nmt,
             generation,
             active_state,
             tx: Mutex::new(Some(tx)),
             worker: Mutex::new(worker),
+        }
+    }
+
+    /// Hot-updates runtime AI configuration (offline flag, endpoint, model, DPAPI key, target lang).
+    pub fn update_config(&self, config: AuxConfig) {
+        if let Ok(mut g) = self.config.write() {
+            *g = config;
+        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut st) = self.active_state.lock() {
+            *st = None;
+        }
+    }
+
+    fn snapshot_config(&self) -> AuxConfig {
+        self.config
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| AuxConfig {
+                offline_only: true,
+                translate_target_lang: "en".to_owned(),
+                ai_endpoint: String::new(),
+                ai_model: String::new(),
+                api_key_dpapi_hex: String::new(),
+                aux_auto_debounce_ms: 0,
+                timeout_ms: DEFAULT_HTTP_TIMEOUT_MS,
+            })
+    }
+
+    /// Performs an explicit user-initiated OpenAI-compatible connectivity check.
+    /// Sends a tiny `"ping"` completion (`max_tokens: 4`, 6s timeout) and returns
+    /// `(ok, latency_ms, human_readable_zh_message)`.
+    pub fn test_connection(
+        &self,
+        endpoint: &str,
+        model: &str,
+        api_key_dpapi_hex: &str,
+    ) -> (bool, u32, String) {
+        let ep = endpoint.trim();
+        if ep.is_empty() {
+            return (false, 0, "请先选择预设或填写 API Endpoint".to_owned());
+        }
+        let parsed_url = match parse_endpoint_url(ep) {
+            Ok(u) => u,
+            Err(_) => {
+                return (
+                    false,
+                    0,
+                    "Endpoint 地址无效（须为 https:// 或本机 http://127.0.0.1）".to_owned(),
+                );
+            }
+        };
+
+        let is_local = is_loopback_host(&parsed_url.host);
+        let key_hex = api_key_dpapi_hex.trim();
+        let decrypted_guard = if !key_hex.is_empty() {
+            match dpapi_unprotect_hex(key_hex) {
+                Ok(b) => Some(b),
+                Err(_) => {
+                    return (false, 0, "API Key 解密失败，请重新粘贴并保存".to_owned());
+                }
+            }
+        } else {
+            None
+        };
+
+        let key_str = match decrypted_guard.as_ref() {
+            Some(b) => match b.as_str() {
+                Ok(s) => s.trim(),
+                Err(_) => return (false, 0, "API Key 编码异常，请重新粘贴".to_owned()),
+            },
+            None => "",
+        };
+
+        if key_str.is_empty() && !is_local {
+            return (false, 0, "请先粘贴对应的 API Key".to_owned());
+        }
+
+        let effective_model = if model.trim().is_empty() {
+            "gpt-4o-mini"
+        } else {
+            model.trim()
+        };
+        let body = format!(
+            "{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":\"ping\"}}],\"max_tokens\":4,\"temperature\":0}}",
+            json_escape(effective_model)
+        );
+
+        let started = Instant::now();
+        let res = winhttp_post_json(&parsed_url, key_str, body.as_bytes(), 6_000);
+        let latency_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        drop(decrypted_guard);
+
+        match res {
+            Ok((status, resp_body)) if (200..300).contains(&status) => {
+                let detail = std::str::from_utf8(&resp_body)
+                    .ok()
+                    .and_then(|s| parse_openai_response(s).ok())
+                    .map(|_| format!("连接成功 ({latency_ms} ms)"))
+                    .unwrap_or_else(|| format!("连接成功 HTTP {status} ({latency_ms} ms)"));
+                (true, latency_ms, detail)
+            }
+            Ok((401, _)) | Ok((403, _)) => (
+                false,
+                latency_ms,
+                "鉴权失败 (401/403)：API Key 无效或无权限".to_owned(),
+            ),
+            Ok((404, _)) => (
+                false,
+                latency_ms,
+                "地址或模型不存在 (404)：请检查 Endpoint / Model".to_owned(),
+            ),
+            Ok((429, _)) => (
+                false,
+                latency_ms,
+                "请求被限流或余额不足 (429)".to_owned(),
+            ),
+            Ok((status, _)) => (
+                false,
+                latency_ms,
+                format!("服务端返回异常状态 (HTTP {status})"),
+            ),
+            Err(_) => (
+                false,
+                latency_ms,
+                "无法连接服务器或请求超时（请检查网络/代理）".to_owned(),
+            ),
         }
     }
 
@@ -375,8 +512,9 @@ impl AuxProvider {
         source_text: &str,
         ui: Option<CandidateUiHandle>,
     ) -> AuxSlot {
+        let cfg = self.snapshot_config();
         let gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let target_lang = self.config.translate_target_lang.clone();
+        let target_lang = cfg.translate_target_lang.clone();
         let cache_key = AuxCacheKey {
             kind,
             target_lang: target_lang.clone(),
@@ -421,7 +559,7 @@ impl AuxProvider {
         }
 
         // 3. Hard offline_only gate: never touch WinHTTP.
-        if self.config.offline_only {
+        if cfg.offline_only {
             let slot = AuxSlot::notice(kind, "离线模式", target_lang);
             self.set_active_state(AuxActiveState {
                 client_id,
@@ -435,7 +573,7 @@ impl AuxProvider {
         }
 
         // 4. Require endpoint + DPAPI-encrypted API key.
-        if !self.config.is_api_configured() {
+        if !cfg.is_api_configured() {
             let slot = AuxSlot::notice(kind, "未配置API", target_lang);
             self.set_active_state(AuxActiveState {
                 client_id,
@@ -502,7 +640,7 @@ impl Drop for AuxProvider {
 
 fn run_aux_worker(
     rx: mpsc::Receiver<AuxJob>,
-    config: AuxConfig,
+    shared_config: Arc<RwLock<AuxConfig>>,
     cache: Arc<Mutex<LruCache<AuxCacheKey, String>>>,
     generation: Arc<AtomicU64>,
     active_state: Arc<Mutex<Option<AuxActiveState>>>,
@@ -512,6 +650,11 @@ fn run_aux_worker(
         if generation.load(Ordering::Acquire) != job.generation {
             continue;
         }
+
+        let config = match shared_config.read() {
+            Ok(g) => g.clone(),
+            Err(_) => continue,
+        };
 
         // Secondary defense-in-depth offline_only check before any DPAPI/WinHTTP call.
         if config.offline_only {
@@ -606,11 +749,22 @@ fn execute_openai_request(
     let parsed_url = parse_endpoint_url(&config.ai_endpoint).map_err(|_| -2)?;
 
     // Decrypt API key transiently from DPAPI hex; ZeroizingBytes wipes plaintext on drop.
-    let api_key = dpapi_unprotect_hex(&config.api_key_dpapi_hex).map_err(|_| -3)?;
-    let api_key_str = api_key.as_str().map_err(|_| -3)?.trim();
-    if api_key_str.is_empty() {
-        return Err(-3);
-    }
+    let is_local = is_loopback_host(&parsed_url.host);
+    let api_key_guard = if config.api_key_dpapi_hex.trim().is_empty() && is_local {
+        None
+    } else {
+        Some(dpapi_unprotect_hex(&config.api_key_dpapi_hex).map_err(|_| -3)?)
+    };
+    let api_key_str = match api_key_guard.as_ref() {
+        Some(g) => {
+            let s = g.as_str().map_err(|_| -3)?.trim();
+            if s.is_empty() && !is_local {
+                return Err(-3);
+            }
+            s
+        }
+        None => "",
+    };
 
     let model = if config.ai_model.is_empty() {
         "gpt-4o-mini"
@@ -625,7 +779,7 @@ fn execute_openai_request(
         req_body.as_bytes(),
         config.timeout_ms.max(500),
     )?;
-    drop(api_key);
+    drop(api_key_guard);
 
     if !(200..300).contains(&status_code) {
         return Err(status_code as i32);
@@ -794,11 +948,15 @@ fn winhttp_post_json(
 
     // Construct headers in a wide buffer that is volatile-zeroed immediately after WinHttpAddRequestHeaders.
     {
-        let mut header_wide: Vec<u16> = "Content-Type: application/json\r\nAuthorization: Bearer "
+        let mut header_wide: Vec<u16> = "Content-Type: application/json\r\n"
             .encode_utf16()
             .collect();
-        header_wide.extend(api_key.encode_utf16());
-        header_wide.extend("\r\n".encode_utf16());
+        let trimmed_key = api_key.trim();
+        if !trimmed_key.is_empty() {
+            header_wide.extend("Authorization: Bearer ".encode_utf16());
+            header_wide.extend(trimmed_key.encode_utf16());
+            header_wide.extend("\r\n".encode_utf16());
+        }
         let header_guard = ZeroizingWideBuf(header_wide);
         let added = unsafe {
             WinHttpAddRequestHeaders(

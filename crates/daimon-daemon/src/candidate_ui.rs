@@ -8,8 +8,8 @@
 
 use crate::aux_provider::AuxSlot;
 use crate::motion::{
-    caret_breath_alpha, ease_out_cubic, shimmer_phase, should_glide_caret,
-    should_snap_fast_typing, CriticallyDampedSpring,
+    ease_out_cubic, shimmer_phase, should_glide_caret, should_snap_fast_typing,
+    CriticallyDampedSpring,
 };
 use daimon_ipc::protocol::{CaretRect, CompositionState, InputMode};
 use std::ffi::c_void;
@@ -33,8 +33,9 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -47,6 +48,8 @@ use windows::Win32::Graphics::Gdi::{
     PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS};
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
@@ -60,14 +63,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const WM_APP_UPDATE: u32 = WM_APP + 1;
 const WM_APP_QUIT: u32 = WM_APP + 2;
 const TIMER_ANIM: usize = 1;
+const TIMER_TRIM_MEM: usize = 2;
 const ANIM_TICK_MS: u32 = 16;
+const IDLE_TRIM_MS: u32 = 15_000;
 
 // Spring frequencies (rad/s) and motion timings per docs/MOTION_SPEC.md.
-const PILL_SPRING_OMEGA: f32 = 38.0;
-const CARET_SPRING_OMEGA: f32 = 58.0;
-const WINDOW_GLIDE_OMEGA: f32 = 52.0;
+const PILL_SPRING_OMEGA: f32 = 36.0;
+const WINDOW_GLIDE_OMEGA: f32 = 48.0;
+const ENTRANCE_DURATION_MS: f32 = 110.0;
 const AUX_REVEAL_DURATION_MS: f32 = 140.0;
 const SPRING_SETTLE_EPS: f32 = 0.25;
+
+fn caret_omega_for_smoothness(smoothness: u8) -> f32 {
+    match smoothness {
+        1 => 62.0,
+        3 => 34.0,
+        _ => 46.0,
+    }
+}
 
 const CLASS_NAME: PCWSTR = w!("DaimonImeCandidateWindow");
 
@@ -75,19 +88,19 @@ const CLASS_NAME: PCWSTR = w!("DaimonImeCandidateWindow");
 const PAD_X: f32 = 12.0;
 const PAD_Y: f32 = 8.0;
 const PREEDIT_HEIGHT: f32 = 22.0;
-const DIVIDER_GAP: f32 = 6.0;
-const CANDIDATE_ROW_HEIGHT: f32 = 30.0;
+const DIVIDER_GAP: f32 = 7.0;
+const CANDIDATE_ROW_HEIGHT: f32 = 32.0;
 const AUX_DIVIDER_GAP: f32 = 6.0;
 const AUX_ROW_HEIGHT: f32 = 24.0;
 const AUX_LABEL_GAP: f32 = 8.0;
-const CANDIDATE_GAP: f32 = 10.0;
-const ITEM_PAD_X: f32 = 8.0;
+const CANDIDATE_GAP: f32 = 8.0;
+const ITEM_PAD_X: f32 = 10.0;
 const ITEM_PAD_Y: f32 = 3.0;
-const CORNER_RADIUS: f32 = 10.0;
+const CORNER_RADIUS: f32 = 12.0;
 const GAME_CORNER_RADIUS: f32 = 6.0;
-const ITEM_RADIUS: f32 = 6.0;
-const MIN_WIDTH: f32 = 180.0;
-const MAX_WIDTH: f32 = 760.0;
+const ITEM_RADIUS: f32 = 7.0;
+const MIN_WIDTH: f32 = 210.0;
+const MAX_WIDTH: f32 = 780.0;
 const MONITOR_MARGIN: i32 = 8;
 const CARET_OFFSET_Y: i32 = 6;
 const CARET_BAR_WIDTH: f32 = 2.0;
@@ -111,26 +124,134 @@ const fn color_rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     }
 }
 
-// Daily Guardian Glass palette.
-const BG_COLOR: D2D1_COLOR_F = color_rgb(0x1E, 0x1E, 0x24);
-const BORDER_COLOR: D2D1_COLOR_F = color_rgba(0x4C, 0x5A, 0x76, 0.92);
-const BORDER_GLOW_COLOR: D2D1_COLOR_F = color_rgba(0x88, 0xB4, 0xFA, 0.24);
-const DIVIDER_COLOR: D2D1_COLOR_F = color_rgb(0x2E, 0x2E, 0x3A);
-const PREEDIT_COLOR: D2D1_COLOR_F = color_rgb(0xC8, 0xD3, 0xF5);
-const CARET_COLOR: D2D1_COLOR_F = color_rgb(0x8A, 0xB4, 0xF8);
-const MODE_COLOR: D2D1_COLOR_F = color_rgb(0x7E, 0x86, 0x9C);
-const INDEX_COLOR: D2D1_COLOR_F = color_rgb(0x8A, 0x90, 0xA2);
-const INDEX_SEL_COLOR: D2D1_COLOR_F = color_rgb(0x8A, 0xB4, 0xF8);
-const TEXT_COLOR: D2D1_COLOR_F = color_rgb(0xF2, 0xF4, 0xF8);
-const TEXT_SEL_COLOR: D2D1_COLOR_F = color_rgb(0xFF, 0xFF, 0xFF);
-const HIGHLIGHT_BG: D2D1_COLOR_F = color_rgb(0x2F, 0x4C, 0x7A);
-const AUX_TEXT_COLOR: D2D1_COLOR_F = color_rgb(0xD4, 0xDC, 0xF0);
-const AUX_SHIMMER_COLOR: D2D1_COLOR_F = color_rgb(0x6B, 0x9B, 0xF5);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DaimonTheme {
+    #[default]
+    CrimsonObsidian,
+    AureliaGold,
+    LunarFrost,
+}
 
-// Game Tactical Strip high-contrast palette (blur disabled, crisp border).
-const GAME_BG_COLOR: D2D1_COLOR_F = color_rgb(0x12, 0x14, 0x1A);
-const GAME_BORDER_COLOR: D2D1_COLOR_F = color_rgb(0x78, 0xAE, 0xFF);
-const GAME_HIGHLIGHT_BG: D2D1_COLOR_F = color_rgb(0x26, 0x4D, 0x88);
+impl DaimonTheme {
+    pub fn from_name(name: &str) -> Self {
+        match name.trim() {
+            "aurelia_gold" => Self::AureliaGold,
+            "lunar_frost" => Self::LunarFrost,
+            _ => Self::CrimsonObsidian,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DaimonPalette {
+    bg: D2D1_COLOR_F,
+    border: D2D1_COLOR_F,
+    inner_glow: D2D1_COLOR_F,
+    divider: D2D1_COLOR_F,
+    preedit: D2D1_COLOR_F,
+    caret: D2D1_COLOR_F,
+    caret_halo: D2D1_COLOR_F,
+    mode_zh_bg: D2D1_COLOR_F,
+    mode_zh_fg: D2D1_COLOR_F,
+    mode_en_bg: D2D1_COLOR_F,
+    mode_en_fg: D2D1_COLOR_F,
+    index: D2D1_COLOR_F,
+    index_sel: D2D1_COLOR_F,
+    text: D2D1_COLOR_F,
+    text_sel: D2D1_COLOR_F,
+    pill_bg: D2D1_COLOR_F,
+    pill_border: D2D1_COLOR_F,
+    pill_accent_bar: D2D1_COLOR_F,
+    aux_text: D2D1_COLOR_F,
+    aux_label: D2D1_COLOR_F,
+    aux_shimmer: D2D1_COLOR_F,
+    game_bg: D2D1_COLOR_F,
+    game_border: D2D1_COLOR_F,
+    game_pill_bg: D2D1_COLOR_F,
+}
+
+fn palette_for(theme: DaimonTheme) -> DaimonPalette {
+    match theme {
+        DaimonTheme::CrimsonObsidian => DaimonPalette {
+            bg: color_rgb(0x11, 0x10, 0x15),
+            border: color_rgba(0x63, 0x29, 0x39, 0.95),
+            inner_glow: color_rgba(0xFF, 0x66, 0x80, 0.16),
+            divider: color_rgba(0x3E, 0x22, 0x2B, 0.85),
+            preedit: color_rgb(0xF2, 0xDC, 0xE0),
+            caret: color_rgb(0xFF, 0x57, 0x73),
+            caret_halo: color_rgba(0xFF, 0x57, 0x73, 0.28),
+            mode_zh_bg: color_rgba(0x45, 0x1A, 0x26, 0.95),
+            mode_zh_fg: color_rgb(0xF2, 0xC1, 0x66),
+            mode_en_bg: color_rgba(0x1B, 0x2A, 0x45, 0.95),
+            mode_en_fg: color_rgb(0x88, 0xB4, 0xFA),
+            index: color_rgb(0x88, 0x77, 0x80),
+            index_sel: color_rgb(0xF2, 0xC1, 0x66),
+            text: color_rgb(0xEC, 0xE4, 0xE6),
+            text_sel: color_rgb(0xFF, 0xF8, 0xF8),
+            pill_bg: color_rgb(0x3B, 0x17, 0x22),
+            pill_border: color_rgba(0xD4, 0x3F, 0x59, 0.82),
+            pill_accent_bar: color_rgb(0xFF, 0x4D, 0x6A),
+            aux_text: color_rgb(0xEC, 0xDC, 0xDF),
+            aux_label: color_rgb(0xF2, 0xC1, 0x66),
+            aux_shimmer: color_rgb(0xE8, 0x56, 0x6E),
+            game_bg: color_rgb(0x0C, 0x0B, 0x10),
+            game_border: color_rgb(0xFF, 0x4D, 0x6A),
+            game_pill_bg: color_rgb(0x4A, 0x18, 0x26),
+        },
+        DaimonTheme::AureliaGold => DaimonPalette {
+            bg: color_rgb(0x12, 0x11, 0x0F),
+            border: color_rgba(0x6E, 0x54, 0x2A, 0.95),
+            inner_glow: color_rgba(0xF2, 0xC1, 0x66, 0.16),
+            divider: color_rgba(0x3D, 0x32, 0x22, 0.85),
+            preedit: color_rgb(0xF3, 0xE8, 0xD2),
+            caret: color_rgb(0xF0, 0xBD, 0x68),
+            caret_halo: color_rgba(0xF0, 0xBD, 0x68, 0.28),
+            mode_zh_bg: color_rgba(0x3F, 0x30, 0x18, 0.95),
+            mode_zh_fg: color_rgb(0xF7, 0xD4, 0x8A),
+            mode_en_bg: color_rgba(0x21, 0x2A, 0x3A, 0.95),
+            mode_en_fg: color_rgb(0x9A, 0xC0, 0xF5),
+            index: color_rgb(0x8C, 0x81, 0x70),
+            index_sel: color_rgb(0xF7, 0xD4, 0x8A),
+            text: color_rgb(0xF0, 0xEA, 0xDE),
+            text_sel: color_rgb(0xFF, 0xFC, 0xF5),
+            pill_bg: color_rgb(0x36, 0x2A, 0x16),
+            pill_border: color_rgba(0xD4, 0x9B, 0x42, 0.82),
+            pill_accent_bar: color_rgb(0xF0, 0xBD, 0x68),
+            aux_text: color_rgb(0xEC, 0xE2, 0xCE),
+            aux_label: color_rgb(0xF0, 0xBD, 0x68),
+            aux_shimmer: color_rgb(0xD4, 0x9B, 0x42),
+            game_bg: color_rgb(0x0D, 0x0C, 0x0A),
+            game_border: color_rgb(0xF0, 0xBD, 0x68),
+            game_pill_bg: color_rgb(0x42, 0x32, 0x18),
+        },
+        DaimonTheme::LunarFrost => DaimonPalette {
+            bg: color_rgb(0x11, 0x15, 0x1E),
+            border: color_rgba(0x35, 0x52, 0x7A, 0.95),
+            inner_glow: color_rgba(0x78, 0xB4, 0xFF, 0.16),
+            divider: color_rgba(0x25, 0x33, 0x4A, 0.85),
+            preedit: color_rgb(0xD8, 0xE6, 0xF8),
+            caret: color_rgb(0x6D, 0xAE, 0xFF),
+            caret_halo: color_rgba(0x6D, 0xAE, 0xFF, 0.28),
+            mode_zh_bg: color_rgba(0x1C, 0x33, 0x54, 0.95),
+            mode_zh_fg: color_rgb(0x9C, 0xC8, 0xFF),
+            mode_en_bg: color_rgba(0x23, 0x2B, 0x3B, 0.95),
+            mode_en_fg: color_rgb(0xB8, 0xD0, 0xF0),
+            index: color_rgb(0x73, 0x84, 0x9E),
+            index_sel: color_rgb(0x9C, 0xC8, 0xFF),
+            text: color_rgb(0xEA, 0xF0, 0xF8),
+            text_sel: color_rgb(0xFF, 0xFF, 0xFF),
+            pill_bg: color_rgb(0x1C, 0x33, 0x54),
+            pill_border: color_rgba(0x5F, 0x9D, 0xF7, 0.82),
+            pill_accent_bar: color_rgb(0x78, 0xB4, 0xFF),
+            aux_text: color_rgb(0xD4, 0xE2, 0xF6),
+            aux_label: color_rgb(0x78, 0xB4, 0xFF),
+            aux_shimmer: color_rgb(0x5F, 0x9D, 0xF7),
+            game_bg: color_rgb(0x0B, 0x0E, 0x15),
+            game_border: color_rgb(0x78, 0xB4, 0xFF),
+            game_pill_bg: color_rgb(0x21, 0x3F, 0x6A),
+        },
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiSnapshot {
@@ -140,6 +261,8 @@ pub struct UiSnapshot {
     pub uiless: bool,
     pub has_focus: bool,
     pub aux_slot: Option<AuxSlot>,
+    pub theme: DaimonTheme,
+    pub caret_smoothness: u8,
 }
 
 fn compute_window_dip_height_animated(has_candidates: bool, aux_reveal_progress: f32) -> f32 {
@@ -161,20 +284,21 @@ fn compute_window_dip_height(has_candidates: bool, has_aux_slot: bool) -> f32 {
 }
 
 /// Returns `true` only when the 16 ms animation timer is actively required.
-/// Guarantees 0% idle CPU by returning `false` whenever the window is hidden or
-/// in static zero-animation mode (e.g., Game Tactical Strip).
+/// Guarantees 0% idle CPU by returning `false` whenever the window is hidden,
+/// in static zero-animation mode (e.g., Game Tactical Strip), or all springs
+/// and transitions have settled.
 fn needs_animation_timer(
     visible: bool,
     is_game_mode: bool,
     springs_settled: bool,
+    entrance_active: bool,
     aux_anim_active: bool,
     aux_loading: bool,
-    has_preedit_breath: bool,
 ) -> bool {
     if !visible || is_game_mode {
         return false;
     }
-    !springs_settled || aux_anim_active || aux_loading || has_preedit_breath
+    !springs_settled || entrance_active || aux_anim_active || aux_loading
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,6 +385,17 @@ impl CandidateUiHandle {
         }
     }
 
+    pub fn update_appearance(&self, theme_name: &str, caret_smoothness: u8) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.theme = DaimonTheme::from_name(theme_name);
+            guard.caret_smoothness = caret_smoothness.clamp(1, 3);
+        }
+        let hwnd = HWND(self.hwnd_raw as *mut c_void);
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_APP_UPDATE, WPARAM(0), LPARAM(0));
+        }
+    }
+
     pub fn hide(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.composition = None;
@@ -288,6 +423,8 @@ impl CandidateUi {
             uiless: false,
             has_focus: false,
             aux_slot: None,
+            theme: DaimonTheme::CrimsonObsidian,
+            caret_smoothness: 2,
         }));
         let state_thread = Arc::clone(&state);
         let (tx, rx) = mpsc::sync_channel::<Result<isize, String>>(1);
@@ -532,18 +669,20 @@ struct MotionState {
     win_x: CriticallyDampedSpring,
     win_y: CriticallyDampedSpring,
     win_pos_initialized: bool,
+    entrance_start: Option<Instant>,
+    entrance_progress: f32,
     last_target_pos: Option<(i32, i32)>,
     last_update_at: Option<Instant>,
     last_tick_at: Option<Instant>,
     last_preedit: String,
     last_page_index: u16,
-    caret_breath_start: Instant,
     aux_present: bool,
     aux_progress: f32,
     aux_anim_start: Option<Instant>,
     aux_anim_from: f32,
     aux_shimmer_start: Instant,
     timer_active: bool,
+    trim_timer_active: bool,
     last_game_mode: Option<bool>,
 }
 
@@ -554,23 +693,25 @@ impl MotionState {
             pill_x: CriticallyDampedSpring::new(PAD_X, PILL_SPRING_OMEGA),
             pill_w: CriticallyDampedSpring::new(0.0, PILL_SPRING_OMEGA),
             pill_initialized: false,
-            caret_x: CriticallyDampedSpring::new(PAD_X, CARET_SPRING_OMEGA),
+            caret_x: CriticallyDampedSpring::new(PAD_X, caret_omega_for_smoothness(2)),
             caret_initialized: false,
             win_x: CriticallyDampedSpring::new(0.0, WINDOW_GLIDE_OMEGA),
             win_y: CriticallyDampedSpring::new(0.0, WINDOW_GLIDE_OMEGA),
             win_pos_initialized: false,
+            entrance_start: None,
+            entrance_progress: 1.0,
             last_target_pos: None,
             last_update_at: None,
             last_tick_at: None,
             last_preedit: String::new(),
             last_page_index: 0,
-            caret_breath_start: now,
             aux_present: false,
             aux_progress: 0.0,
             aux_anim_start: None,
             aux_anim_from: 0.0,
             aux_shimmer_start: now,
             timer_active: false,
+            trim_timer_active: false,
             last_game_mode: None,
         }
     }
@@ -579,6 +720,8 @@ impl MotionState {
         self.pill_initialized = false;
         self.caret_initialized = false;
         self.win_pos_initialized = false;
+        self.entrance_start = None;
+        self.entrance_progress = 0.0;
         self.last_target_pos = None;
         self.last_tick_at = None;
         self.last_preedit.clear();
@@ -633,6 +776,24 @@ impl MotionState {
             self.last_tick_at = None;
         }
     }
+
+    fn schedule_trim_timer(&mut self, hwnd: HWND) {
+        if !self.trim_timer_active {
+            unsafe {
+                let _ = SetTimer(hwnd, TIMER_TRIM_MEM, IDLE_TRIM_MS, None);
+            }
+            self.trim_timer_active = true;
+        }
+    }
+
+    fn cancel_trim_timer(&mut self, hwnd: HWND) {
+        if self.trim_timer_active {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_TRIM_MEM);
+            }
+            self.trim_timer_active = false;
+        }
+    }
 }
 
 struct WindowState {
@@ -652,23 +813,46 @@ struct WindowState {
 fn sync_anim_timer(hwnd: HWND, ws: &mut WindowState, snap: &UiSnapshot) {
     let is_game_mode = snap.mode == InputMode::GamePassThrough;
     let aux_loading = snap.aux_slot.as_ref().is_some_and(|a| a.loading);
-    let has_preedit = snap
-        .composition
-        .as_ref()
-        .is_some_and(|c| !c.preedit.is_empty());
     let should_run = needs_animation_timer(
         ws.last_visible,
         is_game_mode,
         ws.motion.all_springs_settled(),
+        ws.motion.entrance_start.is_some(),
         ws.motion.aux_anim_start.is_some(),
         aux_loading,
-        has_preedit,
     );
     if should_run {
         ws.motion.start_timer(hwnd);
     } else {
         ws.motion.stop_timer(hwnd);
     }
+}
+
+fn measure_caret_x(
+    resources: &WindowResources,
+    preedit: &str,
+    caret_pos: usize,
+    max_preedit_w: f32,
+) -> f32 {
+    if preedit.is_empty() || caret_pos == 0 {
+        return PAD_X;
+    }
+    if let Some((layout, metrics)) =
+        resources.create_layout(preedit, &resources.preedit_format, max_preedit_w)
+    {
+        let char_count = preedit.chars().count();
+        if caret_pos >= char_count {
+            return PAD_X + metrics.widthIncludingTrailingWhitespace.min(max_preedit_w) + 1.5;
+        }
+        let utf16_pos: usize = preedit.chars().take(caret_pos).map(char::len_utf16).sum();
+        let mut pt_x = 0.0f32;
+        let mut pt_y = 0.0f32;
+        let mut hit = DWRITE_HIT_TEST_METRICS::default();
+        if unsafe { layout.HitTestTextPosition(utf16_pos as u32, false, &mut pt_x, &mut pt_y, &mut hit) }.is_ok() {
+            return PAD_X + pt_x.clamp(0.0, max_preedit_w) + 1.0;
+        }
+    }
+    PAD_X
 }
 
 fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
@@ -710,11 +894,16 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
+            if ws.last_visible {
+                ws.motion.schedule_trim_timer(hwnd);
+            }
             ws.last_visible = false;
             ws.last_rendered = None;
             return;
         }
     };
+
+    ws.motion.cancel_trim_timer(hwnd);
 
     let now = Instant::now();
     let elapsed_ms = ws
@@ -725,6 +914,18 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
     ws.motion.last_update_at = Some(now);
 
     let is_game_mode = snap.mode == InputMode::GamePassThrough;
+    let was_hidden = !ws.last_visible;
+    if was_hidden {
+        if is_game_mode {
+            ws.motion.entrance_start = None;
+            ws.motion.entrance_progress = 1.0;
+        } else {
+            ws.motion.entrance_start = Some(now);
+            ws.motion.entrance_progress = 0.0;
+        }
+    }
+    ws.motion.caret_x.omega = caret_omega_for_smoothness(snap.caret_smoothness);
+
     if ws.motion.last_game_mode != Some(is_game_mode) {
         try_apply_dwm_polarity(hwnd, is_game_mode);
         ws.motion.last_game_mode = Some(is_game_mode);
@@ -771,16 +972,20 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
 
     // Measure desired DIP width solely from preedit + top 1..7 candidates so
     // the dedicated bottom AuxSlot row never widens or shifts local candidates.
-    let badge_reserve = 40.0;
+    let badge_reserve = if comp.total_candidates as usize > comp.candidates.len() {
+        84.0
+    } else {
+        44.0
+    };
     let dip_w = (PAD_X * 2.0 + (preedit_w + badge_reserve).max(row_w)).clamp(MIN_WIDTH, MAX_WIDTH);
 
-    let fast_snap = should_snap_fast_typing(elapsed_ms) || is_game_mode || !ws.last_visible;
+    let fast_snap = should_snap_fast_typing(elapsed_ms) || is_game_mode || was_hidden;
 
     // 1. Guardian Pill Spring.
     if let Some((sel_x, sel_w)) = selected_pill {
         ws.motion.pill_x.set_target(sel_x);
         ws.motion.pill_w.set_target(sel_w);
-        if fast_snap || !ws.motion.pill_initialized || comp.page_index != ws.motion.last_page_index
+        if is_game_mode || was_hidden || !ws.motion.pill_initialized || comp.page_index != ws.motion.last_page_index
         {
             ws.motion.pill_x.snap();
             ws.motion.pill_w.snap();
@@ -791,16 +996,20 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
     }
     ws.motion.last_page_index = comp.page_index;
 
-    // 2. Preedit Smooth Caret (~65 ms critically damped glide + sinusoidal breath).
-    let max_preedit_w = (dip_w - PAD_X * 2.0 - 34.0).max(12.0);
-    let caret_target_x = PAD_X + preedit_w.min(max_preedit_w) + 1.5;
+    // 2. Always-On Smooth Gliding Preedit Caret (never blinks, never fast-snaps while visible).
+    let max_preedit_w = (dip_w - PAD_X * 2.0 - badge_reserve).max(12.0);
+    let caret_target_x = measure_caret_x(
+        &ws.resources,
+        &comp.preedit,
+        comp.caret_pos as usize,
+        max_preedit_w,
+    );
     ws.motion.caret_x.set_target(caret_target_x);
-    if fast_snap || !ws.motion.caret_initialized {
+    if is_game_mode || was_hidden || !ws.motion.caret_initialized {
         ws.motion.caret_x.snap();
         ws.motion.caret_initialized = true;
     }
     if comp.preedit != ws.motion.last_preedit {
-        ws.motion.caret_breath_start = now;
         ws.motion.last_preedit = comp.preedit.clone();
     }
 
@@ -912,6 +1121,16 @@ fn tick_animation(hwnd: HWND, ws: &mut WindowState) {
     ws.motion.win_x.step(dt);
     ws.motion.win_y.step(dt);
     ws.motion.snap_if_settled();
+
+    if let Some(ent_start) = ws.motion.entrance_start {
+        let elapsed_ms = now.saturating_duration_since(ent_start).as_secs_f32() * 1000.0;
+        let t = (elapsed_ms / ENTRANCE_DURATION_MS).clamp(0.0, 1.0);
+        ws.motion.entrance_progress = ease_out_cubic(t);
+        if t >= 1.0 {
+            ws.motion.entrance_progress = 1.0;
+            ws.motion.entrance_start = None;
+        }
+    }
 
     if let Some(anim_start) = ws.motion.aux_anim_start {
         let elapsed_ms = now.saturating_duration_since(anim_start).as_secs_f32() * 1000.0;
@@ -1032,43 +1251,53 @@ fn paint_window(
     };
 
     let is_game_mode = snap.mode == InputMode::GamePassThrough;
-    let bg_color = if is_game_mode {
-        GAME_BG_COLOR
-    } else {
-        BG_COLOR
-    };
-    let border_color = if is_game_mode {
-        GAME_BORDER_COLOR
-    } else {
-        BORDER_COLOR
-    };
-    let hi_color = if is_game_mode {
-        GAME_HIGHLIGHT_BG
-    } else {
-        HIGHLIGHT_BG
-    };
-    let caret_alpha = if is_game_mode {
+    let pal = palette_for(snap.theme);
+    let entrance = if is_game_mode {
         1.0
     } else {
-        caret_breath_alpha(ws.motion.caret_breath_start.elapsed().as_secs_f32())
+        ws.motion.entrance_progress.clamp(0.0, 1.0)
     };
-    let caret_color = D2D1_COLOR_F {
-        a: caret_alpha,
-        ..CARET_COLOR
+    let content_alpha = 0.48 + 0.52 * entrance;
+    let float_y = if is_game_mode {
+        0.0
+    } else {
+        (1.0 - entrance) * 3.5
     };
-    let aux_alpha = ws.motion.aux_progress.clamp(0.0, 1.0);
-    let aux_txt_color = D2D1_COLOR_F {
-        a: aux_alpha,
-        ..AUX_TEXT_COLOR
+
+    let scale_alpha = |c: D2D1_COLOR_F, factor: f32| D2D1_COLOR_F {
+        a: (c.a * factor).clamp(0.0, 1.0),
+        ..c
     };
-    let aux_lbl_color = D2D1_COLOR_F {
-        a: aux_alpha,
-        ..INDEX_SEL_COLOR
+
+    let bg_color = if is_game_mode { pal.game_bg } else { pal.bg };
+    let border_color = if is_game_mode {
+        pal.game_border
+    } else {
+        scale_alpha(pal.border, content_alpha)
     };
-    let aux_loading_lbl_color = D2D1_COLOR_F {
-        a: aux_alpha,
-        ..MODE_COLOR
+    let hi_color = if is_game_mode {
+        pal.game_pill_bg
+    } else {
+        scale_alpha(pal.pill_bg, content_alpha)
     };
+    let pill_border_color = if is_game_mode {
+        pal.game_border
+    } else {
+        scale_alpha(pal.pill_border, content_alpha)
+    };
+    let accent_bar_color = if is_game_mode {
+        pal.game_border
+    } else {
+        scale_alpha(pal.pill_accent_bar, content_alpha)
+    };
+    // Always-on glowing caret (alpha strictly 1.0 when settled, zero blinking).
+    let caret_color = scale_alpha(pal.caret, content_alpha);
+    let caret_halo_color = scale_alpha(pal.caret_halo, content_alpha);
+
+    let aux_alpha = (ws.motion.aux_progress * content_alpha).clamp(0.0, 1.0);
+    let aux_txt_color = scale_alpha(pal.aux_text, aux_alpha);
+    let aux_lbl_color = scale_alpha(pal.aux_label, aux_alpha);
+    let aux_loading_lbl_color = scale_alpha(pal.index, aux_alpha);
 
     let make_brush = |c: D2D1_COLOR_F| -> Option<ID2D1SolidColorBrush> {
         unsafe { rt.CreateSolidColorBrush(&c, None).ok() }
@@ -1081,12 +1310,16 @@ fn paint_window(
         Some(div_brush),
         Some(pre_brush),
         Some(caret_brush),
-        Some(mode_brush),
+        Some(caret_halo_brush),
+        Some(mode_bg_brush),
+        Some(mode_fg_brush),
         Some(idx_brush),
         Some(idx_sel_brush),
         Some(txt_brush),
         Some(txt_sel_brush),
         Some(hi_brush),
+        Some(pill_border_brush),
+        Some(accent_bar_brush),
         Some(aux_txt_brush),
         Some(aux_lbl_brush),
         Some(aux_loading_lbl_brush),
@@ -1094,20 +1327,36 @@ fn paint_window(
     ) = (
         make_brush(bg_color),
         make_brush(border_color),
-        make_brush(BORDER_GLOW_COLOR),
-        make_brush(DIVIDER_COLOR),
-        make_brush(PREEDIT_COLOR),
+        make_brush(scale_alpha(pal.inner_glow, content_alpha)),
+        make_brush(scale_alpha(pal.divider, content_alpha)),
+        make_brush(scale_alpha(pal.preedit, content_alpha)),
         make_brush(caret_color),
-        make_brush(MODE_COLOR),
-        make_brush(INDEX_COLOR),
-        make_brush(INDEX_SEL_COLOR),
-        make_brush(TEXT_COLOR),
-        make_brush(TEXT_SEL_COLOR),
+        make_brush(caret_halo_color),
+        make_brush(scale_alpha(
+            match snap.mode {
+                InputMode::English => pal.mode_en_bg,
+                _ => pal.mode_zh_bg,
+            },
+            content_alpha,
+        )),
+        make_brush(scale_alpha(
+            match snap.mode {
+                InputMode::English => pal.mode_en_fg,
+                _ => pal.mode_zh_fg,
+            },
+            content_alpha,
+        )),
+        make_brush(scale_alpha(pal.index, content_alpha)),
+        make_brush(scale_alpha(pal.index_sel, content_alpha)),
+        make_brush(scale_alpha(pal.text, content_alpha)),
+        make_brush(scale_alpha(pal.text_sel, content_alpha)),
         make_brush(hi_color),
+        make_brush(pill_border_color),
+        make_brush(accent_bar_color),
         make_brush(aux_txt_color),
         make_brush(aux_lbl_color),
         make_brush(aux_loading_lbl_color),
-        make_brush(AUX_SHIMMER_COLOR),
+        make_brush(scale_alpha(pal.aux_shimmer, content_alpha)),
     ) else {
         return false;
     };
@@ -1149,14 +1398,22 @@ fn paint_window(
         }
         rt.DrawRoundedRectangle(&outer, &border_brush, border_stroke, None);
 
-        // Preedit line + 2 px smooth breathing caret.
-        let max_preedit_w = (dip_w - PAD_X * 2.0 - 34.0).max(12.0);
+        // Preedit line + always-on smooth glowing caret.
+        let badge_reserve = if comp.total_candidates as usize > comp.candidates.len() {
+            84.0
+        } else {
+            44.0
+        };
+        let max_preedit_w = (dip_w - PAD_X * 2.0 - badge_reserve).max(12.0);
         if let Some((layout, _)) =
             ws.resources
                 .create_layout(&comp.preedit, &ws.resources.preedit_format, max_preedit_w)
         {
             rt.DrawTextLayout(
-                D2D_POINT_2F { x: PAD_X, y: PAD_Y },
+                D2D_POINT_2F {
+                    x: PAD_X,
+                    y: PAD_Y + float_y,
+                },
                 &layout,
                 &pre_brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -1168,13 +1425,26 @@ fn paint_window(
                 .motion
                 .caret_x
                 .value
-                .clamp(PAD_X, dip_w - PAD_X - 28.0);
+                .clamp(PAD_X, dip_w - PAD_X - badge_reserve + 8.0);
+            let cy_top = PAD_Y + float_y + 2.5;
+            // Soft outer halo for crisp readability without blinking.
+            let halo_rect = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: cx - 1.5,
+                    top: cy_top - 1.0,
+                    right: cx + CARET_BAR_WIDTH + 1.5,
+                    bottom: cy_top + CARET_BAR_HEIGHT + 1.0,
+                },
+                radiusX: 2.5,
+                radiusY: 2.5,
+            };
+            rt.FillRoundedRectangle(&halo_rect, &caret_halo_brush);
             let caret_rect = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: cx,
-                    top: PAD_Y + 3.0,
+                    top: cy_top,
                     right: cx + CARET_BAR_WIDTH,
-                    bottom: PAD_Y + 3.0 + CARET_BAR_HEIGHT,
+                    bottom: cy_top + CARET_BAR_HEIGHT,
                 },
                 radiusX: 1.0,
                 radiusY: 1.0,
@@ -1182,28 +1452,66 @@ fn paint_window(
             rt.FillRoundedRectangle(&caret_rect, &caret_brush);
         }
 
-        // Minimal mode tag on top-right.
+        // Mode badge pill on top-right + compact pagination hint when > 1 page.
         let mode_label = match snap.mode {
             InputMode::Chinese => "中",
             InputMode::English => "EN",
             InputMode::GamePassThrough => "G",
         };
+        let badge_w = 24.0;
+        let badge_h = 17.0;
+        let badge_x = dip_w - PAD_X - badge_w;
+        let badge_y = PAD_Y + float_y + 2.0;
+        let badge_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: badge_x,
+                top: badge_y,
+                right: badge_x + badge_w,
+                bottom: badge_y + badge_h,
+            },
+            radiusX: 5.0,
+            radiusY: 5.0,
+        };
+        rt.FillRoundedRectangle(&badge_rr, &mode_bg_brush);
         if let Some((layout, metrics)) =
             ws.resources
-                .create_layout(mode_label, &ws.resources.mode_format, 40.0)
+                .create_layout(mode_label, &ws.resources.mode_format, 24.0)
         {
-            let mx = dip_w - PAD_X - metrics.widthIncludingTrailingWhitespace;
+            let mx = badge_x + (badge_w - metrics.widthIncludingTrailingWhitespace) * 0.5;
+            let my = badge_y + (badge_h - metrics.height) * 0.5 - 0.5;
             rt.DrawTextLayout(
-                D2D_POINT_2F { x: mx, y: PAD_Y + 2.0 },
+                D2D_POINT_2F { x: mx, y: my },
                 &layout,
-                &mode_brush,
+                &mode_fg_brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
         }
 
+        let total = comp.total_candidates as usize;
+        let page_sz = comp.candidates.len().max(1);
+        if total > page_sz {
+            let pages = total.div_ceil(7.max(page_sz));
+            let page_text = format!("{}/{}", comp.page_index as usize + 1, pages.max(comp.page_index as usize + 1));
+            if let Some((layout, metrics)) =
+                ws.resources
+                    .create_layout(&page_text, &ws.resources.mode_format, 48.0)
+            {
+                let px = badge_x - 8.0 - metrics.widthIncludingTrailingWhitespace;
+                rt.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: px,
+                        y: PAD_Y + float_y + 3.0,
+                    },
+                    &layout,
+                    &idx_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+            }
+        }
+
         // Divider + candidates (top 1..7 row coordinates stay locked).
         if !comp.candidates.is_empty() {
-            let div_y = PAD_Y + PREEDIT_HEIGHT + 1.0;
+            let div_y = PAD_Y + PREEDIT_HEIGHT + 2.0;
             rt.DrawLine(
                 D2D_POINT_2F { x: PAD_X, y: div_y },
                 D2D_POINT_2F {
@@ -1215,24 +1523,39 @@ fn paint_window(
                 None,
             );
 
-            let row_top = PAD_Y + PREEDIT_HEIGHT + DIVIDER_GAP;
+            let row_top = PAD_Y + PREEDIT_HEIGHT + DIVIDER_GAP + float_y * 0.5;
             let selected = comp.selected as usize;
 
-            // Guardian Pill Spring: draw sliding selection capsule behind candidate glyphs.
+            // Guardian Pill Spring: sliding selection capsule + left 3px glowing accent bar.
             if ws.motion.pill_initialized && ws.motion.pill_w.value > 1.0 {
                 let pill_left = ws.motion.pill_x.value;
                 let pill_right = pill_left + ws.motion.pill_w.value;
+                let pill_top = row_top + ITEM_PAD_Y - 1.0;
+                let pill_bottom = row_top + CANDIDATE_ROW_HEIGHT - ITEM_PAD_Y + 1.0;
                 let pill = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: pill_left,
-                        top: row_top + ITEM_PAD_Y - 1.0,
+                        top: pill_top,
                         right: pill_right,
-                        bottom: row_top + CANDIDATE_ROW_HEIGHT - ITEM_PAD_Y + 1.0,
+                        bottom: pill_bottom,
                     },
                     radiusX: ITEM_RADIUS,
                     radiusY: ITEM_RADIUS,
                 };
                 rt.FillRoundedRectangle(&pill, &hi_brush);
+                rt.DrawRoundedRectangle(&pill, &pill_border_brush, 1.0, None);
+
+                let bar = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: pill_left + 1.5,
+                        top: pill_top + 5.0,
+                        right: pill_left + 4.5,
+                        bottom: pill_bottom - 5.0,
+                    },
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                };
+                rt.FillRoundedRectangle(&bar, &accent_bar_brush);
             }
 
             let mut cursor_x = PAD_X;
@@ -1260,7 +1583,7 @@ fn paint_window(
                     rt.DrawTextLayout(
                         D2D_POINT_2F {
                             x: cursor_x + ITEM_PAD_X,
-                            y: row_top + 6.0,
+                            y: row_top + 7.0,
                         },
                         &l,
                         if is_sel { &idx_sel_brush } else { &idx_brush },
@@ -1272,7 +1595,7 @@ fn paint_window(
                     rt.DrawTextLayout(
                         D2D_POINT_2F {
                             x: cursor_x + ITEM_PAD_X + idx_w + 3.0,
-                            y: row_top + 4.0,
+                            y: row_top + 5.0,
                         },
                         &l,
                         if is_sel { &txt_sel_brush } else { &txt_brush },
@@ -1446,12 +1769,25 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_TIMER => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
             if wparam.0 == TIMER_ANIM {
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
                 if !ptr.is_null() {
                     tick_animation(hwnd, &mut *ptr);
                 } else {
                     let _ = KillTimer(hwnd, TIMER_ANIM);
+                }
+            } else if wparam.0 == TIMER_TRIM_MEM {
+                let _ = KillTimer(hwnd, TIMER_TRIM_MEM);
+                if !ptr.is_null() {
+                    (*ptr).motion.trim_timer_active = false;
+                    if !(*ptr).last_visible {
+                        let _ = SetProcessWorkingSetSizeEx(
+                            GetCurrentProcess(),
+                            usize::MAX,
+                            usize::MAX,
+                            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+                        );
+                    }
                 }
             }
             LRESULT(0)
@@ -1479,8 +1815,10 @@ unsafe extern "system" fn wnd_proc(
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
             if !ptr.is_null() {
                 (*ptr).motion.stop_timer(hwnd);
+                (*ptr).motion.cancel_trim_timer(hwnd);
             } else {
                 let _ = KillTimer(hwnd, TIMER_ANIM);
+                let _ = KillTimer(hwnd, TIMER_TRIM_MEM);
             }
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
@@ -1489,8 +1827,10 @@ unsafe extern "system" fn wnd_proc(
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
             if !ptr.is_null() {
                 (*ptr).motion.stop_timer(hwnd);
+                (*ptr).motion.cancel_trim_timer(hwnd);
             } else {
                 let _ = KillTimer(hwnd, TIMER_ANIM);
+                let _ = KillTimer(hwnd, TIMER_TRIM_MEM);
             }
             PostQuitMessage(0);
             LRESULT(0)
@@ -1645,6 +1985,7 @@ mod tests {
             } else {
                 Some(CompositionState {
                     preedit: preedit.to_owned(),
+                    caret_pos: preedit.chars().count() as u16,
                     candidates: vec![
                         CandidateItem {
                             text: "你好".to_owned(),
@@ -1670,6 +2011,8 @@ mod tests {
             uiless: false,
             has_focus,
             aux_slot,
+            theme: DaimonTheme::CrimsonObsidian,
+            caret_smoothness: 2,
         }
     }
 
@@ -1762,12 +2105,12 @@ mod tests {
         assert!(!needs_animation_timer(false, false, false, true, true, true));
         // Game Tactical Strip disables blur and animation timers to protect frame times.
         assert!(!needs_animation_timer(true, true, false, true, true, true));
-        // Visible daily Guardian Glass runs timer while springs/aux/shimmer/caret are active.
+        // Visible window runs timer while springs/entrance/aux/shimmer are active.
         assert!(needs_animation_timer(true, false, false, false, false, false));
         assert!(needs_animation_timer(true, false, true, true, false, false));
         assert!(needs_animation_timer(true, false, true, false, true, false));
         assert!(needs_animation_timer(true, false, true, false, false, true));
-        // Settled static window without breathing or shimmer kills timer.
+        // Settled window kills timer (always-on caret uses zero timer ticks!).
         assert!(!needs_animation_timer(true, false, true, false, false, false));
     }
 }

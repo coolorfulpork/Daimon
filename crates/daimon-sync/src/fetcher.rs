@@ -40,16 +40,41 @@ const WINHTTP_USER_AGENT: &str = "DaimonImeSync/0.1";
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Clean default template for `sync_sources.toml` (contains no hardcoded GPL downloads).
+/// Clean default template for `sync_sources.toml` (runtime HTTPS URLs only;
+/// zero third-party GPL dictionaries are bundled in source or binaries).
 pub const DEFAULT_SYNC_SOURCES_TEMPLATE: &str = "\
-# Daimon IME dictionary sync sources configuration\n\
-# Remote fetches run only when `offline_only = false` in config.toml.\n\
-#\n\
-# Example HTTPS Rime dictionary entry:\n\
-# [[sources]]\n\
-# name = \"custom_dict\"\n\
-# url = \"https://example.invalid/dict.yaml\"\n\
-# enabled = false\n";
+# Daimon IME open-source dictionary sync sources (runtime fetch only)\n\
+# Primary: jsDelivr CDN (China-friendly) | Fallback: GitHub Raw\n\
+\n\
+[[sources]]\n\
+name = \"rime_ice_8105\"\n\
+url = \"https://cdn.jsdelivr.net/gh/iDvel/rime-ice@main/cn_dicts/8105.dict.yaml\"\n\
+fallback_url = \"https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/8105.dict.yaml\"\n\
+enabled = true\n\
+\n\
+[[sources]]\n\
+name = \"rime_ice_base\"\n\
+url = \"https://cdn.jsdelivr.net/gh/iDvel/rime-ice@main/cn_dicts/base.dict.yaml\"\n\
+fallback_url = \"https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/base.dict.yaml\"\n\
+enabled = true\n\
+\n\
+[[sources]]\n\
+name = \"rime_ice_ext\"\n\
+url = \"https://cdn.jsdelivr.net/gh/iDvel/rime-ice@main/cn_dicts/ext.dict.yaml\"\n\
+fallback_url = \"https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/ext.dict.yaml\"\n\
+enabled = true\n";
+
+/// Ensures `<data_dir>/sync_sources.toml` contains the open-source preset URLs
+/// when the file is missing or has zero enabled sources.
+pub fn ensure_default_sources(data_dir: &Path) -> Result<PathBuf, FetchError> {
+    let path = data_dir.join(SYNC_SOURCES_FILE_NAME);
+    let existing = SyncSourcesConfig::load_or_default(data_dir);
+    if existing.enabled_sources().next().is_some() {
+        return Ok(path);
+    }
+    atomic_write(&path, DEFAULT_SYNC_SOURCES_TEMPLATE.as_bytes())?;
+    Ok(path)
+}
 
 /// Errors produced during configuration reading, local file loading, or HTTPS fetching.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +111,7 @@ impl std::error::Error for FetchError {}
 pub struct SyncSource {
     pub name: String,
     pub url: String,
+    pub fallback_url: Option<String>,
     pub enabled: bool,
 }
 
@@ -124,6 +150,7 @@ impl SyncSourcesConfig {
                 current = Some(SyncSource {
                     name: String::new(),
                     url: String::new(),
+                    fallback_url: None,
                     enabled: true,
                 });
                 continue;
@@ -147,6 +174,13 @@ impl SyncSourcesConfig {
                 match key {
                     "name" => src.name = val.to_owned(),
                     "url" => src.url = val.to_owned(),
+                    "fallback_url" => {
+                        src.fallback_url = if val.is_empty() {
+                            None
+                        } else {
+                            Some(val.to_owned())
+                        };
+                    }
                     "enabled" => {
                         if let Some(b) = parse_bool(val) {
                             src.enabled = b;
@@ -390,6 +424,7 @@ pub fn parse_splash_mode(content: &str) -> SplashMode {
 
 /// Atomically records `splash_shown = true` in `<data_dir>/sync_state.toml`
 /// without clobbering existing ETag or run timestamp fields.
+#[allow(dead_code)]
 pub fn mark_splash_shown(data_dir: &Path) -> Result<PathBuf, FetchError> {
     let mut state = SyncState::load_or_default(data_dir);
     state.splash_shown = true;
@@ -443,7 +478,19 @@ pub fn fetch_sources(
         let existing_entry = state.sources.get(&source.name).cloned();
         let existing_etag = existing_entry.as_ref().and_then(|s| s.etag.as_deref());
 
-        match fetch_https_with_etag(&source.url, existing_etag, offline_only) {
+        let fetch_res = match fetch_https_with_etag(&source.url, existing_etag, offline_only) {
+            Ok(outcome) => Ok(outcome),
+            Err(FetchError::OfflineBlocked) => Err(FetchError::OfflineBlocked),
+            Err(primary_err) => {
+                if let Some(ref fb) = source.fallback_url {
+                    fetch_https_with_etag(fb, existing_etag, offline_only)
+                } else {
+                    Err(primary_err)
+                }
+            }
+        };
+
+        match fetch_res {
             Ok(HttpFetchOutcome::Downloaded {
                 body,
                 etag,

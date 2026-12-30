@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$InstallDir = "$env:ProgramFiles\DaimonIme",
     [switch]$PurgeData,
     [switch]$Silent
@@ -49,12 +49,20 @@ if (-not $Silent) {
     Write-Host "==> Uninstalling Daimon IME from $InstallDir" -ForegroundColor Cyan
 }
 
-# Remove scheduled logon tasks if present.
+# Remove scheduled logon tasks and Start Menu shortcut if present.
 foreach ($taskName in @("DaimonImeDaemon", "DaimonImeBootSync")) {
     if (Get-Command Unregister-ScheduledTask -ErrorAction SilentlyContinue) {
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+    } else {
+        $prevErr = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        schtasks.exe /Delete /F /TN $taskName 2>$null | Out-Null
+        $ErrorActionPreference = $prevErr
     }
-    schtasks.exe /Delete /F /TN $taskName 2>$null | Out-Null
+}
+$ProgramsDir = [Environment]::GetFolderPath("CommonPrograms")
+if (-not [string]::IsNullOrWhiteSpace($ProgramsDir)) {
+    Remove-Item -LiteralPath (Join-Path $ProgramsDir "Daimon IME 控制中心.lnk") -Force -ErrorAction SilentlyContinue
 }
 
 # Stop running Daimon processes.
@@ -90,7 +98,7 @@ if (Test-Path -LiteralPath $InstallDir) {
         if (-not (Test-Path -LiteralPath $target)) { continue }
         try {
             Remove-Item -LiteralPath $target -Force -ErrorAction Stop
-        } catch [System.IO.IOException] {
+        } catch {
             $stamp = Get-Date -Format "yyyyMMddHHmmss"
             $backup = "$target.del.$stamp"
             Rename-Item -LiteralPath $target -NewName (Split-Path -Leaf $backup) -Force -ErrorAction SilentlyContinue

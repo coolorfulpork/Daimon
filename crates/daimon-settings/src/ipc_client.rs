@@ -78,6 +78,57 @@ pub fn fetch_daemon_stats(pipe_name: &str) -> Option<DaemonStats> {
     }
 }
 
+/// Sends `IpcRequest::ReloadConfig` to `daimon-daemon` so saved settings
+/// (theme, scheme, fuzzy, typo, mixed English, AI provider) hot-reload instantly.
+pub fn send_reload_config(pipe_name: &str) -> bool {
+    let Some(handle) = open_pipe(pipe_name) else {
+        return false;
+    };
+    let Ok(frame) = IpcRequest::ReloadConfig.encode_framed() else {
+        return false;
+    };
+    if !write_all(handle.0, &frame) {
+        return false;
+    }
+    let Some(payload) = read_frame(handle.0) else {
+        return false;
+    };
+    matches!(IpcResponse::decode(&payload), Ok(IpcResponse::Ok))
+}
+
+/// Delegates an OpenAI-compatible connectivity test to `daimon-daemon` over
+/// the session-scoped Named Pipe so `daimon-settings.exe` stays free of network DLLs.
+pub fn send_test_ai_connection(
+    pipe_name: &str,
+    endpoint: &str,
+    model: &str,
+    api_key_dpapi_hex: &str,
+) -> Result<(bool, u32, String), String> {
+    let Some(handle) = open_pipe(pipe_name) else {
+        return Err("守护进程未运行，请先启动 Daimon IME 守护进程".to_owned());
+    };
+    let req = IpcRequest::TestAiConnection {
+        endpoint: endpoint.to_owned(),
+        model: model.to_owned(),
+        api_key_dpapi_hex: api_key_dpapi_hex.to_owned(),
+    };
+    let frame = req
+        .encode_framed()
+        .map_err(|_| "IPC 请求编码失败".to_owned())?;
+    if !write_all(handle.0, &frame) {
+        return Err("发送测试请求失败".to_owned());
+    }
+    let payload = read_frame(handle.0).ok_or_else(|| "等待守护进程响应超时".to_owned())?;
+    match IpcResponse::decode(&payload).map_err(|_| "解析测试结果失败".to_owned())? {
+        IpcResponse::AiTestResult {
+            ok,
+            latency_ms,
+            message,
+        } => Ok((ok, latency_ms, message)),
+        _ => Err("守护进程返回了意外的响应类型".to_owned()),
+    }
+}
+
 fn open_pipe(pipe_name: &str) -> Option<OwnedHandle> {
     let pipe_w = HSTRING::from(pipe_name);
     let raw_handle = unsafe {

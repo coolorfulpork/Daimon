@@ -7,12 +7,12 @@
 //! the local machine.
 
 use crate::app_memory::AppMemory;
-use crate::aux_provider::{AuxKind, AuxProvider};
+use crate::aux_provider::{AuxConfig, AuxKind, AuxProvider};
 use crate::candidate_ui::CandidateUiHandle;
-use crate::config::log_diag;
+use crate::config::{log_diag, DaemonConfig};
 use crate::game_shield::HandshakeRegistry;
 use crate::security::user_pipe_sddl;
-use daimon_engine::{Engine, GameProfileRegistry};
+use daimon_engine::{Engine, FuzzyConfig, GameProfileRegistry};
 use daimon_ipc::guids::IPC_PROTOCOL_VERSION;
 use daimon_ipc::protocol::{
     modifiers, CaretRect, DaemonAck, DaemonStats, InputMode, IpcRequest, IpcResponse, KeyAction,
@@ -20,7 +20,7 @@ use daimon_ipc::protocol::{
 };
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -45,7 +45,7 @@ use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEM
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 const PIPE_BUFFER_SIZE: u32 = MAX_FRAME_LEN as u32;
-const HABIT_SAVE_INTERVAL: Duration = Duration::from_secs(30);
+const HABIT_SAVE_INTERVAL: Duration = Duration::from_secs(5);
 const VK_TAB: u16 = 0x09;
 const VK_ESCAPE: u16 = 0x1B;
 
@@ -55,8 +55,8 @@ pub struct DaemonMetrics {
     total_key_events: AtomicU64,
     total_key_latency_us: AtomicU64,
     custom_snapshot_loaded: AtomicBool,
-    offline_only: bool,
-    game_shield_enabled: bool,
+    offline_only: AtomicBool,
+    game_shield_enabled: AtomicBool,
 }
 
 impl DaemonMetrics {
@@ -70,9 +70,19 @@ impl DaemonMetrics {
             total_key_events: AtomicU64::new(0),
             total_key_latency_us: AtomicU64::new(0),
             custom_snapshot_loaded: AtomicBool::new(custom_snapshot_loaded),
-            offline_only,
-            game_shield_enabled,
+            offline_only: AtomicBool::new(offline_only),
+            game_shield_enabled: AtomicBool::new(game_shield_enabled),
         }
+    }
+
+    pub fn update_flags(&self, offline_only: bool, game_shield_enabled: bool) {
+        self.offline_only.store(offline_only, Ordering::Release);
+        self.game_shield_enabled
+            .store(game_shield_enabled, Ordering::Release);
+    }
+
+    pub fn is_game_shield_enabled(&self) -> bool {
+        self.game_shield_enabled.load(Ordering::Acquire)
     }
 
     pub fn record_key_latency_us(&self, latency_us: u64) {
@@ -113,8 +123,8 @@ impl DaemonMetrics {
             dict_entries,
             learned_words,
             game_profiles: game_profiles.len().min(u16::MAX as usize) as u16,
-            offline_only: self.offline_only,
-            game_shield_enabled: self.game_shield_enabled,
+            offline_only: self.offline_only.load(Ordering::Acquire),
+            game_shield_enabled: self.game_shield_enabled.load(Ordering::Acquire),
             custom_snapshot_loaded: self.custom_snapshot_loaded.load(Ordering::Acquire),
         }
     }
@@ -144,13 +154,13 @@ fn query_working_set_kb() -> u64 {
 #[allow(clippy::too_many_arguments)]
 pub fn run_pipe_server(
     pipe_name: &str,
+    data_dir: PathBuf,
     engine: Arc<Engine>,
     app_memory: Arc<Mutex<AppMemory>>,
     game_profiles: Arc<GameProfileRegistry>,
     handshake_registry: Arc<HandshakeRegistry>,
     aux_provider: Arc<AuxProvider>,
     metrics: Arc<DaemonMetrics>,
-    game_shield_enabled: bool,
     ui: Option<CandidateUiHandle>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<(), String> {
@@ -179,9 +189,11 @@ pub fn run_pipe_server(
     };
 
     let active_client_id = Arc::new(AtomicU64::new(0));
+    let config_generation = Arc::new(AtomicU64::new(1));
     let habits_dirty = Arc::new(AtomicBool::new(false));
     let last_habit_save = Arc::new(Mutex::new(Instant::now()));
     let next_client_id = AtomicU64::new(1);
+    let data_dir_shared = Arc::new(data_dir);
     let mut first_instance = true;
 
     while !stop_flag.load(Ordering::SeqCst) {
@@ -229,6 +241,7 @@ pub fn run_pipe_server(
 
         let client_id = next_client_id.fetch_add(1, Ordering::Relaxed);
         let pipe_raw = pipe.0 as isize;
+        let data_dir_clone = Arc::clone(&data_dir_shared);
         let engine_clone = Arc::clone(&engine);
         let app_mem_clone = Arc::clone(&app_memory);
         let profiles_clone = Arc::clone(&game_profiles);
@@ -236,6 +249,7 @@ pub fn run_pipe_server(
         let aux_clone = Arc::clone(&aux_provider);
         let metrics_clone = Arc::clone(&metrics);
         let active_clone = Arc::clone(&active_client_id);
+        let cfg_gen_clone = Arc::clone(&config_generation);
         let dirty_clone = Arc::clone(&habits_dirty);
         let last_save_clone = Arc::clone(&last_habit_save);
         let ui_clone = ui.clone();
@@ -246,14 +260,15 @@ pub fn run_pipe_server(
                 handle_client(
                     client_id,
                     pipe_raw,
+                    data_dir_clone,
                     engine_clone,
                     app_mem_clone,
                     profiles_clone,
                     handshakes_clone,
                     aux_clone,
                     metrics_clone,
-                    game_shield_enabled,
                     active_clone,
+                    cfg_gen_clone,
                     dirty_clone,
                     last_save_clone,
                     ui_clone,
@@ -336,14 +351,15 @@ fn maybe_flush_habits(
 fn handle_client(
     client_id: u64,
     pipe_raw: isize,
+    data_dir: Arc<PathBuf>,
     engine: Arc<Engine>,
     app_memory: Arc<Mutex<AppMemory>>,
     game_profiles: Arc<GameProfileRegistry>,
     handshake_registry: Arc<HandshakeRegistry>,
     aux_provider: Arc<AuxProvider>,
     metrics: Arc<DaemonMetrics>,
-    game_shield_enabled: bool,
     active_client_id: Arc<AtomicU64>,
+    config_generation: Arc<AtomicU64>,
     habits_dirty: Arc<AtomicBool>,
     last_habit_save: Arc<Mutex<Instant>>,
     ui: Option<CandidateUiHandle>,
@@ -351,6 +367,7 @@ fn handle_client(
 ) {
     let pipe = HANDLE(pipe_raw as *mut c_void);
     let mut session = engine.new_session(InputMode::Chinese);
+    let mut synced_config_gen = config_generation.load(Ordering::Acquire);
     let mut client_pid: u32 = 0;
     let mut client_exe: Option<String> = None;
     let mut uiless_requested = false;
@@ -384,7 +401,7 @@ fn handle_client(
                 if let Some(ref exe_name) = exe {
                     session.set_app_name(exe_name.clone());
                 }
-                let matched_profile = if game_shield_enabled {
+                let matched_profile = if metrics.is_game_shield_enabled() {
                     exe.as_deref().and_then(|name| game_profiles.find_by_exe(name))
                 } else {
                     None
@@ -412,6 +429,18 @@ fn handle_client(
             }
             IpcRequest::Key(ev) => {
                 let key_started = Instant::now();
+                let cur_cfg_gen = config_generation.load(Ordering::Acquire);
+                if cur_cfg_gen != synced_config_gen {
+                    let ecfg = engine.config();
+                    session.set_scheme(ecfg.scheme);
+                    session.set_fuzzy_config(FuzzyConfig::from_flags(
+                        ecfg.fuzzy_pinyin,
+                        ecfg.enable_typo_correction,
+                    ));
+                    session.set_typo_correction(ecfg.enable_typo_correction);
+                    session.set_mixed_english(ecfg.mixed_english);
+                    synced_config_gen = cur_cfg_gen;
+                }
                 active_client_id.store(client_id, Ordering::Release);
                 if client_pid != 0 {
                     handshake_registry.record_activity(client_pid);
@@ -550,6 +579,7 @@ fn handle_client(
                 is_password = ip;
                 if !hf || ip {
                     aux_provider.invalidate_client(client_id);
+                    maybe_flush_habits(&engine, &habits_dirty, &last_habit_save, true);
                 }
                 if client_pid != 0 {
                     handshake_registry.record_activity(client_pid);
@@ -643,6 +673,32 @@ fn handle_client(
                 IpcResponse::Ok
             }
             IpcRequest::GetStats => IpcResponse::Stats(metrics.snapshot(&engine, &game_profiles)),
+            IpcRequest::ReloadConfig => {
+                let cfg = DaemonConfig::load_or_default(&data_dir);
+                engine.update_config(cfg.to_engine_config());
+                aux_provider.update_config(AuxConfig::from_daemon_config(&cfg));
+                metrics.update_flags(cfg.offline_only, cfg.game_shield);
+                if let Some(ref handle) = ui {
+                    handle.update_appearance(&cfg.theme, cfg.caret_smoothness);
+                }
+                config_generation.fetch_add(1, Ordering::AcqRel);
+                log_diag("ipc.reload_config_ok", None, Some(0));
+                IpcResponse::Ok
+            }
+            IpcRequest::TestAiConnection {
+                endpoint,
+                model,
+                api_key_dpapi_hex,
+            } => {
+                let (ok, latency_ms, message) =
+                    aux_provider.test_connection(&endpoint, &model, &api_key_dpapi_hex);
+                log_diag("ipc.test_ai", Some(latency_ms as u128 * 1000), Some(i32::from(ok)));
+                IpcResponse::AiTestResult {
+                    ok,
+                    latency_ms,
+                    message,
+                }
+            }
         };
 
         let framed = match response.encode_framed() {

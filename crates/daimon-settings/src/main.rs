@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod ai_presets;
 mod ipc_client;
 mod settings_store;
+mod splash;
 mod ui;
 
 use daimon_engine::GameProfileRegistry;
@@ -24,6 +26,7 @@ struct CliOptions {
     show_check: bool,
     dump_dashboard: bool,
     set_api_key_stdin: bool,
+    no_splash: bool,
     data_dir: Option<PathBuf>,
     pipe_name: Option<String>,
 }
@@ -39,6 +42,7 @@ where
         show_check: false,
         dump_dashboard: false,
         set_api_key_stdin: false,
+        no_splash: false,
         data_dir: None,
         pipe_name: None,
     };
@@ -50,6 +54,7 @@ where
             "--check" => opts.show_check = true,
             "--dump-dashboard" => opts.dump_dashboard = true,
             "--set-api-key-stdin" => opts.set_api_key_stdin = true,
+            "--no-splash" => opts.no_splash = true,
             "--data-dir" => {
                 if let Some(dir) = args.get(i + 1) {
                     opts.data_dir = Some(PathBuf::from(dir));
@@ -171,6 +176,10 @@ fn main() {
         );
         print!("{report}");
         return;
+    }
+
+    if !opts.no_splash {
+        let _ = splash::run_dual_arc_splash();
     }
 
     if let Err(e) = ui::run_window(data_dir, explicit_data_dir, pipe_name) {
