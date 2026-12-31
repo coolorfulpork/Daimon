@@ -740,6 +740,7 @@ struct WindowResources {
     aux_label_format: IDWriteTextFormat,
     aux_text_format: IDWriteTextFormat,
     render_target: Option<ID2D1HwndRenderTarget>,
+    rt_size: (u32, u32),
     dpi: f32,
 }
 
@@ -869,6 +870,7 @@ impl WindowResources {
             aux_label_format,
             aux_text_format,
             render_target: None,
+            rt_size: (0, 0),
             dpi,
         })
     }
@@ -900,8 +902,13 @@ impl WindowResources {
             height: height_px.max(1),
         };
         if let Some(rt) = &self.render_target {
+            if self.rt_size != (size.width, size.height) {
+                unsafe {
+                    let _ = rt.Resize(&size);
+                }
+                self.rt_size = (size.width, size.height);
+            }
             unsafe {
-                let _ = rt.Resize(&size);
                 rt.SetDpi(self.dpi, self.dpi);
             }
             return Ok(rt.clone());
@@ -970,7 +977,7 @@ struct MotionState {
     aux_shimmer_start: Instant,
     timer_active: bool,
     trim_timer_active: bool,
-    last_game_mode: Option<bool>,
+    last_dwm_state: Option<(bool, bool)>,
 }
 
 impl MotionState {
@@ -999,7 +1006,7 @@ impl MotionState {
             aux_shimmer_start: now,
             timer_active: false,
             trim_timer_active: false,
-            last_game_mode: None,
+            last_dwm_state: None,
         }
     }
 
@@ -1215,9 +1222,9 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
     ws.motion.caret_x.omega = caret_omega_for_smoothness(snap.caret_smoothness);
     ws.resources.ensure_cand_font(snap.font_size);
 
-    if ws.motion.last_game_mode != Some(is_game_mode) {
+    if ws.motion.last_dwm_state != Some((is_game_mode, is_light_theme)) {
         try_apply_dwm_polarity(hwnd, is_game_mode, is_light_theme);
-        ws.motion.last_game_mode = Some(is_game_mode);
+        ws.motion.last_dwm_state = Some((is_game_mode, is_light_theme));
     }
 
     let dpi = dpi_u32 as f32;
@@ -1902,9 +1909,9 @@ fn paint_window(
         }
 
         let total = comp.total_candidates as usize;
-        let page_sz = comp.candidates.len().max(1);
+        let page_sz = (comp.page_size as usize).clamp(1, 9);
         if total > page_sz {
-            let pages = total.div_ceil(7.max(page_sz));
+            let pages = total.div_ceil(page_sz);
             let page_text = format!("{}/{}", comp.page_index as usize + 1, pages.max(comp.page_index as usize + 1));
             if let Some((layout, metrics)) =
                 ws.resources
@@ -2645,7 +2652,7 @@ fn run_ui_thread(snapshot: Arc<Mutex<UiSnapshot>>, ready_tx: mpsc::SyncSender<Re
         last_visible: false,
         last_rendered: None,
     });
-    ws.motion.last_game_mode = Some(false);
+    ws.motion.last_dwm_state = Some((false, false));
     unsafe {
         SetWindowLongPtrW(
             hwnd,
@@ -2701,6 +2708,7 @@ mod tests {
                     selected,
                     page_index: 0,
                     total_candidates: 2,
+                    page_size: 7,
                 })
             },
             caret: CaretRect {

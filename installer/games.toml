@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: Apache-2.0
+# Per-game IME behavior profiles loaded at runtime by daimon-daemon.
+# Users can override or add entries in %LOCALAPPDATA%\DaimonIme\games.toml.
+# Virtual-key codes: 0x0D = Enter, 0x55 = U, 0x59 = Y, 0xC0 = Backtick (`).
+
+[[game]]
+exe_name = "cs2.exe"
+block_left_shift_toggle = true
+chat_open_vks = [0x59, 0x55]
+console_vks = [0xC0]
+auto_return_to_english_on_send = true
+strict_anticheat_fallback = false
+
+[[game]]
+exe_name = "dota2.exe"
+block_left_shift_toggle = true
+chat_open_vks = [0x0D]
+console_vks = [0xC0]
+auto_return_to_english_on_send = true
+strict_anticheat_fallback = false
+
+[[game]]
+exe_name = "league of legends.exe"
+block_left_shift_toggle = true
+chat_open_vks = [0x0D]
+console_vks = []
+auto_return_to_english_on_send = true
+strict_anticheat_fallback = false
+
+[[game]]
+exe_name = "dnf.exe"
+block_left_shift_toggle = true
+chat_open_vks = [0x0D]
+console_vks = []
+auto_return_to_english_on_send = true
+strict_anticheat_fallback = false
+
+[[game]]
+exe_name = "r5apex.exe"
+block_left_shift_toggle = true
+chat_open_vks = [0x0D]
+console_vks = []
+auto_return_to_english_on_send = true
+strict_anticheat_fallback = false
+
+[[game]]
+exe_name = "r5apex_dx12.exe"
+block_left_shift_toggle = true
+chat_open_vks = [0x0D]
+console_vks = []
+auto_return_to_english_on_send = true
+strict_anticheat_fallback = false
+
+[[game]]
+exe_name = "helldivers2.exe"
+block_left_shift_toggle = true
+chat_open_vks = [0x0D]
+console_vks = []
+auto_return_to_english_on_send = true
+strict_anticheat_fallback = false
+
+[[game]]
+exe_name = "pathofexile2.exe"
+block_left_shift_toggle = true
+chat_open_vks = [0x0D]
+console_vks = []
+auto_return_to_english_on_send = true
+strict_anticheat_fallback = false
+
+[[game]]
+exe_name = "pathofexilesteam.exe"
+block_left_shift_toggle = true
+chat_open_vks = [0x0D]
+console_vks = []
+auto_return_to_english_on_send = true
+strict_anticheat_fallback = false
+
+[[game]]
+exe_name = "pathofexile2steam.exe"
+block_left_shift_toggle = true
+chat_open_vks = [0x0D]
+console_vks = []
+auto_return_to_english_on_send = true
+strict_anticheat_fallback = false
+
+[[game]]
+exe_name = "overwatch.exe"
+block_left_shift_toggle = true
+chat_open_vks = [0x0D]
+console_vks = []
+auto_return_to_english_on_send = true
+strict_anticheat_fallback = false
+
+[[game]]
+exe_name = "narakabladepoint.exe"
+block_left_shift_toggle = true
+chat_open_vks = [0x0D]
+console_vks = []
+auto_return_to_english_on_send = true
+strict_anticheat_fallback = false
+
+[[game]]
+exe_name = "valorant-win64-shipping.exe"
+block_left_shift_toggle = true
+chat_open_vks = [0x0D]
+console_vks = []
+auto_return_to_english_on_send = true
+strict_anticheat_fallback = true
+
+[[game]]
+exe_name = "faceitclient.exe"
+block_left_shift_toggle = true
+chat_open_vks = []
+console_vks = []
+auto_return_to_english_on_send = true
+strict_anticheat_fallback = true
+
+[[game]]
+exe_name = "5eclient.exe"
+block_left_shift_toggle = true
+chat_open_vks = []
+console_vks = []
+auto_return_to_english_on_send = true
+strict_anticheat_fallback = true
+
+[[game]]
+exe_name = "perfectworldarena.exe"
+block_left_shift_toggle = true
+chat_open_vks = []
+console_vks = []
+auto_return_to_english_on_send = true
+strict_anticheat_fallback = true

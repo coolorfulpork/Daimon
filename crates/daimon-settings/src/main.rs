@@ -16,7 +16,6 @@ mod ui;
 mod upgrade_modal;
 mod window_blur;
 
-use daimon_engine::GameProfileRegistry;
 use daimon_ipc::guids::IPC_PROTOCOL_VERSION;
 use ipc_client::{fetch_daemon_stats, resolve_pipe_name};
 use settings_store::{
@@ -158,7 +157,7 @@ fn main() {
     }
 
     let config = SettingsConfig::load_or_default(&data_dir);
-    let local_game_profiles = GameProfileRegistry::load_with_overrides(&data_dir).len();
+    let local_game_profiles = 0usize;
 
     if opts.show_check {
         attach_parent_console_if_needed();

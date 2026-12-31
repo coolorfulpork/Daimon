@@ -1,20 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Windows session isolation, per-user Named Pipe SDDL generation, and DPAPI
-//! encryption helpers for `daimon-daemon`.
+//! Windows session isolation, per-user Named Pipe SDDL generation, and caller
+//! integrity verification for `daimon-daemon`.
+//!
+//! Deliberately avoids `crypt32.dll` imports; DPAPI decryption is isolated in
+//! the one-shot `daimon-sync.exe --aux-stdin` helper.
 
 use daimon_ipc::guids::{build_user_pipe_sddl, session_pipe_name, IPC_PIPE_NAME, IPC_PIPE_SDDL};
 use std::ffi::c_void;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::Cryptography::{
-    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+    TokenIsAppContainer, TokenUser, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
 };
-use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
+
+const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x0000_2000;
 
 struct OwnedHandle(HANDLE);
 
@@ -30,27 +37,12 @@ impl Drop for OwnedHandle {
 
 struct LocalAllocGuard {
     ptr: *mut c_void,
-    zero_len: usize,
-}
-
-impl LocalAllocGuard {
-    fn new(ptr: *mut c_void) -> Self {
-        Self { ptr, zero_len: 0 }
-    }
-
-    #[allow(dead_code)]
-    fn with_zeroize(ptr: *mut c_void, len: usize) -> Self {
-        Self { ptr, zero_len: len }
-    }
 }
 
 impl Drop for LocalAllocGuard {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe {
-                if self.zero_len > 0 {
-                    std::ptr::write_bytes(self.ptr as *mut u8, 0, self.zero_len);
-                }
                 let _ = LocalFree(HLOCAL(self.ptr));
             }
         }
@@ -93,7 +85,6 @@ pub fn current_user_sid() -> Result<String, String> {
         return Err(format!("GetTokenInformation(size) failed: {err}"));
     }
 
-    // Use u64 backing storage to guarantee alignment for TOKEN_USER.
     let word_count = (needed as usize).div_ceil(std::mem::size_of::<u64>());
     let mut storage = vec![0u64; word_count];
     let byte_len = (storage.len() * std::mem::size_of::<u64>()) as u32;
@@ -115,14 +106,16 @@ pub fn current_user_sid() -> Result<String, String> {
         ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr)
             .map_err(|e| format!("ConvertSidToStringSidW failed: {e}"))?;
     }
-    let _guard = LocalAllocGuard::new(sid_pwstr.0 as *mut c_void);
+    let _guard = LocalAllocGuard {
+        ptr: sid_pwstr.0 as *mut c_void,
+    };
 
     unsafe { sid_pwstr.to_string() }
         .map_err(|e| format!("ConvertSidToStringSidW produced invalid UTF-16: {e}"))
 }
 
 /// Builds a tightened Named Pipe SDDL restricted to the current user SID and
-/// AppContainer (`AC`), falling back to `IPC_PIPE_SDDL` only if SID lookup fails.
+/// AppContainer (`AC`), falling back to `IPC_PIPE_SDDL` (never `WD`/Everyone).
 pub fn user_pipe_sddl() -> String {
     match current_user_sid() {
         Ok(sid) => build_user_pipe_sddl(&sid),
@@ -130,113 +123,83 @@ pub fn user_pipe_sddl() -> String {
     }
 }
 
-/// Encrypts `plaintext` using Windows DPAPI scoped to the current user account.
-#[allow(dead_code)]
-pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
-    let len = u32::try_from(plaintext.len())
-        .map_err(|_| "dpapi_protect input exceeds u32::MAX bytes".to_owned())?;
+/// Queries the kernel-verified client PID for a connected Named Pipe and determines
+/// whether the caller runs at `>= Medium` integrity outside an AppContainer sandbox.
+pub fn verify_pipe_client_integrity(pipe: HANDLE) -> (u32, bool) {
+    let mut real_pid = 0u32;
+    let ok = unsafe { GetNamedPipeClientProcessId(pipe, &mut real_pid) }.is_ok();
+    if !ok || real_pid == 0 {
+        return (0, false);
+    }
 
-    // CryptProtectData rejects a null pbData pointer even when cbData is 0.
-    let mut empty_sentinel = 0u8;
-    let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: len,
-        pbData: if plaintext.is_empty() {
-            &mut empty_sentinel as *mut u8
-        } else {
-            plaintext.as_ptr() as *mut u8
-        },
+    let Ok(proc_handle) =
+        (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, real_pid) })
+    else {
+        return (real_pid, false);
     };
-    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    let proc_guard = OwnedHandle(proc_handle);
 
-    unsafe {
-        CryptProtectData(
-            &in_blob,
-            None,
-            None,
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
+    let mut raw_token = HANDLE::default();
+    if unsafe { OpenProcessToken(proc_guard.0, TOKEN_QUERY, &mut raw_token) }.is_err() {
+        return (real_pid, false);
+    }
+    let token = OwnedHandle(raw_token);
+
+    // Reject AppContainer callers for privileged management opcodes.
+    let mut is_ac: u32 = 0;
+    let mut ret_len: u32 = 0;
+    let ac_ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenIsAppContainer,
+            Some(&mut is_ac as *mut u32 as *mut c_void),
+            std::mem::size_of::<u32>() as u32,
+            &mut ret_len,
         )
-        .map_err(|e| format!("CryptProtectData failed: {e}"))?;
-    }
-
-    let _guard = LocalAllocGuard::new(out_blob.pbData as *mut c_void);
-    if out_blob.pbData.is_null() || out_blob.cbData == 0 {
-        return Ok(Vec::new());
-    }
-    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
-    Ok(slice.to_vec())
-}
-
-/// Decrypts a DPAPI blob previously produced by [`dpapi_protect`].
-#[allow(dead_code)]
-pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
-    let len = u32::try_from(ciphertext.len())
-        .map_err(|_| "dpapi_unprotect input exceeds u32::MAX bytes".to_owned())?;
-
-    let mut empty_sentinel = 0u8;
-    let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: len,
-        pbData: if ciphertext.is_empty() {
-            &mut empty_sentinel as *mut u8
-        } else {
-            ciphertext.as_ptr() as *mut u8
-        },
+        .is_ok()
     };
-    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    if !ac_ok || is_ac != 0 {
+        return (real_pid, false);
+    }
 
-    unsafe {
-        CryptUnprotectData(
-            &in_blob,
-            None,
-            None,
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
+    // Require Mandatory Integrity Level >= Medium (0x2000).
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(token.0, TokenIntegrityLevel, None, 0, &mut needed) };
+    if needed == 0 {
+        return (real_pid, false);
+    }
+    let word_count = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut storage = vec![0u64; word_count];
+    let byte_len = (storage.len() * std::mem::size_of::<u64>()) as u32;
+    if unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenIntegrityLevel,
+            Some(storage.as_mut_ptr() as *mut c_void),
+            byte_len,
+            &mut needed,
         )
-        .map_err(|e| format!("CryptUnprotectData failed: {e}"))?;
+    }
+    .is_err()
+    {
+        return (real_pid, false);
     }
 
-    let out_len = out_blob.cbData as usize;
-    let _guard = LocalAllocGuard::with_zeroize(out_blob.pbData as *mut c_void, out_len);
-    if out_blob.pbData.is_null() || out_len == 0 {
-        return Ok(Vec::new());
+    let tml = unsafe { &*(storage.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
+    let count_ptr = unsafe { GetSidSubAuthorityCount(tml.Label.Sid) };
+    if count_ptr.is_null() {
+        return (real_pid, false);
     }
-    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_len) };
-    Ok(slice.to_vec())
-}
-
-/// Owned secret byte buffer that explicitly zeroes its memory on drop.
-pub struct ZeroizingBytes {
-    buf: Vec<u8>,
-}
-
-impl ZeroizingBytes {
-    pub fn new(buf: Vec<u8>) -> Self {
-        Self { buf }
+    let count = unsafe { *count_ptr };
+    if count == 0 {
+        return (real_pid, false);
     }
-
-    #[allow(dead_code)]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.buf
+    let rid_ptr = unsafe { GetSidSubAuthority(tml.Label.Sid, (count - 1) as u32) };
+    if rid_ptr.is_null() {
+        return (real_pid, false);
     }
-
-    pub fn as_str(&self) -> Result<&str, std::str::Utf8Error> {
-        std::str::from_utf8(&self.buf)
-    }
-
-    #[allow(dead_code)]
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-}
-
-impl Drop for ZeroizingBytes {
-    fn drop(&mut self) {
-        zeroize_u8_slice(&mut self.buf);
-    }
+    let rid = unsafe { *rid_ptr };
+    (real_pid, rid >= SECURITY_MANDATORY_MEDIUM_RID)
 }
 
 /// Volatile-zeroes a byte slice so the compiler cannot elide clearing secrets.
@@ -247,73 +210,6 @@ pub fn zeroize_u8_slice(bytes: &mut [u8]) {
         }
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Volatile-zeroes a UTF-16 slice (e.g., transient WinHTTP authorization headers).
-pub fn zeroize_u16_slice(words: &mut [u16]) {
-    for w in words.iter_mut() {
-        unsafe {
-            std::ptr::write_volatile(w, 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Encodes raw bytes into lowercase hexadecimal.
-#[allow(dead_code)]
-pub fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    out
-}
-
-/// Decodes a hexadecimal string into raw bytes.
-pub fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
-    let trimmed = hex.trim();
-    if trimmed.len() % 2 != 0 {
-        return Err("hex string length must be even".to_owned());
-    }
-    let bytes = trimmed.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    let mut i = 0;
-    while i < bytes.len() {
-        let hi = hex_nibble(bytes[i])?;
-        let lo = hex_nibble(bytes[i + 1])?;
-        out.push((hi << 4) | lo);
-        i += 2;
-    }
-    Ok(out)
-}
-
-fn hex_nibble(b: u8) -> Result<u8, String> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err("invalid hex character".to_owned()),
-    }
-}
-
-/// Encrypts `plaintext` with Windows DPAPI and returns a lowercase hex ciphertext string.
-#[allow(dead_code)]
-pub fn dpapi_protect_hex(plaintext: &[u8]) -> Result<String, String> {
-    let ciphertext = dpapi_protect(plaintext)?;
-    Ok(encode_hex(&ciphertext))
-}
-
-/// Decrypts a DPAPI hex ciphertext into a self-zeroizing byte buffer.
-pub fn dpapi_unprotect_hex(hex: &str) -> Result<ZeroizingBytes, String> {
-    let trimmed = hex.trim();
-    if trimmed.is_empty() {
-        return Ok(ZeroizingBytes::new(Vec::new()));
-    }
-    let ciphertext = decode_hex(trimmed)?;
-    let plain = dpapi_unprotect(&ciphertext)?;
-    Ok(ZeroizingBytes::new(plain))
 }
 
 #[cfg(test)]
@@ -339,32 +235,8 @@ mod tests {
     }
 
     #[test]
-    fn dpapi_protect_unprotect_roundtrip() {
-        let secret = b"daimon-local-sync-token-v1";
-        let encrypted = dpapi_protect(secret).expect("dpapi_protect should succeed");
-        assert!(!encrypted.is_empty());
-        assert_ne!(encrypted.as_slice(), secret);
-
-        let decrypted = dpapi_unprotect(&encrypted).expect("dpapi_unprotect should succeed");
-        assert_eq!(decrypted.as_slice(), secret);
-
-        // Empty payload roundtrip.
-        let enc_empty = dpapi_protect(&[]).expect("dpapi_protect empty");
-        let dec_empty = dpapi_unprotect(&enc_empty).expect("dpapi_unprotect empty");
-        assert!(dec_empty.is_empty());
-
-        // Corrupted ciphertext must fail cleanly.
-        let mut tampered = encrypted;
-        if let Some(last) = tampered.last_mut() {
-            *last ^= 0xFF;
-        }
-        assert!(dpapi_unprotect(&tampered).is_err());
-
-        // Hex DPAPI helper roundtrip & invalid hex rejection.
-        let hex = dpapi_protect_hex(secret).expect("dpapi_protect_hex");
-        let plain = dpapi_unprotect_hex(&hex).expect("dpapi_unprotect_hex");
-        assert_eq!(plain.as_bytes(), secret);
-        assert!(dpapi_unprotect_hex("zz").is_err());
-        assert!(dpapi_unprotect_hex("abc").is_err());
+    fn fallback_sddl_does_not_grant_everyone() {
+        assert!(!IPC_PIPE_SDDL.contains(";;;WD)"));
+        assert!(IPC_PIPE_SDDL.contains(";;;OW)"));
     }
 }

@@ -1,8 +1,9 @@
 use crate::guids::IPC_PROTOCOL_VERSION;
 
-/// Legacy v1 wire protocol version accepted for seamless in-place upgrades
+/// Legacy wire protocol versions accepted for seamless in-place upgrades
 /// when host apps still hold an older loaded TSF DLL.
 pub const IPC_PROTOCOL_VERSION_V1: u16 = 1;
+pub const IPC_PROTOCOL_VERSION_V3: u16 = 3;
 
 /// Maximum allowed IPC frame payload size (64 KiB) to guard against malformed reads.
 pub const MAX_FRAME_LEN: usize = 65_536;
@@ -81,6 +82,7 @@ pub struct CompositionState {
     pub selected: u16,
     pub page_index: u16,
     pub total_candidates: u16,
+    pub page_size: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -383,6 +385,9 @@ impl IpcResponse {
                             write_str(&mut buf, &item.text);
                             write_opt_str(&mut buf, &item.comment);
                         }
+                        if protocol_version >= 4 {
+                            buf.push(comp.page_size.clamp(1, 9));
+                        }
                     }
                     None => buf.push(0),
                 }
@@ -440,12 +445,20 @@ impl IpcResponse {
                     let page_index = cursor.read_u16()?;
                     let total_candidates = cursor.read_u16()?;
                     let count = cursor.read_u16()? as usize;
-                    let mut candidates = Vec::with_capacity(count);
+                    // Guard against crafted counts forcing multi-MB allocations before bounds checks.
+                    let min_item_bytes = 5usize; // 4-byte text len + 1-byte comment flag
+                    let safe_cap = count.min(cursor.remaining() / min_item_bytes);
+                    let mut candidates = Vec::with_capacity(safe_cap);
                     for _ in 0..count {
                         let text = cursor.read_string()?;
                         let comment = cursor.read_opt_string()?;
                         candidates.push(CandidateItem { text, comment });
                     }
+                    let page_size = if cursor.remaining() >= 1 {
+                        cursor.read_u8()?.clamp(1, 9)
+                    } else {
+                        7
+                    };
                     Some(CompositionState {
                         preedit,
                         caret_pos,
@@ -453,6 +466,7 @@ impl IpcResponse {
                         selected,
                         page_index,
                         total_candidates,
+                        page_size,
                     })
                 } else {
                     None
@@ -515,6 +529,10 @@ struct Cursor<'a> {
 impl<'a> Cursor<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
     }
 
     fn read_slice(&mut self, len: usize) -> Result<&'a [u8], DecodeError> {
@@ -708,6 +726,7 @@ mod tests {
                 selected: 0,
                 page_index: 0,
                 total_candidates: 2,
+                page_size: 7,
             }),
             mode: InputMode::Chinese,
         };
@@ -788,11 +807,16 @@ mod tests {
                 selected: 0,
                 page_index: 0,
                 total_candidates: 1,
+                page_size: 7,
             }),
             mode: InputMode::Chinese,
         };
         assert_eq!(
-            state_msg.encode_for_version(IPC_PROTOCOL_VERSION_V1).len() + 2,
+            state_msg.encode_for_version(IPC_PROTOCOL_VERSION_V1).len() + 3,
+            state_msg.encode_for_version(IPC_PROTOCOL_VERSION).len()
+        );
+        assert_eq!(
+            state_msg.encode_for_version(IPC_PROTOCOL_VERSION_V3).len() + 1,
             state_msg.encode_for_version(IPC_PROTOCOL_VERSION).len()
         );
     }

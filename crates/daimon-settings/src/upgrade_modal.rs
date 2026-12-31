@@ -6,10 +6,12 @@
 //! Reads optional `<data_dir>/update_notice.ini` so future release pipelines
 //! can surface updates without adding network imports to `daimon-settings`.
 
+use crate::emblem;
 use crate::panel_math::{cubic_bezier, saturate, RectF};
-use crate::panel_theme::{fade, lerp_color, PanelTheme};
+use crate::panel_theme::{fade, lerp_color, PanelTheme, UiSkin};
 use crate::panel_widgets::{
-    draw_text_centered, fill_round_rect, fill_round_rect_vgrad, soft_blob, stroke_round_rect,
+    draw_glass_sheen, draw_text_centered, fill_round_rect, fill_round_rect_vgrad,
+    fill_sparkle_star4, soft_blob, stroke_round_rect,
 };
 use crate::settings_store::atomic_write;
 use std::f32::consts::TAU;
@@ -23,13 +25,17 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1RenderTarget,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
-    D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_STROKE_STYLE_PROPERTIES,
+    ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1RenderTarget,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_STROKE_STYLE_PROPERTIES,
 };
-use windows::Win32::Graphics::DirectWrite::{IDWriteFactory, IDWriteTextFormat};
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_WRAP,
+};
 
 const NOTICE_FILE: &str = "update_notice.ini";
 const DEFAULT_RELEASES_URL: &str = "https://github.com/coolorfulpork/Daimon/releases";
@@ -273,6 +279,8 @@ pub struct UpgradeModalState {
     pub last_flip_t: f32,
     pub hits: UpgradeHits,
     badges: [BadgeBody; 5],
+    cached_stroke: Option<ID2D1StrokeStyle>,
+    cached_wrap_fmt: Option<(u32, IDWriteTextFormat)>,
 }
 
 impl UpgradeModalState {
@@ -294,14 +302,62 @@ impl UpgradeModalState {
                 BadgeBody::new((0.0, 0.15), 1.30, 0.05, 0.86, false, 0.0),
                 // 1: Top-left (slight DOF blur)
                 BadgeBody::new((-3.02, 0.98), 0.63, 0.12, 1.02, false, 2.2),
-                // 2: Top-right (warm violet-peach, medium DOF blur)
+                // 2: Top-right (warm accent, medium DOF blur)
                 BadgeBody::new((1.94, 1.46), 0.48, 0.17, 0.98, true, 4.4),
                 // 3: Bottom-left (medium DOF blur)
                 BadgeBody::new((-2.10, -1.14), 0.43, 0.22, 0.94, false, 4.8),
                 // 4: Right foreground close-up (clipped & heavy bokeh blur)
                 BadgeBody::new((3.60, 0.20), 1.18, 0.10, 1.08, true, 9.0),
             ],
+            cached_stroke: None,
+            cached_wrap_fmt: None,
         }
+    }
+
+    fn ensure_stroke(&mut self, factory: &ID2D1Factory1) -> Option<ID2D1StrokeStyle> {
+        if self.cached_stroke.is_none() {
+            let props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            };
+            self.cached_stroke = unsafe {
+                windows::Win32::Graphics::Direct2D::ID2D1Factory::CreateStrokeStyle(
+                    factory, &props, None,
+                )
+                .ok()
+            };
+        }
+        self.cached_stroke.clone()
+    }
+
+    fn ensure_wrap_fmt(&mut self, dwrite: &IDWriteFactory, font_px: f32) -> Option<IDWriteTextFormat> {
+        let key = (font_px * 10.0).round() as u32;
+        if let Some((k, ref fmt)) = self.cached_wrap_fmt {
+            if k == key {
+                return Some(fmt.clone());
+            }
+        }
+        let fmt = unsafe {
+            dwrite
+                .CreateTextFormat(
+                    windows::core::w!("Microsoft YaHei UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    font_px.max(9.0),
+                    windows::core::w!("zh-cn"),
+                )
+                .ok()?
+        };
+        unsafe {
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        self.cached_wrap_fmt = Some((key, fmt.clone()));
+        Some(fmt)
     }
 
     pub fn open_with(&mut self, notice: UpdateNotice) {
@@ -424,7 +480,9 @@ impl UpgradeModalState {
         panel_radius: f32,
         s: f32,
         ga: f32,
+        skin: UiSkin,
         th: &PanelTheme,
+        mark_bmp: Option<&ID2D1Bitmap>,
         en: bool,
         mouse: (f32, f32),
     ) {
@@ -435,24 +493,27 @@ impl UpgradeModalState {
         if ma <= 0.005 {
             return;
         }
+        let pal = modal_skin_palette(skin);
         let light = !th.night;
+        let stroke_style = self.ensure_stroke(factory);
+        let wrap_fmt = self.ensure_wrap_fmt(dwrite, 12.0 * s).unwrap_or_else(|| fmt_body.clone());
 
-        // Backdrop scrim
+        // Backdrop scrim matching active theme mood
         fill_round_rect(
             ctx,
             p_rect,
             panel_radius,
             D2D1_COLOR_F {
-                r: if light { 0.08 } else { 0.01 },
-                g: if light { 0.09 } else { 0.01 },
-                b: if light { 0.14 } else { 0.03 },
-                a: (if light { 0.36 } else { 0.62 }) * ma,
+                r: pal.scrim.r,
+                g: pal.scrim.g,
+                b: pal.scrim.b,
+                a: pal.scrim.a * ma,
             },
         );
 
         let scale = 0.955 + 0.045 * ma;
-        let cw = 416.0 * s * scale;
-        let ch = 446.0 * s * scale;
+        let cw = 420.0 * s * scale;
+        let ch = 468.0 * s * scale;
         let slide_y = (1.0 - ma) * 8.0 * s;
         let card = RectF::new(
             p_rect.x + (p_rect.w - cw) * 0.5,
@@ -460,19 +521,24 @@ impl UpgradeModalState {
             cw,
             ch,
         );
-        let cr = 26.0 * s;
+        let cr = 24.0 * s;
         self.hits.card = card;
 
         // Ambient floating card shadow
         soft_blob(
             ctx,
             (card.x + card.w * 0.5, card.y + card.h * 0.5 + 16.0 * s),
-            card.w * 0.54,
-            D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: (if light { 0.16 } else { 0.54 }) * ma },
+            card.w * 0.56,
+            D2D1_COLOR_F {
+                r: pal.shadow.r,
+                g: pal.shadow.g,
+                b: pal.shadow.b,
+                a: pal.shadow.a * ma,
+            },
             14,
         );
 
-        // Clip entire modal inside rounded 26px card
+        // Clip entire modal inside rounded 24px card
         let rt: &ID2D1RenderTarget = ctx;
         unsafe {
             let Ok(clip_g) = factory.CreateRoundedRectangleGeometry(&card.rounded(cr)) else {
@@ -492,61 +558,75 @@ impl UpgradeModalState {
             };
             ID2D1RenderTarget::PushLayer(ctx, &lp, &layer);
 
-            // Card base fill
-            let (card_bg_t, card_bg_b) = if light {
-                (
-                    D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.99 * ma },
-                    D2D1_COLOR_F { r: 0.985, g: 0.985, b: 0.99, a: 0.99 * ma },
-                )
-            } else {
-                (
-                    D2D1_COLOR_F { r: 0.07, g: 0.055, b: 0.09, a: 0.97 * ma },
-                    D2D1_COLOR_F { r: 0.035, g: 0.025, b: 0.045, a: 0.99 * ma },
-                )
-            };
+            // Card base fill directly from Daimon PanelTheme
+            let card_bg_t = fade(th.card_top, (if light { 0.985 } else { 0.975 }) * ma);
+            let card_bg_b = fade(th.card_bot, 0.99 * ma);
             fill_round_rect_vgrad(ctx, card, cr, card_bg_t, card_bg_b);
+            draw_glass_sheen(factory, ctx, card, cr, th.night, ma * 0.72);
 
-            // Upper 228px Hero Sky Stage
+            // Upper 228px Daimon Hero Sanctuary Stage
             let stage_h = 228.0 * s * scale;
             let stage = RectF::new(card.x, card.y, card.w, stage_h);
-            if light {
-                let sky_stops = [
-                    D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 0.580, g: 0.788, b: 1.000, a: ma } }, // #94C9FF
-                    D2D1_GRADIENT_STOP { position: 0.35, color: D2D1_COLOR_F { r: 0.812, g: 0.910, b: 1.000, a: ma } }, // #CFE8FF
-                    D2D1_GRADIENT_STOP { position: 0.78, color: D2D1_COLOR_F { r: 0.945, g: 0.972, b: 1.000, a: ma } },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 1.000, g: 1.000, b: 1.000, a: ma } },
-                ];
-                if let Ok(col) = rt.CreateGradientStopCollection(&sky_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
-                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: stage.x + stage.w * 0.15, y: stage.y },
-                        endPoint: D2D_POINT_2F { x: stage.x + stage.w * 0.5, y: stage.y + stage.h },
-                    };
-                    if let Ok(br) = ctx.CreateLinearGradientBrush(&props, None, &col) {
-                        ctx.FillRectangle(&stage.to_d2d(), &br);
-                    }
-                }
-            } else {
-                let sky_stops = [
-                    D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 0.106, g: 0.208, b: 0.361, a: ma } }, // #1B355C
-                    D2D1_GRADIENT_STOP { position: 0.42, color: D2D1_COLOR_F { r: 0.169, g: 0.141, b: 0.267, a: ma } }, // #2B2444
-                    D2D1_GRADIENT_STOP { position: 0.84, color: D2D1_COLOR_F { r: 0.09, g: 0.06, b: 0.11, a: ma } },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 0.06, g: 0.045, b: 0.075, a: ma } },
-                ];
-                if let Ok(col) = rt.CreateGradientStopCollection(&sky_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
-                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: stage.x, y: stage.y },
-                        endPoint: D2D_POINT_2F { x: stage.x + stage.w * 0.4, y: stage.y + stage.h },
-                    };
-                    if let Ok(br) = ctx.CreateLinearGradientBrush(&props, None, &col) {
-                        ctx.FillRectangle(&stage.to_d2d(), &br);
-                    }
+            let sky_stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: fade(pal.stage_top, ma) },
+                D2D1_GRADIENT_STOP { position: 0.48, color: fade(pal.stage_mid, ma) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: fade(pal.stage_bot, ma) },
+            ];
+            if let Ok(col) = rt.CreateGradientStopCollection(&sky_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F { x: stage.x + stage.w * 0.12, y: stage.y },
+                    endPoint: D2D_POINT_2F { x: stage.x + stage.w * 0.65, y: stage.y + stage.h },
+                };
+                if let Ok(br) = ctx.CreateLinearGradientBrush(&props, None, &col) {
+                    ctx.FillRectangle(&stage.to_d2d(), &br);
                 }
             }
 
-            // 5 Floating 3D Pearlescent Badges (back -> hero -> right bokeh foreground)
-            let sc_unit = 44.0 * s * scale;
+            // Central eclipse corona glow behind Hero badge
             let st_cx = stage.x + stage.w * 0.50;
-            let st_cy = stage.y + stage.h * 0.52;
+            let st_cy = stage.y + stage.h * 0.51;
+            let corona_stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: fade(pal.corona, 0.30 * ma) },
+                D2D1_GRADIENT_STOP { position: 0.55, color: fade(pal.corona, 0.08 * ma) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: fade(pal.corona, 0.0) },
+            ];
+            if let Ok(ccol) = rt.CreateGradientStopCollection(&corona_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                    center: D2D_POINT_2F { x: st_cx, y: st_cy },
+                    gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                    radiusX: stage.w * 0.44,
+                    radiusY: stage.h * 0.58,
+                };
+                if let Ok(rbr) = ctx.CreateRadialGradientBrush(&rprops, None, &ccol) {
+                    ctx.FillRectangle(&stage.to_d2d(), &rbr);
+                }
+            }
+
+            // Subtle twinkling 4-point Daimon stars inside the stage
+            const STARS: &[(f32, f32, f32, f32)] = &[
+                (0.14, 0.22, 4.2, 0.0),
+                (0.28, 0.14, 3.0, 1.4),
+                (0.84, 0.20, 4.5, 2.2),
+                (0.76, 0.72, 3.2, 3.7),
+                (0.18, 0.74, 2.8, 4.9),
+                (0.64, 0.16, 2.5, 0.8),
+            ];
+            for &(fx, fy, sr, ph) in STARS {
+                let tw = 0.38 + 0.62 * (0.5 + 0.5 * (self.elapsed * 2.1 + ph).sin());
+                let r_out = sr * s * (0.85 + 0.22 * tw);
+                fill_sparkle_star4(
+                    factory,
+                    ctx,
+                    stage.x + stage.w * fx,
+                    stage.y + stage.h * fy,
+                    r_out,
+                    r_out * 0.34,
+                    fade(pal.star, 0.68 * tw * ma),
+                );
+            }
+
+            // 5 Floating 3D Scalloped Crystal Badges (back -> hero -> right bokeh foreground)
+            let sc_unit = 44.0 * s * scale;
             let order = [3usize, 2, 1, 0, 4];
             for idx in order {
                 let b = &self.badges[idx];
@@ -554,7 +634,9 @@ impl UpgradeModalState {
                 if pop <= 0.02 {
                     continue;
                 }
-                let bob = (self.elapsed * 1.45 + idx as f32 * 1.3).sin() * if idx == 0 { 4.5 } else { 2.8 } * s;
+                let bob = (self.elapsed * 1.45 + idx as f32 * 1.3).sin()
+                    * if idx == 0 { 4.2 } else { 2.6 }
+                    * s;
                 let bx = st_cx + b.pos.0 * sc_unit;
                 let by = st_cy - b.pos.1 * sc_unit - b.bounce_y.x * 16.0 * s + bob;
                 let radius = 48.0 * s * scale * b.scale * pop;
@@ -563,23 +645,18 @@ impl UpgradeModalState {
                 let angle_z = b.sway_z.x * 0.14 + (self.elapsed * 0.9 + idx as f32).sin() * 0.04;
 
                 if idx == 0 {
-                    // Breathing elliptical blue shadow beneath hero badge
+                    // Breathing elliptical ground shadow matching active skin accent
                     let sh_k = (1.0 - (b.bounce_y.x * 0.28).clamp(0.0, 0.55)).clamp(0.45, 1.0);
                     soft_blob(
                         ctx,
                         (bx, stage.y + stage.h * 0.87),
                         radius * 0.72 * sh_k,
-                        D2D1_COLOR_F {
-                            r: if light { 0.28 } else { 0.36 },
-                            g: if light { 0.50 } else { 0.52 },
-                            b: 0.94,
-                            a: (if light { 0.28 } else { 0.34 }) * sh_k * ma,
-                        },
+                        fade(pal.ground_shadow, (if light { 0.28 } else { 0.36 }) * sh_k * ma),
                         10,
                     );
                 }
 
-                draw_pearlescent_badge(
+                draw_crystal_badge(
                     factory,
                     ctx,
                     bx,
@@ -588,48 +665,75 @@ impl UpgradeModalState {
                     cos_y,
                     cos_x,
                     angle_z,
+                    idx == 0,
                     b.warm,
                     if idx == 0 { self.pink_mix } else { 0.0 },
                     b.blur_sigma * s,
+                    &pal,
+                    if idx == 0 { mark_bmp } else { None },
+                    stroke_style.as_ref(),
                     ma,
                 );
             }
 
-            // Bottom 18% soft mist fade into card body
-            let mist_h = stage.h * 0.24;
+            // Soft mist fade into card body + Daimon star hairline divider
+            let mist_h = stage.h * 0.22;
             let mist_r = D2D_RECT_F {
                 left: stage.x,
                 top: stage.y + stage.h - mist_h,
                 right: stage.x + stage.w,
                 bottom: stage.y + stage.h + 2.0,
             };
-            let mist_col = if light {
-                D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: ma }
-            } else {
-                D2D1_COLOR_F { r: 0.06, g: 0.045, b: 0.075, a: ma }
-            };
+            let mist_col = fade(th.card_top, ma);
             if let Some(mg) = crate::panel_widgets::make_vgrad(
                 ctx,
                 mist_r.top,
                 mist_r.bottom,
-                fade(mist_col, 0.0),
+                fade(th.card_top, 0.0),
                 mist_col,
             ) {
                 ctx.FillRectangle(&mist_r, &mg);
             }
+            if let Ok(diam_br) =
+                ctx.CreateSolidColorBrush(&fade(th.accent_rim, 0.90 * ma), None)
+            {
+                emblem::draw_star_divider(
+                    factory,
+                    ctx,
+                    card.x + 36.0 * s,
+                    card.x + card.w - 36.0 * s,
+                    stage.y + stage.h - 1.0 * s,
+                    3.2 * s,
+                    fade(th.hair, 0.88 * ma),
+                    &diam_br,
+                );
+            }
 
-            // Typography (Title + 2-line description)
-            let body_y = stage.y + stage.h + 4.0 * s;
-            let title_col = if light {
-                D2D1_COLOR_F { r: 0.075, g: 0.075, b: 0.085, a: ma }
-            } else {
-                D2D1_COLOR_F { r: 0.97, g: 0.95, b: 0.98, a: ma }
-            };
-            let sub_col = if light {
-                D2D1_COLOR_F { r: 0.376, g: 0.376, b: 0.392, a: ma } // #606060
-            } else {
-                D2D1_COLOR_F { r: 0.72, g: 0.69, b: 0.76, a: ma }
-            };
+            // Version pill below divider
+            let ver_text = format!("v{}", self.notice.version.trim_start_matches('v'));
+            let pill_w = (ver_text.len() as f32 * 7.2 + 20.0).max(58.0) * s;
+            let pill_h = 20.0 * s;
+            let pill_r = RectF::new(
+                card.x + (card.w - pill_w) * 0.5,
+                stage.y + stage.h + 10.0 * s,
+                pill_w,
+                pill_h,
+            );
+            fill_round_rect(ctx, pill_r, pill_h * 0.5, fade(th.chip_bg, ma));
+            stroke_round_rect(ctx, pill_r, pill_h * 0.5, fade(th.accent_rim, 0.55 * ma), 0.9);
+            draw_text_centered(
+                ctx,
+                dwrite,
+                fmt_btn,
+                &ver_text,
+                pill_r,
+                fade(th.accent, ma),
+            );
+
+            // Typography (Title + wrapping multi-line release notes)
+            let body_y = pill_r.y + pill_r.h + 8.0 * s;
+            let title_col = fade(th.ink, ma);
+            let sub_col = fade(th.ink2, ma);
             draw_text_centered(
                 ctx,
                 dwrite,
@@ -638,21 +742,42 @@ impl UpgradeModalState {
                 RectF::new(card.x + 24.0 * s, body_y, card.w - 48.0 * s, 28.0 * s),
                 title_col,
             );
-            draw_text_centered(
-                ctx,
-                dwrite,
-                fmt_body,
-                self.notice.notes(en),
-                RectF::new(card.x + 28.0 * s, body_y + 34.0 * s, card.w - 56.0 * s, 46.0 * s),
-                sub_col,
+            let notes_r = RectF::new(
+                card.x + 28.0 * s,
+                body_y + 32.0 * s,
+                card.w - 56.0 * s,
+                54.0 * s,
             );
+            let notes_text = self.notice.notes(en);
+            if !notes_text.is_empty() && sub_col.a > 0.002 {
+                let wide: Vec<u16> = windows::core::HSTRING::from(notes_text).as_wide().to_vec();
+                if let (Ok(layout), Ok(br)) = (
+                    dwrite.CreateTextLayout(&wide, &wrap_fmt, notes_r.w.max(8.0), notes_r.h.max(8.0)),
+                    ctx.CreateSolidColorBrush(&sub_col, None),
+                ) {
+                    let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                    let ny = if layout.GetMetrics(&mut m).is_ok() {
+                        notes_r.y + (notes_r.h - m.height) * 0.5 - 0.5
+                    } else {
+                        notes_r.y
+                    };
+                    // wrap_fmt already uses DWRITE_TEXT_ALIGNMENT_CENTER, so draw at notes_r.x
+                    // to center every line cleanly without double-shifting multi-line blocks.
+                    ctx.DrawTextLayout(
+                        D2D_POINT_2F { x: notes_r.x, y: ny },
+                        &layout,
+                        &br,
+                        windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
+            }
 
-            // Stacked Primary + Secondary Action Buttons (height=40*s, radius=10*s)
+            // Stacked Primary + Secondary Action Buttons
             let btn_w = card.w - 52.0 * s;
             let btn_h = 40.0 * s * scale;
             let btn_x = card.x + 26.0 * s;
-            let pri_y = card.y + card.h - 30.0 * s - btn_h * 2.0 - 8.0 * s;
-            let sec_y = pri_y + btn_h + 8.0 * s;
+            let pri_y = card.y + card.h - 26.0 * s - btn_h * 2.0 - 9.0 * s;
+            let sec_y = pri_y + btn_h + 9.0 * s;
 
             let pri_base = RectF::new(btn_x, pri_y, btn_w, btn_h);
             let sec_r = RectF::new(btn_x, sec_y, btn_w, btn_h);
@@ -669,22 +794,16 @@ impl UpgradeModalState {
                 ph,
             );
 
-            // Primary Obsidian Button (`#131313`) with cursor-tracking aurora sweep
-            let btn_rad = 10.0 * s;
-            fill_round_rect(
-                ctx,
-                pri_r,
-                btn_rad,
-                D2D1_COLOR_F { r: 0.075, g: 0.075, b: 0.082, a: ma }, // #131313
-            );
+            let btn_rad = 11.0 * s;
+            fill_round_rect_vgrad(ctx, pri_r, btn_rad, fade(th.btn_top, ma), fade(th.btn_bot, ma));
             if self.primary_glow_alpha > 0.01 {
                 let gx = pri_r.x + pri_r.w * self.primary_glow_x.x.clamp(0.0, 1.0);
                 let gy = pri_r.y + pri_r.h * 0.5;
                 let stops = [
-                    D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 0.878, g: 0.400, b: 0.722, a: 0.82 * self.primary_glow_alpha * ma } },
-                    D2D1_GRADIENT_STOP { position: 0.36, color: D2D1_COLOR_F { r: 0.310, g: 0.275, b: 0.898, a: 0.76 * self.primary_glow_alpha * ma } },
-                    D2D1_GRADIENT_STOP { position: 0.68, color: D2D1_COLOR_F { r: 0.086, g: 0.282, b: 0.659, a: 0.68 * self.primary_glow_alpha * ma } },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 0.02, g: 0.03, b: 0.08, a: 0.0 } },
+                    D2D1_GRADIENT_STOP { position: 0.0, color: fade(pal.cta_a, 0.85 * self.primary_glow_alpha * ma) },
+                    D2D1_GRADIENT_STOP { position: 0.42, color: fade(pal.cta_b, 0.72 * self.primary_glow_alpha * ma) },
+                    D2D1_GRADIENT_STOP { position: 0.76, color: fade(pal.cta_c, 0.54 * self.primary_glow_alpha * ma) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: fade(pal.cta_c, 0.0) },
                 ];
                 if let (Ok(bg_clip), Ok(blayer), Ok(col)) = (
                     factory.CreateRoundedRectangleGeometry(&pri_r.rounded(btn_rad)),
@@ -719,12 +838,7 @@ impl UpgradeModalState {
                 ctx,
                 pri_r,
                 btn_rad,
-                D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: (if light { 0.14 } else { 0.24 } + 0.24 * self.primary_glow_alpha) * ma,
-                },
+                fade(th.accent_rim, (0.58 + 0.34 * self.primary_glow_alpha) * ma),
                 1.0,
             );
             let pri_lbl = if self.notice.from_file {
@@ -740,40 +854,21 @@ impl UpgradeModalState {
                 fmt_btn,
                 pri_lbl,
                 pri_r,
-                D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: ma },
+                fade(th.btn_text, ma),
             );
 
             // Secondary Button (`Not now` / `暂时不用`)
             let sec_hov = sec_r.contains(mouse.0, mouse.1);
-            let sec_bg = if light {
-                D2D1_COLOR_F {
-                    r: if sec_hov { 0.96 } else { 1.0 },
-                    g: if sec_hov { 0.965 } else { 1.0 },
-                    b: if sec_hov { 0.98 } else { 1.0 },
-                    a: ma,
-                }
-            } else {
-                D2D1_COLOR_F {
-                    r: if sec_hov { 0.16 } else { 0.11 },
-                    g: if sec_hov { 0.14 } else { 0.095 },
-                    b: if sec_hov { 0.20 } else { 0.14 },
-                    a: ma,
-                }
-            };
-            let sec_border = if light {
-                D2D1_COLOR_F { r: 0.882, g: 0.882, b: 0.882, a: ma } // #E1E1E1
-            } else {
-                D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.14 * ma }
-            };
+            let sec_bg = fade(if sec_hov { th.row_hover } else { th.chip_bg }, ma);
             fill_round_rect(ctx, sec_r, btn_rad, sec_bg);
-            stroke_round_rect(ctx, sec_r, btn_rad, sec_border, 1.0);
+            stroke_round_rect(ctx, sec_r, btn_rad, fade(th.hair, ma), 1.0);
             draw_text_centered(
                 ctx,
                 dwrite,
                 fmt_btn,
                 if en { "Not now" } else { "暂时不用" },
                 sec_r,
-                title_col,
+                fade(th.ink2, ma),
             );
 
             ctx.PopLayer();
@@ -781,26 +876,131 @@ impl UpgradeModalState {
             ManuallyDrop::drop(&mut lp.opacityBrush);
         }
 
-        // Crisp 1px outer card rim
+        // Crisp 1px crystal outer card rim matching active skin
         stroke_round_rect(
             ctx,
             card,
             cr,
-            if light {
-                D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.08 * ma }
-            } else {
-                D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.18 * ma }
-            },
-            1.0,
+            fade(th.accent_rim, (if light { 0.42 } else { 0.36 }) * ma),
+            1.1,
         );
     }
 }
 
-/// Renders one scalloped 3D pearlescent glass badge with simulated extruded depth
-/// bevel, Fresnel glass rim, diagonal blue-to-pink pearl shading, soft bokeh
-/// layering for DOF satellites, and beveled cobalt-indigo checkmark.
+struct ModalPalette {
+    scrim: D2D1_COLOR_F,
+    shadow: D2D1_COLOR_F,
+    stage_top: D2D1_COLOR_F,
+    stage_mid: D2D1_COLOR_F,
+    stage_bot: D2D1_COLOR_F,
+    corona: D2D1_COLOR_F,
+    star: D2D1_COLOR_F,
+    ground_shadow: D2D1_COLOR_F,
+    face_a: D2D1_COLOR_F,
+    face_b: D2D1_COLOR_F,
+    face_c: D2D1_COLOR_F,
+    face_hover: D2D1_COLOR_F,
+    extrude_a: D2D1_COLOR_F,
+    extrude_b: D2D1_COLOR_F,
+    rim_outer: D2D1_COLOR_F,
+    warm_a: D2D1_COLOR_F,
+    warm_b: D2D1_COLOR_F,
+    symbol_a: D2D1_COLOR_F,
+    symbol_b: D2D1_COLOR_F,
+    cta_a: D2D1_COLOR_F,
+    cta_b: D2D1_COLOR_F,
+    cta_c: D2D1_COLOR_F,
+}
+
+fn c_rgb(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a,
+    }
+}
+
+fn modal_skin_palette(skin: UiSkin) -> ModalPalette {
+    match skin {
+        UiSkin::CrimsonObsidian => ModalPalette {
+            scrim: c_rgb(0x04, 0x02, 0x05, 0.72),
+            shadow: c_rgb(0x00, 0x00, 0x00, 0.64),
+            stage_top: c_rgb(0x2B, 0x07, 0x0F, 1.0),
+            stage_mid: c_rgb(0x14, 0x04, 0x0A, 1.0),
+            stage_bot: c_rgb(0x07, 0x04, 0x07, 1.0),
+            corona: c_rgb(0xD8, 0x10, 0x26, 1.0),
+            star: c_rgb(0xFF, 0xD6, 0xDC, 1.0),
+            ground_shadow: c_rgb(0xC6, 0x12, 0x26, 1.0),
+            face_a: c_rgb(0x26, 0x07, 0x0F, 0.98),
+            face_b: c_rgb(0x6B, 0x0C, 0x1D, 0.98),
+            face_c: c_rgb(0xD4, 0x19, 0x2E, 0.98),
+            face_hover: c_rgb(0xE8, 0xB8, 0x66, 0.98),
+            extrude_a: c_rgb(0x78, 0x06, 0x14, 0.94),
+            extrude_b: c_rgb(0xE0, 0x1B, 0x32, 0.94),
+            rim_outer: c_rgb(0xFF, 0xD6, 0xDC, 0.90),
+            warm_a: c_rgb(0x88, 0x14, 0x24, 0.85),
+            warm_b: c_rgb(0xE8, 0xB8, 0x66, 0.85),
+            symbol_a: c_rgb(0xFF, 0xE6, 0xEC, 0.98),
+            symbol_b: c_rgb(0xE8, 0xB8, 0x66, 0.96),
+            cta_a: c_rgb(0xFF, 0x4A, 0x62, 1.0),
+            cta_b: c_rgb(0xE8, 0xB8, 0x66, 1.0),
+            cta_c: c_rgb(0x82, 0x07, 0x15, 1.0),
+        },
+        UiSkin::AmethystNight => ModalPalette {
+            scrim: c_rgb(0x06, 0x03, 0x0D, 0.70),
+            shadow: c_rgb(0x00, 0x00, 0x00, 0.60),
+            stage_top: c_rgb(0x24, 0x16, 0x42, 1.0),
+            stage_mid: c_rgb(0x12, 0x0B, 0x24, 1.0),
+            stage_bot: c_rgb(0x08, 0x05, 0x12, 1.0),
+            corona: c_rgb(0xA6, 0x7C, 0xFF, 1.0),
+            star: c_rgb(0xF8, 0xD4, 0x86, 1.0),
+            ground_shadow: c_rgb(0xA6, 0x7C, 0xFF, 1.0),
+            face_a: c_rgb(0x22, 0x14, 0x3E, 0.98),
+            face_b: c_rgb(0x5E, 0x38, 0xAC, 0.98),
+            face_c: c_rgb(0xC6, 0xA8, 0xFF, 0.98),
+            face_hover: c_rgb(0xF8, 0xD4, 0x86, 0.98),
+            extrude_a: c_rgb(0x48, 0x24, 0x90, 0.94),
+            extrude_b: c_rgb(0xA6, 0x7C, 0xFF, 0.94),
+            rim_outer: c_rgb(0xEA, 0xE0, 0xFF, 0.90),
+            warm_a: c_rgb(0x6E, 0x48, 0xC8, 0.85),
+            warm_b: c_rgb(0xF8, 0xD4, 0x86, 0.85),
+            symbol_a: c_rgb(0xF4, 0xEE, 0xFF, 0.98),
+            symbol_b: c_rgb(0xF8, 0xD4, 0x86, 0.96),
+            cta_a: c_rgb(0xE8, 0xDC, 0xFF, 1.0),
+            cta_b: c_rgb(0xF8, 0xD4, 0x86, 1.0),
+            cta_c: c_rgb(0x7E, 0x54, 0xE0, 1.0),
+        },
+        UiSkin::IvoryGold => ModalPalette {
+            scrim: c_rgb(0x2C, 0x22, 0x14, 0.34),
+            shadow: c_rgb(0x4A, 0x34, 0x18, 0.22),
+            stage_top: c_rgb(0xF7, 0xEC, 0xDA, 1.0),
+            stage_mid: c_rgb(0xFB, 0xF6, 0xEC, 1.0),
+            stage_bot: c_rgb(0xFF, 0xFD, 0xF9, 1.0),
+            corona: c_rgb(0xD4, 0xA4, 0x4C, 1.0),
+            star: c_rgb(0xC2, 0x28, 0x46, 1.0),
+            ground_shadow: c_rgb(0xB6, 0x8A, 0x3E, 1.0),
+            face_a: c_rgb(0xFF, 0xFB, 0xF2, 0.99),
+            face_b: c_rgb(0xF0, 0xDA, 0xB8, 0.99),
+            face_c: c_rgb(0xD8, 0xA8, 0x54, 0.99),
+            face_hover: c_rgb(0xC2, 0x28, 0x46, 0.98),
+            extrude_a: c_rgb(0xB6, 0x8A, 0x3E, 0.92),
+            extrude_b: c_rgb(0x9E, 0x1E, 0x38, 0.92),
+            rim_outer: c_rgb(0x7A, 0x56, 0x20, 0.88),
+            warm_a: c_rgb(0xE8, 0xC8, 0x90, 0.85),
+            warm_b: c_rgb(0xC2, 0x28, 0x46, 0.80),
+            symbol_a: c_rgb(0x9E, 0x1E, 0x38, 0.96),
+            symbol_b: c_rgb(0x7A, 0x56, 0x20, 0.96),
+            cta_a: c_rgb(0xFF, 0xF3, 0xD4, 1.0),
+            cta_b: c_rgb(0xDC, 0x50, 0x6A, 1.0),
+            cta_c: c_rgb(0x9E, 0x1E, 0x38, 1.0),
+        },
+    }
+}
+
+/// Renders one scalloped 3D crystal badge themed for the active Daimon skin.
 #[allow(clippy::too_many_arguments)]
-fn draw_pearlescent_badge(
+fn draw_crystal_badge(
     factory: &ID2D1Factory1,
     ctx: &ID2D1DeviceContext,
     cx: f32,
@@ -809,9 +1009,13 @@ fn draw_pearlescent_badge(
     cos_y: f32,
     cos_x: f32,
     angle_z: f32,
+    is_hero: bool,
     warm: bool,
-    pink_mix: f32,
+    accent_mix: f32,
     blur_sigma: f32,
+    pal: &ModalPalette,
+    mark_bmp: Option<&ID2D1Bitmap>,
+    _stroke_style: Option<&ID2D1StrokeStyle>,
     ga: f32,
 ) {
     let unit = scallop_unit_polygon();
@@ -845,15 +1049,9 @@ fn draw_pearlescent_badge(
         let passes = ((blur_sigma * 0.85).ceil() as usize).clamp(3, 7);
         let alpha_base = (0.36 / passes as f32 * 2.15).clamp(0.06, 0.24) * ga;
         let (c0, c1) = if warm {
-            (
-                D2D1_COLOR_F { r: 0.56, g: 0.44, b: 0.90, a: alpha_base },
-                D2D1_COLOR_F { r: 1.00, g: 0.66, b: 0.58, a: alpha_base },
-            )
+            (fade(pal.warm_a, alpha_base), fade(pal.warm_b, alpha_base))
         } else {
-            (
-                D2D1_COLOR_F { r: 0.36, g: 0.66, b: 0.96, a: alpha_base },
-                D2D1_COLOR_F { r: 0.98, g: 0.64, b: 0.84, a: alpha_base },
-            )
+            (fade(pal.face_b, alpha_base), fade(pal.face_c, alpha_base))
         };
         for i in (0..passes).rev() {
             let spread = 1.0 + (i as f32 / passes as f32) * (blur_sigma * 0.042);
@@ -875,31 +1073,28 @@ fn draw_pearlescent_badge(
                 }
             }
         }
-        // Soft blurred checkmark silhouette in center
-        let ck_alpha = (0.64 - blur_sigma * 0.032).clamp(0.22, 0.64) * ga;
-        draw_badge_checkmark(
+        // Soft 4-point Daimon star inside satellite badges
+        let st_alpha = (0.72 - blur_sigma * 0.036).clamp(0.24, 0.72) * ga;
+        let st_r = radius * 0.34 * cos_y.max(0.4);
+        fill_sparkle_star4(
             factory,
             ctx,
             cx,
             cy,
-            radius,
-            cos_y,
-            cos_x,
-            angle_z,
-            D2D1_COLOR_F { r: 0.14, g: 0.16, b: 0.36, a: ck_alpha },
-            D2D1_COLOR_F { r: 0.28, g: 0.24, b: 0.56, a: ck_alpha },
-            blur_sigma > 5.0,
+            st_r,
+            st_r * 0.34,
+            fade(pal.symbol_b, st_alpha),
         );
         return;
     }
 
-    // Hero crisp 3D extruded pearlescent glass badge
+    // Hero crisp 3D extruded crystal badge
     let depth_x = (1.0 - cos_y) * 9.0 + 1.5;
     let depth_y = 4.2 + (1.0 - cos_x) * 8.0;
     if let Some(extrude_g) = build_geom(radius * 1.01, depth_x * 0.45, depth_y * 0.58) {
         let stops = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 0.22, g: 0.50, b: 0.88, a: 0.90 * ga } },
-            D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 0.92, g: 0.44, b: 0.72, a: 0.92 * ga } },
+            D2D1_GRADIENT_STOP { position: 0.0, color: fade(pal.extrude_a, 0.92 * ga) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: fade(pal.extrude_b, 0.92 * ga) },
         ];
         unsafe {
             if let Ok(col) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
@@ -915,17 +1110,15 @@ fn draw_pearlescent_badge(
     }
 
     if let Some(face_g) = build_geom(radius, 0.0, 0.0) {
-        let c_blue = lerp_color(
-            D2D1_COLOR_F { r: 0.30, g: 0.64, b: 0.95, a: 0.98 * ga },
-            D2D1_COLOR_F { r: 0.96, g: 0.52, b: 0.76, a: 0.98 * ga },
-            pink_mix * 0.42,
+        let c_hi = lerp_color(
+            fade(pal.face_c, ga),
+            fade(pal.face_hover, ga),
+            accent_mix * 0.52,
         );
-        let c_pearl = D2D1_COLOR_F { r: 0.82, g: 0.90, b: 0.99, a: 0.98 * ga };
-        let c_pink = D2D1_COLOR_F { r: 1.00, g: 0.62, b: 0.80, a: 0.98 * ga };
         let stops = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: c_blue },
-            D2D1_GRADIENT_STOP { position: 0.48, color: c_pearl },
-            D2D1_GRADIENT_STOP { position: 1.0, color: c_pink },
+            D2D1_GRADIENT_STOP { position: 0.0, color: fade(pal.face_a, ga) },
+            D2D1_GRADIENT_STOP { position: 0.52, color: fade(pal.face_b, ga) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: c_hi },
         ];
         unsafe {
             if let Ok(col) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
@@ -937,115 +1130,83 @@ fn draw_pearlescent_badge(
                     ctx.FillGeometry(&face_g, &br, None);
                 }
             }
-            // Glass rim Fresnel outer stroke
-            if let Ok(rim) = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.90 * ga }, None) {
+            if let Ok(rim) = ctx.CreateSolidColorBrush(&fade(pal.rim_outer, 0.90 * ga), None) {
                 ctx.DrawGeometry(&face_g, &rim, 1.5, None);
             }
         }
     }
 
-    // Inner glass bevel ring (0.91 scale)
+    // Inner bevel ring
     if let Some(ring_g) = build_geom(radius * 0.90, 0.0, 0.0) {
         unsafe {
-            if let Ok(br) = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.68 * ga }, None) {
+            if let Ok(br) = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.54 * ga }, None) {
                 ctx.DrawGeometry(&ring_g, &br, 1.0, None);
             }
         }
     }
 
-    // Diagonal softbox glass specular ellipse on upper-left face
+    // Upper-left softbox specular
     unsafe {
-        if let Ok(spec) = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.28 * ga }, None) {
+        if let Ok(spec) = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.24 * ga }, None) {
             ctx.FillEllipse(
                 &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: cx - radius * 0.22 * cos_y, y: cy - radius * 0.34 * cos_x },
+                    point: D2D_POINT_2F { x: cx - radius * 0.20 * cos_y, y: cy - radius * 0.34 * cos_x },
                     radiusX: radius * 0.44 * cos_y,
-                    radiusY: radius * 0.20 * cos_x,
+                    radiusY: radius * 0.18 * cos_x,
                 },
                 &spec,
             );
         }
     }
 
-    // Central beveled cobalt-indigo-plum checkmark
-    draw_badge_checkmark(
-        factory,
-        ctx,
-        cx,
-        cy,
-        radius,
-        cos_y,
-        cos_x,
-        angle_z,
-        D2D1_COLOR_F { r: 0.14, g: 0.22, b: 0.56, a: ga },
-        D2D1_COLOR_F { r: 0.36, g: 0.18, b: 0.48, a: ga },
-        false,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_badge_checkmark(
-    factory: &ID2D1Factory1,
-    ctx: &ID2D1DeviceContext,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    cos_y: f32,
-    cos_x: f32,
-    angle_z: f32,
-    col_a: D2D1_COLOR_F,
-    col_b: D2D1_COLOR_F,
-    soft: bool,
-) {
-    let (sz, cz) = angle_z.sin_cos();
-    let tr = |ux: f32, uy: f32| {
-        let x = ux * radius * 1.15 * cos_y;
-        let y = -uy * radius * 1.15 * cos_x;
-        D2D_POINT_2F {
-            x: cx + x * cz - y * sz,
-            y: cy + x * sz + y * cz,
-        }
-    };
-    let p0 = tr(-0.245, 0.022);
-    let p1 = tr(-0.065, -0.158);
-    let p2 = tr(0.245, 0.152);
-    let stroke_w = (radius * if soft { 0.18 } else { 0.15 }).max(2.0);
-    let props = D2D1_STROKE_STYLE_PROPERTIES {
-        startCap: D2D1_CAP_STYLE_ROUND,
-        endCap: D2D1_CAP_STYLE_ROUND,
-        lineJoin: D2D1_LINE_JOIN_ROUND,
-        ..Default::default()
-    };
-    let Ok(style) = (unsafe {
-        windows::Win32::Graphics::Direct2D::ID2D1Factory::CreateStrokeStyle(factory, &props, None)
-    }) else {
-        return;
-    };
-    let rt: &ID2D1RenderTarget = ctx;
-    unsafe {
-        let Ok(geom) = factory.CreatePathGeometry() else { return; };
-        let Ok(sink) = geom.Open() else { return; };
-        sink.BeginFigure(p0, windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW);
-        sink.AddLine(p1);
-        sink.AddLine(p2);
-        sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
-        let _ = sink.Close();
-
-        if !soft {
-            // Subtle glass rim under checkmark
-            if let Ok(glow) = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.44 * col_a.a }, None) {
-                ctx.DrawGeometry(&geom, &glow, stroke_w + 3.0, &style);
+    // Hero emblem: crisp Daimon v1.5 mark bitmap (transformed with 3D cos_y/cos_x/angle_z)
+    if is_hero {
+        if let Some(bmp) = mark_bmp {
+            let mw = radius * 1.18 * cos_y;
+            let mh = radius * 1.18 * cos_x;
+            let dest = D2D_RECT_F {
+                left: cx - mw * 0.5,
+                top: cy - mh * 0.5,
+                right: cx + mw * 0.5,
+                bottom: cy + mh * 0.5,
+            };
+            unsafe {
+                let mut prev = Matrix3x2::identity();
+                ctx.GetTransform(&mut prev);
+                let rot = Matrix3x2::rotation(angle_z.to_degrees(), cx, cy);
+                ctx.SetTransform(&(rot * prev));
+                ID2D1RenderTarget::DrawBitmap(
+                    rt,
+                    bmp,
+                    Some(&dest),
+                    ga,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+                ctx.SetTransform(&prev);
             }
-        }
-        let stops = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: col_a },
-            D2D1_GRADIENT_STOP { position: 1.0, color: col_b },
-        ];
-        if let Ok(col) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
-            let lprops = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: p0, endPoint: p2 };
-            if let Ok(br) = ctx.CreateLinearGradientBrush(&lprops, None, &col) {
-                ctx.DrawGeometry(&geom, &br, stroke_w, &style);
-            }
+        } else {
+            // Fallback beveled crescent + 4-point star seal
+            let r_sm = radius * 0.22 * cos_y.min(cos_x);
+            fill_sparkle_star4(
+                factory,
+                ctx,
+                cx + radius * 0.16 * cos_y,
+                cy - radius * 0.14 * cos_x,
+                r_sm,
+                r_sm * 0.34,
+                fade(pal.symbol_b, ga),
+            );
+            let r_lg = radius * 0.42 * cos_y.min(cos_x);
+            fill_sparkle_star4(
+                factory,
+                ctx,
+                cx - radius * 0.08 * cos_y,
+                cy + radius * 0.06 * cos_x,
+                r_lg,
+                r_lg * 0.34,
+                fade(pal.symbol_a, ga),
+            );
         }
     }
 }

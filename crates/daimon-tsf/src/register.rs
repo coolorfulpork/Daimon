@@ -7,7 +7,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CLASSES_ROOT,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE,
     KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::HKL;
@@ -72,13 +72,13 @@ impl Drop for OwnedKey {
 pub fn register_server() -> Result<()> {
     let dll_path = get_module_path(dll_instance())?;
     let clsid_str = format_guid(&CLSID_DAIMON_TEXT_SERVICE);
-    let clsid_key_path = format!("CLSID\\{clsid_str}");
+    let clsid_key_path = format!("Software\\Classes\\CLSID\\{clsid_str}");
     let inproc_key_path = format!("{clsid_key_path}\\InprocServer32");
 
-    set_reg_sz(HKEY_CLASSES_ROOT, &clsid_key_path, None, DAIMON_DISPLAY_NAME)?;
-    set_reg_sz(HKEY_CLASSES_ROOT, &inproc_key_path, None, &dll_path)?;
+    set_reg_sz(HKEY_LOCAL_MACHINE, &clsid_key_path, None, DAIMON_DISPLAY_NAME)?;
+    set_reg_sz(HKEY_LOCAL_MACHINE, &inproc_key_path, None, &dll_path)?;
     set_reg_sz(
-        HKEY_CLASSES_ROOT,
+        HKEY_LOCAL_MACHINE,
         &inproc_key_path,
         Some("ThreadingModel"),
         "Apartment",
@@ -157,9 +157,9 @@ pub fn unregister_server() -> Result<()> {
         };
     }
 
-    let clsid_key_path = format!("CLSID\\{}", format_guid(&CLSID_DAIMON_TEXT_SERVICE));
+    let clsid_key_path = format!("Software\\Classes\\CLSID\\{}", format_guid(&CLSID_DAIMON_TEXT_SERVICE));
     let wide_path = to_wide_null(&clsid_key_path);
-    let status = unsafe { RegDeleteTreeW(HKEY_CLASSES_ROOT, PCWSTR(wide_path.as_ptr())) };
+    let status = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(wide_path.as_ptr())) };
     if status.is_err() && status != ERROR_FILE_NOT_FOUND {
         return Err(windows_core::Error::from(status.to_hresult()));
     }

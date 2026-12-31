@@ -17,11 +17,11 @@ pub const DAIMON_DISPLAY_NAME: &str = "Daimon IME";
 /// Base Named Pipe prefix shared by the TSF shell and the daemon process.
 pub const IPC_PIPE_NAME: &str = r"\\.\pipe\DaimonImeIpcV1";
 
-/// Fallback SDDL allowing Low/AppContainer/Medium/High integrity processes to connect.
-pub const IPC_PIPE_SDDL: &str = "D:(A;;GRGW;;;WD)(A;;GRGW;;;AC)S:(ML;;NW;;;LW)";
+/// Fallback SDDL allowing owner, AppContainer, and Low/Medium/High integrity processes.
+pub const IPC_PIPE_SDDL: &str = "D:(A;;GRGW;;;OW)(A;;GRGW;;;AC)S:(ML;;NW;;;LW)";
 
 /// Binary IPC wire format version.
-pub const IPC_PROTOCOL_VERSION: u16 = 3;
+pub const IPC_PROTOCOL_VERSION: u16 = 4;
 
 /// Returns the session-scoped Named Pipe path for `session_id`.
 pub fn session_pipe_name(session_id: u32) -> String {

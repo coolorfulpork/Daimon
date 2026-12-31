@@ -39,8 +39,8 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::Input::KeyboardAndMouse::HKL;
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::TextServices::{
-    CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr, TF_INPUTPROCESSORPROFILE,
-    TF_IPPMF_ENABLEPROFILE, TF_IPPMF_FORSESSION, TF_IPP_FLAG_ENABLED,
+    CLSID_TF_InputProcessorProfiles, GUID_TFCAT_TIP_KEYBOARD, ITfInputProcessorProfileMgr,
+    TF_INPUTPROCESSORPROFILE, TF_IPPMF_ENABLEPROFILE, TF_IPPMF_FORSESSION, TF_IPP_FLAG_ENABLED,
     TF_PROFILETYPE_INPUTPROCESSOR, TF_PROFILETYPE_KEYBOARDLAYOUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -90,9 +90,27 @@ pub struct HandshakeRegistry {
     entries: Mutex<HashMap<u32, HandshakeEntry>>,
 }
 
+const HANDSHAKE_PRUNE_AGE: Duration = Duration::from_secs(120);
+const HANDSHAKE_MAX_ENTRIES: usize = 256;
+
 impl HandshakeRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn prune_locked(map: &mut HashMap<u32, HandshakeEntry>, now: Instant) {
+        if map.len() >= HANDSHAKE_MAX_ENTRIES {
+            map.retain(|_, e| now.saturating_duration_since(e.last_seen) <= HANDSHAKE_PRUNE_AGE);
+            if map.len() >= HANDSHAKE_MAX_ENTRIES {
+                if let Some(oldest_pid) = map
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_seen)
+                    .map(|(pid, _)| *pid)
+                {
+                    map.remove(&oldest_pid);
+                }
+            }
+        }
     }
 
     pub fn record_handshake(&self, pid: u32, uiless_requested: bool) {
@@ -104,6 +122,7 @@ impl HandshakeRegistry {
             return;
         }
         if let Ok(mut guard) = self.entries.lock() {
+            Self::prune_locked(&mut guard, now);
             let entry = guard.entry(pid).or_insert(HandshakeEntry {
                 last_seen: now,
                 uiless_requested,
@@ -123,6 +142,7 @@ impl HandshakeRegistry {
             return;
         }
         if let Ok(mut guard) = self.entries.lock() {
+            Self::prune_locked(&mut guard, now);
             let entry = guard.entry(pid).or_insert(HandshakeEntry {
                 last_seen: now,
                 uiless_requested: false,
@@ -141,6 +161,7 @@ impl HandshakeRegistry {
             return;
         }
         if let Ok(mut guard) = self.entries.lock() {
+            Self::prune_locked(&mut guard, now);
             let entry = guard.entry(pid).or_insert(HandshakeEntry {
                 last_seen: now,
                 uiless_requested: host_renders_ui,
@@ -384,11 +405,12 @@ impl GameShieldMonitor {
         handshakes: Arc<HandshakeRegistry>,
         game_profiles: Arc<GameProfileRegistry>,
         ui: Option<CandidateUiHandle>,
+        enabled: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel::<Result<isize, String>>(1);
         let thread = thread::Builder::new()
             .name("daimon-game-shield".to_owned())
-            .spawn(move || run_monitor_thread(handshakes, game_profiles, ui, tx))
+            .spawn(move || run_monitor_thread(handshakes, game_profiles, ui, enabled, tx))
             .map_err(|e| format!("failed to spawn game shield thread: {e}"))?;
 
         let hwnd_raw = rx
@@ -450,6 +472,7 @@ struct MonitorState {
     handshakes: Arc<HandshakeRegistry>,
     game_profiles: Arc<GameProfileRegistry>,
     ui: Option<CandidateUiHandle>,
+    enabled: Arc<std::sync::atomic::AtomicBool>,
     evaluator: GameShieldEvaluator,
     pending_fg_hwnd: HWND,
     pending_pid: u32,
@@ -559,6 +582,9 @@ unsafe extern "system" fn shield_wnd_proc(
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MonitorState;
             if !ptr.is_null() {
                 let state = &mut *ptr;
+                if !state.enabled.load(std::sync::atomic::Ordering::Acquire) {
+                    return LRESULT(0);
+                }
                 let hinted = HWND(wparam.0 as *mut c_void);
                 let fg_hwnd = if hinted.0.is_null() {
                     GetForegroundWindow()
@@ -579,7 +605,10 @@ unsafe extern "system" fn shield_wnd_proc(
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MonitorState;
                 if !ptr.is_null() {
                     let state = &mut *ptr;
-                    let fg_hwnd = GetForegroundWindow();
+                    if !state.enabled.load(std::sync::atomic::Ordering::Acquire) {
+                    return LRESULT(0);
+                }
+                let fg_hwnd = GetForegroundWindow();
                     let target_hwnd = if fg_hwnd.0.is_null() {
                         state.pending_fg_hwnd
                     } else {
@@ -611,6 +640,7 @@ fn run_monitor_thread(
     handshakes: Arc<HandshakeRegistry>,
     game_profiles: Arc<GameProfileRegistry>,
     ui: Option<CandidateUiHandle>,
+    enabled: Arc<std::sync::atomic::AtomicBool>,
     ready_tx: mpsc::SyncSender<Result<isize, String>>,
 ) {
     let _com = ComStaGuard::init();
@@ -645,6 +675,7 @@ fn run_monitor_thread(
         handshakes,
         game_profiles,
         ui,
+        enabled,
         evaluator: GameShieldEvaluator::new(),
         pending_fg_hwnd: HWND::default(),
         pending_pid: 0,
@@ -817,6 +848,14 @@ fn try_activate_system_profile_via_tsf() -> bool {
         Err(_) => return false,
     };
 
+    // Skip session-wide broadcast when a non-Daimon profile is already active.
+    let mut active = TF_INPUTPROCESSORPROFILE::default();
+    if unsafe { profile_mgr.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut active) }.is_ok()
+        && active.clsid != CLSID_DAIMON_TEXT_SERVICE
+    {
+        return true;
+    }
+
     let enumerator = match unsafe { profile_mgr.EnumProfiles(0) } {
         Ok(e) => e,
         Err(_) => return false,
@@ -865,7 +904,8 @@ fn try_activate_system_profile_via_tsf() -> bool {
     }
 }
 
-/// Restores the Daimon TSF profile via `ITfInputProcessorProfileMgr::ActivateProfile`.
+/// Restores the Daimon TSF profile via `ITfInputProcessorProfileMgr::ActivateProfile`,
+/// skipping redundant session-wide broadcasts when Daimon is already active.
 fn restore_daimon_profile() -> bool {
     let profile_mgr: ITfInputProcessorProfileMgr = match unsafe {
         CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)
@@ -873,6 +913,14 @@ fn restore_daimon_profile() -> bool {
         Ok(mgr) => mgr,
         Err(_) => return false,
     };
+
+    let mut active = TF_INPUTPROCESSORPROFILE::default();
+    if unsafe { profile_mgr.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut active) }.is_ok()
+        && active.clsid == CLSID_DAIMON_TEXT_SERVICE
+        && active.guidProfile == GUID_DAIMON_PROFILE_ZH_CN
+    {
+        return true;
+    }
 
     unsafe {
         profile_mgr
@@ -1112,7 +1160,14 @@ mod tests {
 
     #[test]
     fn registry_classification_matches_games_and_strict_anticheat() {
-        let reg = GameProfileRegistry::with_builtin_defaults();
+        let mut reg = GameProfileRegistry::with_builtin_defaults();
+        let games_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("installer")
+            .join("games.toml");
+        let toml = std::fs::read_to_string(&games_path).expect("read installer/games.toml");
+        reg.apply_toml_overrides(&toml);
         assert_eq!(classify_exe(&reg, Some(r"C:\Games\cs2.exe")), (true, false));
         assert_eq!(
             classify_exe(&reg, Some("VALORANT-Win64-Shipping.exe")),

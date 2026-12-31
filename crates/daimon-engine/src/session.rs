@@ -260,6 +260,10 @@ impl InputSession {
         }
     }
 
+    pub fn has_active_preedit(&self) -> bool {
+        !self.preedit.is_empty()
+    }
+
     pub fn chinese_punctuation(&self) -> bool {
         self.decoder_config.chinese_punctuation
     }
@@ -439,6 +443,12 @@ impl InputSession {
                 return true;
             }
             if shift_held {
+                // Korean 2-Set tense initials (Q/W/E/R/T/O/P) compose Hangul directly.
+                if self.decoder_config.scheme == PinyinScheme::Korean2Set
+                    && matches!(event.virtual_key, 0x51 | 0x57 | 0x45 | 0x52 | 0x54 | 0x4F | 0x50)
+                {
+                    return true;
+                }
                 return false;
             }
             return (0x41..=0x5A).contains(&event.virtual_key);
@@ -499,6 +509,7 @@ impl InputSession {
             0x41..=0x5A | VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_BACK | VK_DELETE
             | VK_ESCAPE | VK_RETURN | VK_SPACE | VK_UP | VK_DOWN | VK_OEM_MINUS | VK_PRIOR
             | VK_OEM_PLUS | VK_NEXT => true,
+            VK_OEM_COMMA if !shift_held => true,
             0x30..=0x39 if !shift_held => true,
             _ => false,
         }
@@ -698,9 +709,18 @@ impl InputSession {
             return self.consumed(None);
         }
 
-        // Shift + A..Z passes through when preedit is empty (preserves normal Shift+A chord behavior
-        // and prevents hijacking single capital letters); once composing, Shift+A..Z stays inside preedit.
+        // Shift + A..Z passes through when preedit is empty (preserves normal Shift+A chord behavior),
+        // except Korean 2-Set tense initials (Q/W/E/R/T/O/P -> ㅃ/ㅉ/ㄸ/ㄲ/ㅆ/ㅒ/ㅖ).
         if shift_held {
+            if self.decoder_config.scheme == PinyinScheme::Korean2Set
+                && matches!(event.virtual_key, 0x51 | 0x57 | 0x45 | 0x52 | 0x54 | 0x4F | 0x50)
+            {
+                self.last_committed_digit = false;
+                let ch = event.virtual_key as u8 as char;
+                self.insert_preedit_char(ch);
+                self.refresh_candidates(true, now_secs);
+                return self.consumed(None);
+            }
             self.last_committed_digit = false;
             return self.passthrough();
         }
@@ -815,6 +835,18 @@ impl InputSession {
                 let commit = self.commit_candidate_at(self.selected_on_page, now_secs);
                 self.consumed(commit)
             }
+            0x60..=0x69 if self.is_slash_font_mode() => {
+                // Numpad digits always append to the styled text in /f font-style mode.
+                let ch = (b'0' + (event.virtual_key - 0x60) as u8) as char;
+                self.insert_preedit_char(ch);
+                self.refresh_candidates(true, now_secs);
+                self.consumed(None)
+            }
+            0x30 if !shift_held && self.is_slash_font_mode() => {
+                self.insert_preedit_char('0');
+                self.refresh_candidates(true, now_secs);
+                self.consumed(None)
+            }
             0x31..=0x39 if !shift_held => {
                 let idx = (event.virtual_key - 0x31) as usize;
                 let has_item = self.page_index * self.page_size + idx < self.candidates.len();
@@ -828,11 +860,6 @@ impl InputSession {
                 } else {
                     self.consumed(None)
                 }
-            }
-            0x30 if !shift_held && self.is_slash_font_mode() => {
-                self.insert_preedit_char('0');
-                self.refresh_candidates(true, now_secs);
-                self.consumed(None)
             }
             VK_UP => {
                 self.move_selection(-1);
@@ -921,7 +948,24 @@ impl InputSession {
             self.refresh_candidates(true, now_secs);
             return self.consumed(None);
         }
+        if !shift_held && event.virtual_key == VK_OEM_COMMA {
+            self.change_page(-1);
+            return self.consumed(None);
+        }
         if !shift_held && event.virtual_key == VK_OEM_PERIOD {
+            // Standard IME `.` page-next when multiple candidate pages exist and input
+            // is not English/URL-like; otherwise append `.` so domains (`example.com`) work.
+            let is_english_like = (self.decoder_config.mixed_english
+                && self.decoder_config.scheme == PinyinScheme::FullPinyin
+                && crate::english::looks_like_english(&self.preedit))
+                || self.preedit.eq_ignore_ascii_case("www");
+            if !self.preedit.contains('.')
+                && !is_english_like
+                && self.candidates.len() > self.page_size
+            {
+                self.change_page(1);
+                return self.consumed(None);
+            }
             self.preedit.push('.');
             self.refresh_candidates(true, now_secs);
             return self.consumed(None);
@@ -1032,19 +1076,18 @@ impl InputSession {
                 let commit = self.commit_candidate_at(self.selected_on_page, now_secs);
                 self.consumed(commit)
             }
-            0x30 | 0x38 | 0x39 if !shift_held => {
-                let ch = event.virtual_key as u8 as char;
-                self.insert_preedit_char(ch);
-                self.refresh_candidates(true, now_secs);
-                self.consumed(None)
-            }
-            0x31..=0x37 if !shift_held => {
+            0x30..=0x39 if !shift_held => {
+                if event.virtual_key == 0x30 {
+                    self.insert_preedit_char('0');
+                    self.refresh_candidates(true, now_secs);
+                    return self.consumed(None);
+                }
                 let idx = (event.virtual_key - 0x31) as usize;
                 let has_item = self.page_index * self.page_size + idx < self.candidates.len();
                 let english_pref = self.decoder_config.mixed_english
                     && crate::english::looks_like_english(&self.preedit)
                     && !has_item;
-                if english_pref {
+                if idx >= self.page_size || english_pref {
                     let ch = event.virtual_key as u8 as char;
                     self.insert_preedit_char(ch);
                     self.refresh_candidates(true, now_secs);
@@ -1572,6 +1615,7 @@ impl InputSession {
             selected: self.selected_on_page as u16,
             page_index: self.page_index as u16,
             total_candidates: self.candidates.len().min(u16::MAX as usize) as u16,
+            page_size: self.page_size.clamp(1, 9) as u8,
         })
     }
 
@@ -2281,9 +2325,21 @@ mod tests {
         }
     }
 
+    fn test_game_registry() -> crate::game_profile::GameProfileRegistry {
+        let mut reg = crate::game_profile::GameProfileRegistry::with_builtin_defaults();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("installer")
+            .join("games.toml");
+        let toml = std::fs::read_to_string(&path).expect("read installer/games.toml");
+        reg.apply_toml_overrides(&toml);
+        reg
+    }
+
     #[test]
     fn cs2_full_gameplay_chat_and_return_loop() {
-        let reg = crate::game_profile::GameProfileRegistry::with_builtin_defaults();
+        let reg = test_game_registry();
         let cs2 = reg.find_by_exe("cs2.exe").expect("cs2 profile");
 
         let lex = Arc::new(Lexicon::starter());
@@ -2417,7 +2473,7 @@ mod tests {
 
     #[test]
     fn cs2_esc_and_enter_with_preedit_and_cancel_chat() {
-        let reg = crate::game_profile::GameProfileRegistry::with_builtin_defaults();
+        let reg = test_game_registry();
         let cs2 = reg.find_by_exe("cs2.exe").expect("cs2 profile");
         let lex = Arc::new(Lexicon::starter());
         let mut session = InputSession::new(lex, InputMode::Chinese);
@@ -2494,7 +2550,7 @@ mod tests {
 
     #[test]
     fn cs2_console_tilde_locks_english_and_closes_via_tilde_or_esc() {
-        let reg = crate::game_profile::GameProfileRegistry::with_builtin_defaults();
+        let reg = test_game_registry();
         let cs2 = reg.find_by_exe("cs2.exe").expect("cs2 profile");
         let lex = Arc::new(Lexicon::starter());
         let mut session = InputSession::new(lex, InputMode::Chinese);
@@ -2572,7 +2628,7 @@ mod tests {
 
     #[test]
     fn lol_and_dnf_enter_opens_chat_types_chinese_and_enter_returns_to_passthrough() {
-        let reg = crate::game_profile::GameProfileRegistry::with_builtin_defaults();
+        let reg = test_game_registry();
         for exe in ["league of legends.exe", "dnf.exe"] {
             let prof = reg.find_by_exe(exe).expect("game profile");
             let lex = Arc::new(Lexicon::starter());
@@ -2639,7 +2695,7 @@ mod tests {
 
     #[test]
     fn right_alt_and_ctrl_space_toggle_language_within_game_chat() {
-        let reg = crate::game_profile::GameProfileRegistry::with_builtin_defaults();
+        let reg = test_game_registry();
         let cs2 = reg.find_by_exe("cs2.exe").expect("cs2 profile");
         let lex = Arc::new(Lexicon::starter());
         let mut session = InputSession::new(lex, InputMode::Chinese);
@@ -2771,7 +2827,7 @@ mod tests {
 
     #[test]
     fn focus_lost_and_reset_restore_game_passthrough_and_preserve_desktop_regression() {
-        let reg = crate::game_profile::GameProfileRegistry::with_builtin_defaults();
+        let reg = test_game_registry();
         let cs2 = reg.find_by_exe("cs2.exe").expect("cs2 profile");
         let lex = Arc::new(Lexicon::starter());
 
@@ -2937,5 +2993,74 @@ mod tests {
         let _ = session.handle_key(ctrl_dot);
         assert!(session.chinese_punctuation());
         assert!(session.would_consume_key(key_down(VK_OEM_COMMA)));
+    }
+
+    #[test]
+    fn single_letter_syllable_multipage_and_page_size_nine_selection() {
+        let lex = Arc::new(Lexicon::starter());
+        let mut session = InputSession::new(lex, InputMode::Chinese);
+        session.set_page_size(9);
+
+        for sample in ["y", "zh", "shi"] {
+            let _ = session.handle_key(key_down(VK_ESCAPE));
+            type_ascii(&mut session, sample);
+            let comp = session.composition().expect("sample composition");
+            assert!(
+                comp.total_candidates > 9,
+                "expected multi-page candidates for {sample}, got {}",
+                comp.total_candidates
+            );
+            assert_eq!(comp.page_size, 9);
+            assert_eq!(comp.candidates.len(), 9);
+
+            // '.' pages forward and ',' pages back cleanly.
+            let next_resp = session.handle_key(key_down(VK_OEM_PERIOD));
+            let next_page = match next_resp {
+                IpcResponse::StateUpdate {
+                    composition: Some(c),
+                    ..
+                } => c,
+                other => panic!("expected page 1 for {sample}, got {other:?}"),
+            };
+            assert_eq!(next_page.page_index, 1);
+
+            let prev_resp = session.handle_key(key_down(VK_OEM_COMMA));
+            let prev_page = match prev_resp {
+                IpcResponse::StateUpdate {
+                    composition: Some(c),
+                    ..
+                } => c,
+                other => panic!("expected page 0 for {sample}, got {other:?}"),
+            };
+            assert_eq!(prev_page.page_index, 0);
+        }
+
+        // Verify keys '8' and '9' commit candidates 8 and 9 when page_size == 9.
+        let _ = session.handle_key(key_down(VK_ESCAPE));
+        type_ascii(&mut session, "shi");
+        let comp = session.composition().expect("shi composition");
+        let expected_8 = comp.candidates[7].text.clone();
+        assert_eq!(
+            session.handle_key(key_down(0x38)),
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some(expected_8),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+        type_ascii(&mut session, "shi");
+        let expected_9 = session.composition().expect("shi composition 2").candidates[8]
+            .text
+            .clone();
+        assert_eq!(
+            session.handle_key(key_down(0x39)),
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some(expected_9),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
     }
 }

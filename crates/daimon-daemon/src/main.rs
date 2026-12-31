@@ -166,7 +166,13 @@ fn main() {
     let active_dict_path = std::fs::read_to_string(&pointer_path)
         .ok()
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
+        .filter(|s| {
+            !s.is_empty()
+                && !s.contains('/')
+                && !s.contains('\\')
+                && !s.contains("..")
+                && !s.contains(':')
+        })
         .map(|name| data_dir.join(name))
         .filter(|p| p.is_file())
         .unwrap_or_else(|| data_dir.join("active.ddict"));
@@ -262,6 +268,7 @@ fn main() {
             selected: 0,
             page_index: 0,
             total_candidates: 5,
+            page_size: 7,
         };
         let handle = ui.handle();
         handle.update(
@@ -325,11 +332,42 @@ fn main() {
         h.update_appearance(candidate_ui::CandidateAppearance::from_config(&daemon_cfg));
         h
     });
-    let mut shield_monitor = if !opts.headless && daemon_cfg.game_shield {
+    let mut daemon_mutex_guard = None;
+    if !opts.headless && !opts.demo_ui {
+        use windows::core::w;
+        use windows::Win32::System::Threading::CreateMutexW;
+        if let Ok(h) = unsafe { CreateMutexW(None, false, w!("Local\\DaimonImeDaemonV1")) } {
+            daemon_mutex_guard = Some(h);
+        }
+        // Optional one-shot background sync at startup strictly when offline_only == false.
+        if !daemon_cfg.offline_only {
+            if let Ok(cur_exe) = std::env::current_exe() {
+                if let Some(dir) = cur_exe.parent() {
+                    let sync_exe = dir.join("daimon-sync.exe");
+                    if sync_exe.is_file() {
+                        use std::os::windows::process::CommandExt;
+                        let _ = std::process::Command::new(&sync_exe)
+                            .args(["--boot-delay", "15", "--silent"])
+                            .creation_flags(0x0800_0000)
+                            .spawn();
+                    }
+                }
+            }
+        }
+    }
+
+    let aux_provider = Arc::new(AuxProvider::new(AuxConfig::from_daemon_config(&daemon_cfg)));
+    let metrics = Arc::new(DaemonMetrics::new(
+        daemon_cfg.offline_only,
+        daemon_cfg.game_shield,
+        custom_snapshot_loaded,
+    ));
+    let mut shield_monitor = if !opts.headless {
         match GameShieldMonitor::start(
             Arc::clone(&handshake_registry),
             Arc::clone(&game_profiles),
             ui_handle.clone(),
+            metrics.game_shield_flag(),
         ) {
             Ok(monitor) => Some(monitor),
             Err(e) => {
@@ -343,12 +381,6 @@ fn main() {
         None
     };
 
-    let aux_provider = Arc::new(AuxProvider::new(AuxConfig::from_daemon_config(&daemon_cfg)));
-    let metrics = Arc::new(DaemonMetrics::new(
-        daemon_cfg.offline_only,
-        daemon_cfg.game_shield,
-        custom_snapshot_loaded,
-    ));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let config_generation = Arc::new(AtomicU64::new(1));
     let mut tray_icon = if !opts.headless && !opts.demo_ui {
@@ -357,6 +389,7 @@ fn main() {
             opts.pipe_name.clone(),
             Arc::clone(&engine),
             Arc::clone(&aux_provider),
+            Arc::clone(&metrics),
             ui_handle.clone(),
             Arc::clone(&config_generation),
             Arc::clone(&stop_flag),
@@ -398,6 +431,11 @@ fn main() {
     let _ = engine.save_habits();
     if let Some(ref mut u) = ui {
         u.shutdown();
+    }
+    if let Some(h) = daemon_mutex_guard {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(h);
+        }
     }
 
     if let Err(e) = server_res {

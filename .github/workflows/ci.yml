@@ -48,7 +48,7 @@ jobs:
         shell: pwsh
         run: .\scripts\build-all.ps1
 
-      - name: Verify PE architecture, exports, CRT, and import red lines
+      - name: Verify PE architecture, exports, CRT, icons, and import red lines
         shell: pwsh
         run: |
           @'
@@ -65,6 +65,7 @@ jobs:
               dd_off = opt_off + (112 if magic == 0x20B else 96)
               exp_rva, _ = struct.unpack_from('<II', data, dd_off)
               imp_rva, _ = struct.unpack_from('<II', data, dd_off + 8)
+              rsrc_rva, _ = struct.unpack_from('<II', data, dd_off + 16)
               sec_off = opt_off + opt_hdr_size
               sections = [struct.unpack_from('<IIII', data, sec_off + i * 40 + 8) for i in range(num_sections)]
 
@@ -95,32 +96,54 @@ jobs:
                       imports.append(read_cstr(rva_to_off(name_rva)))
                       io += 20
 
-              return arch, subsystem, len(data) / 1024.0, exports, imports
+              rsrc_types = set()
+              if rsrc_rva:
+                  ro = rva_to_off(rsrc_rva)
+                  if ro is not None:
+                      _, _, _, _, n_named, n_id = struct.unpack_from('<IIHHHH', data, ro)
+                      for i in range(n_named + n_id):
+                          nid, _ = struct.unpack_from('<II', data, ro + 16 + i * 8)
+                          if (nid & 0x80000000) == 0:
+                              rsrc_types.add(nid)
+
+              return arch, subsystem, len(data) / 1024.0, exports, imports, rsrc_types, data
 
           expected = ['DllCanUnloadNow', 'DllGetClassObject', 'DllRegisterServer', 'DllUnregisterServer']
           tsf_ban = ('winhttp', 'wininet', 'ws2_32', 'mswsock', 'webview', 'electron')
           settings_ban = ('winhttp', 'wininet', 'ws2_32', 'mswsock')
+          daemon_ban = ('winhttp', 'crypt32', 'wininet', 'ws2_32', 'mswsock')
+          banned_strs = (b'dnf.exe', b'cs2.exe', b'valorant-win64-shipping.exe', b'C:\\Users\\')
 
           for name, exp_arch in [('daimon_tsf_x64.dll', 'AMD64'), ('daimon_tsf_x86.dll', 'I386')]:
-              arch, subsys, kb, exports, imports = inspect_pe(f'dist/{name}')
+              arch, subsys, kb, exports, imports, rsrc_types, raw = inspect_pe(f'dist/{name}')
               assert arch == exp_arch, f'{name}: arch {arch} != {exp_arch}'
               assert kb < 500.0, f'{name}: size {kb:.1f}KB exceeds 500KB limit'
               assert sorted(exports) == sorted(expected), f'{name}: unexpected exports {exports}'
+              assert 3 in rsrc_types and 14 in rsrc_types, f'{name}: missing RT_ICON/RT_GROUP_ICON: {rsrc_types}'
+              low_raw = raw.lower()
+              for bs in banned_strs:
+                  assert bs.lower() not in low_raw, f'{name}: leaked string {bs!r}'
               for imp in imports:
                   low = imp.lower()
                   assert 'vcruntime' not in low and 'msvcp' not in low, f'{name}: dynamic CRT {imp}'
                   assert not any(b in low for b in tsf_ban), f'{name}: banned import {imp}'
 
           for name in ['daimon-daemon.exe', 'daimon-sync.exe', 'daimon-settings.exe']:
-              arch, subsys, kb, exports, imports = inspect_pe(f'dist/{name}')
+              arch, subsys, kb, exports, imports, rsrc_types, raw = inspect_pe(f'dist/{name}')
               assert arch == 'AMD64', f'{name}: arch {arch}'
               assert subsys == 2, f'{name}: expected GUI subsystem 2, got {subsys}'
+              assert 3 in rsrc_types and 14 in rsrc_types, f'{name}: missing RT_ICON/RT_GROUP_ICON: {rsrc_types}'
+              low_raw = raw.lower()
+              for bs in banned_strs:
+                  assert bs.lower() not in low_raw, f'{name}: leaked string {bs!r}'
               for imp in imports:
                   low = imp.lower()
                   assert 'vcruntime' not in low and 'msvcp' not in low, f'{name}: dynamic CRT {imp}'
                   assert 'webview' not in low and 'electron' not in low, f'{name}: banned runtime {imp}'
                   if name == 'daimon-settings.exe':
                       assert not any(b in low for b in settings_ban), f'{name}: banned network import {imp}'
+                  if name == 'daimon-daemon.exe':
+                      assert not any(b in low for b in daemon_ban), f'{name}: banned daemon import {imp}'
 
           print('PE gate passed for all 5 artifacts.')
           '@ | python -

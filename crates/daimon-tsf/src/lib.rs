@@ -33,7 +33,18 @@ pub(crate) fn inc_ref() {
 }
 
 pub(crate) fn dec_ref() {
-    DLL_REF_COUNT.fetch_sub(1, Ordering::AcqRel);
+    let mut cur = DLL_REF_COUNT.load(Ordering::Acquire);
+    while cur > 0 {
+        match DLL_REF_COUNT.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
 }
 
 // Expose DllMain to libcmt's _DllMainCRTStartup without #[no_mangle], so rustc does not

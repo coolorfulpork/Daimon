@@ -1,8 +1,9 @@
 ; SPDX-License-Identifier: Apache-2.0
 ; Daimon IME Inno Setup 6 installer script.
+; Zero taskkill, zero PowerShell Bypass, zero schtasks, zero regsvr32.exe spawns.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.1.0"
 #endif
 
 #define MyAppName "Daimon IME"
@@ -18,9 +19,14 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
+AppMutex=Local\DaimonImeDaemonV1
 VersionInfoVersion={#MyAppVersion}.0
+VersionInfoProductVersion={#MyAppVersion}.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoProductName={#MyAppName}
+VersionInfoDescription={#MyAppName} Setup Installer
+VersionInfoCopyright=Copyright (c) 2026 Daimon Contributors (Apache-2.0)
+VersionInfoOriginalFileName=DaimonIME-Setup-v{#MyAppVersion}-x64.exe
 DefaultDirName={autopf}\DaimonIme
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
@@ -32,11 +38,11 @@ SetupIconFile=daimon.ico
 UninstallDisplayIcon={app}\daimon-settings.exe
 UninstallDisplayName={#MyAppName}
 WizardStyle=modern
-Compression=lzma2/max
-SolidCompression=yes
+Compression=zip
+SolidCompression=no
 OutputDir=..\release
 OutputBaseFilename=DaimonIME-Setup-v{#MyAppVersion}-x64
-CloseApplications=no
+CloseApplications=yes
 RestartApplications=no
 
 [Languages]
@@ -46,21 +52,22 @@ Name: "chinesesimplified"; MessagesFile: "{#ZhIsl}"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "autostart"; Description: "开机自动启动 Daimon 守护与词库同步 / Start Daimon automatically at logon"; GroupDescription: "附加任务 / Additional tasks:"
+Name: "autostart"; Description: "开机自动启动 Daimon 守护 / Start Daimon automatically at logon"; GroupDescription: "附加任务 / Additional tasks:"
 Name: "desktopicon"; Description: "创建桌面快捷方式 / Create a desktop shortcut"; GroupDescription: "附加任务 / Additional tasks:"; Flags: unchecked
 
 [Files]
-Source: "..\dist\daimon_tsf_x64.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
-Source: "..\dist\daimon_tsf_x86.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
+Source: "..\dist\daimon_tsf_x64.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete regserver 64bit
+Source: "..\dist\daimon_tsf_x86.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete regserver 32bit
 Source: "..\dist\daimon-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\daimon-sync.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\daimon-settings.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\scripts\install.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\scripts\uninstall.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\scripts\register-tasks.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\games.toml"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\PRIVACY.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[Registry]
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DaimonImeDaemon"; ValueData: """{app}\daimon-daemon.exe"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}\Daimon IME 控制中心"; Filename: "{app}\daimon-settings.exe"; WorkingDir: "{app}"; IconFilename: "{app}\daimon-settings.exe"
@@ -68,29 +75,45 @@ Name: "{autoprograms}\{#MyAppName}\卸载 Daimon IME"; Filename: "{uninstallexe}
 Name: "{autodesktop}\Daimon IME 控制中心"; Filename: "{app}\daimon-settings.exe"; WorkingDir: "{app}"; Tasks: desktopicon; IconFilename: "{app}\daimon-settings.exe"
 
 [Run]
-Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""{app}\daimon_tsf_x64.dll"""; Flags: runhidden waituntilterminated
-Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s ""{app}\daimon_tsf_x86.dll"""; Check: FileExists(ExpandConstant('{syswow64}\regsvr32.exe')); Flags: runhidden waituntilterminated
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register-tasks.ps1"" -InstallDir ""{app}"""; Tasks: autostart; Flags: runhidden waituntilterminated
 Filename: "{app}\daimon-daemon.exe"; WorkingDir: "{app}"; Flags: nowait runasoriginaluser
 Filename: "{app}\daimon-settings.exe"; WorkingDir: "{app}"; Description: "打开 Daimon 控制中心 / Launch Daimon Control Center"; Flags: nowait postinstall runasoriginaluser skipifsilent
 
-[UninstallRun]
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM daimon-daemon.exe"; RunOnceId: "KillDaemon"; Flags: runhidden waituntilterminated
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM daimon-settings.exe"; RunOnceId: "KillSettings"; Flags: runhidden waituntilterminated
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM daimon-sync.exe"; RunOnceId: "KillSync"; Flags: runhidden waituntilterminated
-Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /F /TN DaimonImeDaemon"; RunOnceId: "DelTaskDaemon"; Flags: runhidden waituntilterminated
-Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /F /TN DaimonImeBootSync"; RunOnceId: "DelTaskSync"; Flags: runhidden waituntilterminated
-Filename: "{sys}\regsvr32.exe"; Parameters: "/u /s ""{app}\daimon_tsf_x64.dll"""; RunOnceId: "UnregTsf64"; Flags: runhidden waituntilterminated
-Filename: "{syswow64}\regsvr32.exe"; Parameters: "/u /s ""{app}\daimon_tsf_x86.dll"""; RunOnceId: "UnregTsf86"; Check: FileExists(ExpandConstant('{syswow64}\regsvr32.exe')); Flags: runhidden waituntilterminated
-
 [Code]
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+const
+  WM_CLOSE = $0010;
+
+procedure CloseWindowIfExists(ClassName: String);
 var
-  ResultCode: Integer;
+  Wnd: HWND;
 begin
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM daimon-daemon.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM daimon-settings.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM daimon-sync.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(250);
+  Wnd := FindWindowByClassName(ClassName);
+  if Wnd <> 0 then
+    PostMessage(Wnd, WM_CLOSE, 0, 0);
+end;
+
+procedure GracefullyCloseDaimon();
+var
+  I: Integer;
+begin
+  CloseWindowIfExists('DaimonImePanelUIWindow');
+  CloseWindowIfExists('DaimonImeTrayHostV1');
+  for I := 1 to 15 do
+  begin
+    if (FindWindowByClassName('DaimonImeTrayHostV1') = 0) and
+       (FindWindowByClassName('DaimonImePanelUIWindow') = 0) then
+      Break;
+    Sleep(100);
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  GracefullyCloseDaimon();
   Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  GracefullyCloseDaimon();
+  Result := True;
 end;

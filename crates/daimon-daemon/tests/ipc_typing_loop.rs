@@ -479,7 +479,14 @@ fn pipe_commit_persists_habits_dat_to_data_dir_on_disconnect() {
 
 #[test]
 fn get_stats_returns_valid_runtime_telemetry() {
-    let (pipe_name, _guard) = spawn_test_daemon();
+    let (pipe_name, _guard) = spawn_test_daemon_with_setup(true, |dir| {
+        let games_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("installer")
+            .join("games.toml");
+        fs::copy(&games_src, dir.join("games.toml")).expect("copy games.toml");
+    });
     let client = PipeClient::connect_with_retry(&pipe_name, Duration::from_secs(3));
     let ack = client.send(&IpcRequest::Hello(ClientHello::new(
         std::process::id(),

@@ -240,13 +240,30 @@ pub fn compile_and_write_snapshot(
     let mut external_records: Vec<RimeRecord> = Vec::new();
     let mut pending_unannotated: Vec<PendingUnannotated> = Vec::new();
     for text in extra_rime_texts {
+        let is_extended_char_table = text.contains("41448.dict");
         let (recs, unann) = parse_dict_lines(text);
-        for rec in recs {
-            // Decoder matches up to 6 syllables per word edge; drop ultra-long phrases to save RAM.
-            let syl_count = rec.pinyin.split_whitespace().count();
-            if syl_count <= 6 && !rec.word.is_empty() {
-                external_records.push(rec);
+        for mut rec in recs {
+            if rec.word.is_empty() {
+                continue;
             }
+            // Normalize pinyin BEFORE checking syllable count so compact >6-syllable entries are filtered.
+            let Some((_compact, norm_syls)) = daimon_engine::dict_format::normalize_pinyin(&rec.pinyin) else {
+                continue;
+            };
+            let syl_count = norm_syls.split_whitespace().count();
+            if syl_count > 6 {
+                continue;
+            }
+            // Prune ultra-rare 4-6 syllable tail noise to keep .ddict compact and fast.
+            if syl_count >= 4 && rec.freq <= 10 {
+                continue;
+            }
+            rec.pinyin = norm_syls;
+            if is_extended_char_table && syl_count == 1 {
+                // Keep 41448 rare characters strictly below primary 8105 chars on pages 1-3.
+                rec.freq = rec.freq.min(5);
+            }
+            external_records.push(rec);
         }
         pending_unannotated.extend(unann);
     }
@@ -385,20 +402,6 @@ pub fn compile_and_write_snapshot(
         let _ = std::fs::remove_file(&pointer_tmp);
     }
 
-    // Best-effort cleanup of stale versioned snapshots and legacy active.ddict.
-    if let Ok(entries) = std::fs::read_dir(data_dir) {
-        for entry in entries.flatten() {
-            let fname = entry.file_name();
-            let name = fname.to_string_lossy();
-            if name != versioned_name
-                && (name == ACTIVE_SNAPSHOT_FILE
-                    || (name.starts_with("dict_") && name.ends_with(".ddict")))
-            {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
-
     Ok(CompileReport {
         snapshot_path,
         starter_entries,
@@ -407,6 +410,36 @@ pub fn compile_and_write_snapshot(
         compiled_entries,
         snapshot_bytes,
     })
+}
+
+/// Removes stale versioned `dict_*.ddict` snapshots and legacy `active.ddict`
+/// *after* the daemon has released its previous mmap handle via `ReloadSnapshot`.
+pub fn cleanup_stale_snapshots(data_dir: &Path, active_snapshot_path: &Path) {
+    let active_name = active_snapshot_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    for attempt in 0..3 {
+        let mut any_locked = false;
+        if let Ok(entries) = std::fs::read_dir(data_dir) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let name = fname.to_string_lossy();
+                if name != active_name
+                    && (name == ACTIVE_SNAPSHOT_FILE
+                        || (name.starts_with("dict_") && name.ends_with(".ddict")))
+                {
+                    if std::fs::remove_file(entry.path()).is_err() {
+                        any_locked = true;
+                    }
+                }
+            }
+        }
+        if !any_locked || attempt == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
 }
 
 /// Runs one maintenance pass over `<data_dir>/habits.dat`: fault-tolerantly loads

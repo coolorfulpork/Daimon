@@ -11,17 +11,16 @@ use crate::aux_provider::{AuxConfig, AuxKind, AuxProvider};
 use crate::candidate_ui::CandidateUiHandle;
 use crate::config::{log_diag, DaemonConfig};
 use crate::game_shield::HandshakeRegistry;
-use crate::security::user_pipe_sddl;
+use crate::security::{user_pipe_sddl, verify_pipe_client_integrity};
 use daimon_engine::{Engine, FuzzyConfig, GameProfileRegistry};
 use daimon_ipc::guids::IPC_PROTOCOL_VERSION;
 use daimon_ipc::protocol::{
     modifiers, CaretRect, DaemonAck, DaemonStats, InputMode, IpcRequest, IpcResponse, KeyAction,
-    KeyEvent, IPC_PROTOCOL_VERSION_V1, MAX_FRAME_LEN,
+    KeyEvent, IPC_PROTOCOL_VERSION_V1, IPC_PROTOCOL_VERSION_V3, MAX_FRAME_LEN,
 };
-use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -45,9 +44,39 @@ use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEM
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 const PIPE_BUFFER_SIZE: u32 = MAX_FRAME_LEN as u32;
+const MAX_CONCURRENT_CLIENTS: usize = 64;
 const HABIT_SAVE_INTERVAL: Duration = Duration::from_secs(5);
 const VK_TAB: u16 = 0x09;
 const VK_ESCAPE: u16 = 0x1B;
+
+struct OwnedPipeHandle(HANDLE);
+
+unsafe impl Send for OwnedPipeHandle {}
+
+impl OwnedPipeHandle {
+    fn as_raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for OwnedPipeHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            unsafe {
+                let _ = DisconnectNamedPipe(self.0);
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct ActiveClientGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Live runtime telemetry shared across IPC worker threads for `IpcRequest::GetStats`.
 pub struct DaemonMetrics {
@@ -56,7 +85,7 @@ pub struct DaemonMetrics {
     total_key_latency_us: AtomicU64,
     custom_snapshot_loaded: AtomicBool,
     offline_only: AtomicBool,
-    game_shield_enabled: AtomicBool,
+    game_shield_enabled: Arc<AtomicBool>,
 }
 
 impl DaemonMetrics {
@@ -71,8 +100,12 @@ impl DaemonMetrics {
             total_key_latency_us: AtomicU64::new(0),
             custom_snapshot_loaded: AtomicBool::new(custom_snapshot_loaded),
             offline_only: AtomicBool::new(offline_only),
-            game_shield_enabled: AtomicBool::new(game_shield_enabled),
+            game_shield_enabled: Arc::new(AtomicBool::new(game_shield_enabled)),
         }
+    }
+
+    pub fn game_shield_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.game_shield_enabled)
     }
 
     pub fn update_flags(&self, offline_only: bool, game_shield_enabled: bool) {
@@ -190,6 +223,7 @@ pub fn run_pipe_server(
     };
 
     let active_client_id = Arc::new(AtomicU64::new(0));
+    let active_client_count = Arc::new(AtomicUsize::new(0));
     let habits_dirty = Arc::new(AtomicBool::new(false));
     let last_habit_save = Arc::new(Mutex::new(Instant::now()));
     let last_ws_trim = Arc::new(Mutex::new(Instant::now()));
@@ -230,18 +264,23 @@ pub fn run_pipe_server(
         };
 
         if !connected || stop_flag.load(Ordering::SeqCst) {
-            unsafe {
-                let _ = DisconnectNamedPipe(pipe);
-                let _ = CloseHandle(pipe);
-            }
+            drop(OwnedPipeHandle(pipe));
             if stop_flag.load(Ordering::SeqCst) {
                 break;
             }
             continue;
         }
 
+        let pipe_guard = OwnedPipeHandle(pipe);
+        if active_client_count.load(Ordering::Acquire) >= MAX_CONCURRENT_CLIENTS {
+            log_diag("ipc.client_cap_reached", None, Some(MAX_CONCURRENT_CLIENTS as i32));
+            drop(pipe_guard);
+            continue;
+        }
+        active_client_count.fetch_add(1, Ordering::AcqRel);
+        let client_guard = ActiveClientGuard(Arc::clone(&active_client_count));
+
         let client_id = next_client_id.fetch_add(1, Ordering::Relaxed);
-        let pipe_raw = pipe.0 as isize;
         let data_dir_clone = Arc::clone(&data_dir_shared);
         let engine_clone = Arc::clone(&engine);
         let app_mem_clone = Arc::clone(&app_memory);
@@ -259,9 +298,10 @@ pub fn run_pipe_server(
         let _ = thread::Builder::new()
             .name("daimon-pipe-client".to_owned())
             .spawn(move || {
+                let _client_slot = client_guard;
                 handle_client(
                     client_id,
-                    pipe_raw,
+                    pipe_guard,
                     data_dir_clone,
                     engine_clone,
                     app_mem_clone,
@@ -353,7 +393,7 @@ fn maybe_flush_habits(
 #[allow(clippy::too_many_arguments)]
 fn handle_client(
     client_id: u64,
-    pipe_raw: isize,
+    pipe_guard: OwnedPipeHandle,
     data_dir: Arc<PathBuf>,
     engine: Arc<Engine>,
     app_memory: Arc<Mutex<AppMemory>>,
@@ -369,11 +409,12 @@ fn handle_client(
     ui: Option<CandidateUiHandle>,
     stop_flag: Arc<AtomicBool>,
 ) {
-    let pipe = HANDLE(pipe_raw as *mut c_void);
+    let pipe = pipe_guard.as_raw();
+    let (verified_pid, is_privileged_client) = verify_pipe_client_integrity(pipe);
     let mut session = engine.new_session(InputMode::Chinese);
     let mut synced_config_gen = config_generation.load(Ordering::Acquire);
     let mut client_protocol_version = IPC_PROTOCOL_VERSION;
-    let mut client_pid: u32 = 0;
+    let mut client_pid: u32 = verified_pid;
     let mut client_exe: Option<String> = None;
     let mut uiless_requested = false;
     let mut host_renders_ui = false;
@@ -395,17 +436,23 @@ fn handle_client(
 
         let response = match request {
             IpcRequest::Hello(hello) => {
-                client_pid = hello.pid;
+                // Always trust kernel-verified PID over self-reported hello.pid.
+                client_pid = if verified_pid != 0 {
+                    verified_pid
+                } else {
+                    hello.pid
+                };
                 uiless_requested = hello.uiless_requested;
                 handshake_registry.record_handshake(client_pid, uiless_requested);
-                // Accept both current v3 and legacy v1 TSF DLL clients for seamless in-place upgrades.
+                // Accept current v4 and legacy v1/v3 TSF DLL clients for seamless in-place upgrades.
                 let accepted = hello.protocol_version == IPC_PROTOCOL_VERSION
+                    || hello.protocol_version == IPC_PROTOCOL_VERSION_V3
                     || hello.protocol_version == IPC_PROTOCOL_VERSION_V1;
                 if accepted {
                     client_protocol_version = hello.protocol_version;
                 }
                 let (exe, initial_mode) = match app_memory.lock() {
-                    Ok(mem) => mem.mode_for_pid(hello.pid),
+                    Ok(mem) => mem.mode_for_pid(client_pid),
                     Err(_) => (None, InputMode::Chinese),
                 };
                 if let Some(ref exe_name) = exe {
@@ -460,10 +507,7 @@ fn handle_client(
                 let ctrl_or_alt = (ev.modifiers & (modifiers::CTRL | modifiers::ALT)) != 0;
                 let is_composing_chinese = !is_password
                     && session.mode() == InputMode::Chinese
-                    && session
-                        .composition()
-                        .as_ref()
-                        .is_some_and(|c| !c.preedit.is_empty());
+                    && session.has_active_preedit();
                 let consume = (ev.virtual_key == VK_TAB && !ctrl_or_alt && is_composing_chinese)
                     || session.would_consume_key(ev);
                 IpcResponse::Action(if consume {
@@ -718,64 +762,88 @@ fn handle_client(
                 IpcResponse::Ok
             }
             IpcRequest::ReloadSnapshot { path } => {
-                let t0 = Instant::now();
-                match engine.load_dict_file(Path::new(&path)) {
-                    Ok(()) => {
-                        metrics.set_custom_snapshot_loaded(true);
-                        unsafe {
-                            use windows::Win32::System::Memory::{
-                                SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS,
-                            };
-                            let _ = SetProcessWorkingSetSizeEx(
-                                GetCurrentProcess(),
-                                usize::MAX,
-                                usize::MAX,
-                                SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+                if !is_privileged_client {
+                    log_diag("ipc.reload_snapshot_denied", None, Some(-1));
+                    IpcResponse::Ok
+                } else {
+                    let t0 = Instant::now();
+                    let valid_path = validate_snapshot_path(&data_dir, &path);
+                    match valid_path.and_then(|p| {
+                        engine
+                            .load_dict_file(&p)
+                            .map_err(|e| e.to_string())
+                    }) {
+                        Ok(()) => {
+                            metrics.set_custom_snapshot_loaded(true);
+                            unsafe {
+                                use windows::Win32::System::Memory::{
+                                    SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS,
+                                };
+                                let _ = SetProcessWorkingSetSizeEx(
+                                    GetCurrentProcess(),
+                                    usize::MAX,
+                                    usize::MAX,
+                                    SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+                                );
+                            }
+                            log_diag(
+                                "ipc.reload_snapshot_ok",
+                                Some(t0.elapsed().as_micros()),
+                                Some(0),
                             );
                         }
-                        log_diag(
-                            "ipc.reload_snapshot_ok",
-                            Some(t0.elapsed().as_micros()),
-                            Some(0),
-                        );
+                        Err(_) => {
+                            log_diag(
+                                "ipc.reload_snapshot_failed",
+                                Some(t0.elapsed().as_micros()),
+                                Some(-1),
+                            );
+                        }
                     }
-                    Err(_) => {
-                        log_diag(
-                            "ipc.reload_snapshot_failed",
-                            Some(t0.elapsed().as_micros()),
-                            Some(-1),
-                        );
-                    }
+                    IpcResponse::Ok
                 }
-                IpcResponse::Ok
             }
             IpcRequest::GetStats => IpcResponse::Stats(metrics.snapshot(&engine, &game_profiles)),
             IpcRequest::ReloadConfig => {
-                let cfg = DaemonConfig::load_or_default(&data_dir);
-                engine.update_config(cfg.to_engine_config());
-                aux_provider.update_config(AuxConfig::from_daemon_config(&cfg));
-                metrics.update_flags(cfg.offline_only, cfg.game_shield);
-                if let Some(ref handle) = ui {
-                    handle.update_appearance(
-                        crate::candidate_ui::CandidateAppearance::from_config(&cfg),
-                    );
+                if !is_privileged_client {
+                    log_diag("ipc.reload_config_denied", None, Some(-1));
+                    IpcResponse::Ok
+                } else {
+                    let cfg = DaemonConfig::load_or_default(&data_dir);
+                    engine.update_config(cfg.to_engine_config());
+                    aux_provider.update_config(AuxConfig::from_daemon_config(&cfg));
+                    metrics.update_flags(cfg.offline_only, cfg.game_shield);
+                    if let Some(ref handle) = ui {
+                        handle.update_appearance(
+                            crate::candidate_ui::CandidateAppearance::from_config(&cfg),
+                        );
+                    }
+                    config_generation.fetch_add(1, Ordering::AcqRel);
+                    log_diag("ipc.reload_config_ok", None, Some(0));
+                    IpcResponse::Ok
                 }
-                config_generation.fetch_add(1, Ordering::AcqRel);
-                log_diag("ipc.reload_config_ok", None, Some(0));
-                IpcResponse::Ok
             }
             IpcRequest::TestAiConnection {
                 endpoint,
                 model,
                 api_key_dpapi_hex,
             } => {
-                let (ok, latency_ms, message) =
-                    aux_provider.test_connection(&endpoint, &model, &api_key_dpapi_hex);
-                log_diag("ipc.test_ai", Some(latency_ms as u128 * 1000), Some(i32::from(ok)));
-                IpcResponse::AiTestResult {
-                    ok,
-                    latency_ms,
-                    message,
+                if !is_privileged_client {
+                    log_diag("ipc.test_ai_denied", None, Some(-1));
+                    IpcResponse::AiTestResult {
+                        ok: false,
+                        latency_ms: 0,
+                        message: "权限不足：仅控制中心允许测试连接".to_owned(),
+                    }
+                } else {
+                    let (ok, latency_ms, message) =
+                        aux_provider.test_connection(&endpoint, &model, &api_key_dpapi_hex);
+                    log_diag("ipc.test_ai", Some(latency_ms as u128 * 1000), Some(i32::from(ok)));
+                    IpcResponse::AiTestResult {
+                        ok,
+                        latency_ms,
+                        message,
+                    }
                 }
             }
         };
@@ -801,10 +869,30 @@ fn handle_client(
             handle.hide();
         }
     }
-    unsafe {
-        let _ = DisconnectNamedPipe(pipe);
-        let _ = CloseHandle(pipe);
+    drop(pipe_guard);
+}
+
+fn validate_snapshot_path(data_dir: &Path, raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err("rejected UNC or empty snapshot path".to_owned());
     }
+    let candidate = Path::new(trimmed);
+    let ext_ok = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ddict"));
+    if !ext_ok {
+        return Err("snapshot must have .ddict extension".to_owned());
+    }
+    let canon_dir = std::fs::canonicalize(data_dir)
+        .map_err(|e| format!("cannot canonicalize data_dir: {e}"))?;
+    let canon_path = std::fs::canonicalize(candidate)
+        .map_err(|e| format!("cannot canonicalize snapshot path: {e}"))?;
+    if !canon_path.starts_with(&canon_dir) {
+        return Err("snapshot path outside data_dir".to_owned());
+    }
+    Ok(canon_path)
 }
 
 fn read_frame(handle: HANDLE) -> Result<Option<Vec<u8>>, ()> {

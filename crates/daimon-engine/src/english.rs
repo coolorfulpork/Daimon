@@ -793,12 +793,17 @@ pub fn looks_like_english(input: &str) -> bool {
         return false;
     }
 
-    // Exact match in the clean-room English list (excluding ambiguous short pinyin like "he"/"me"/"an" only when length >= 3).
+    // Exact match in the clean-room English list only when input is not pure lowercase valid pinyin.
+    let valid_pinyin = crate::scheme::is_valid_syllable(&low) || can_segment_as_pinyin(&low);
+    if valid_pinyin {
+        return false;
+    }
+
     if low.len() >= 3 && lookup_english_exact(&low).is_some() {
         return true;
     }
 
-    // Letter 'v' is not a standard pinyin letter in full-pinyin mode.
+    // Letter 'v' is not a standard pinyin letter outside valid syllables (lv, nv, lve, nve).
     if low.contains('v') {
         return true;
     }
@@ -814,23 +819,39 @@ pub fn looks_like_english(input: &str) -> bool {
         return true;
     }
 
-    // Prefix of a 3+ char English word when starting with a non-pinyin prefix like "wh", "th", "st", etc.
+    // Prefix of a 3+ char English word when not valid pinyin.
     if low.len() >= 3 {
         if lookup_english_prefix(&low, 1).iter().any(|w| {
             let wl = w.to_ascii_lowercase();
             wl.starts_with(&low) && wl.len() <= low.len() + 6
-        }) && !matches!(
-            low.as_str(),
-            "she" | "shi" | "sha" | "shu" | "che" | "chi" | "cha" | "chu" | "zhe" | "zhi" | "zha" | "zhu"
-        ) {
-            // Only treat as English when not strictly covered as a common single pinyin syllable.
-            if !crate::scheme::is_valid_syllable(&low) {
-                return true;
-            }
+        }) {
+            return true;
         }
     }
 
     false
+}
+
+/// Returns `true` when lowercase ASCII `s` partitions completely into valid pinyin syllables.
+fn can_segment_as_pinyin(s: &str) -> bool {
+    let n = s.len();
+    if n == 0 || !s.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+    for i in 0..n {
+        if !dp[i] {
+            continue;
+        }
+        let max_len = 6.min(n - i);
+        for len in 1..=max_len {
+            if crate::scheme::is_valid_syllable(&s[i..i + len]) {
+                dp[i + len] = true;
+            }
+        }
+    }
+    dp[n]
 }
 
 #[cfg(test)]
@@ -858,6 +879,14 @@ mod tests {
         assert!(!looks_like_english("zh"));
         assert!(!looks_like_english("ni"));
         assert!(!looks_like_english("hao"));
+        // Valid syllables & multi-syllable pinyin that previously triggered v/ENGLISH_CLUSTERS:
+        for py in [
+            "lv", "nv", "lve", "nve", "qu", "quan", "que", "qun", "you", "gui", "long", "ping",
+            "min", "can", "run", "name", "jintian", "wenti", "henduo", "anquan", "diqu",
+            "denglu", "wangluo", "pinglun", "quanli",
+        ] {
+            assert!(!looks_like_english(py), "should not flag pinyin {py} as English");
+        }
     }
 
     #[test]

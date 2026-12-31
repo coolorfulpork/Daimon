@@ -41,7 +41,7 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_CLASS_ALREADY_EXISTS, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT,
@@ -61,9 +61,8 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Foundation::DXGI_STATUS_OCCLUDED;
 use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateDIBSection, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
-    MonitorFromRect, ScreenToClient, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
-    HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, ScreenToClient, MONITORINFO,
+    MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -75,25 +74,26 @@ use windows::Win32::System::Threading::{
     STARTUPINFOW,
 };
 use windows::Win32::UI::HiDpi::{
-    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    DispatchMessageW, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsIconic,
-    LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsIconic, LoadCursorW, LoadImageW,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, ICONINFO, IDC_ARROW, IDC_HAND, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
-    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_MINIMIZE, SW_SHOW, WINDOW_EX_STYLE,
-    WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_SIZE, WM_SYSCOMMAND, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_MINIMIZEBOX, WS_POPUP,
-    WS_THICKFRAME,
+    HTTOPRIGHT, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, MSG, MWMO_INPUTAVAILABLE,
+    PM_REMOVE, QS_ALLINPUT, SM_CXICON, SM_CXSMICON, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER,
+    SW_MINIMIZE, SW_SHOW, WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_SIZE, WM_SYSCOMMAND,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_MINIMIZEBOX,
+    WS_POPUP, WS_THICKFRAME,
 };
 
 const WINDOW_CLASS: PCWSTR = w!("DaimonImePanelUIWindow");
@@ -318,6 +318,34 @@ impl PanelPrefs {
         );
         let _ = atomic_write(&data_dir.join(PANEL_PREFS_FILE), content.as_bytes());
     }
+}
+
+fn shape_fingerprint(shape: &WindowShape) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut push_u32 = |v: u32| {
+        for b in v.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    let mut push_bounds = |b: &RoundedBounds| {
+        push_u32(b.left as u32);
+        push_u32(b.top as u32);
+        push_u32(b.right as u32);
+        push_u32(b.bottom as u32);
+        push_u32(b.diameter as u32);
+    };
+    push_bounds(&shape.panel);
+    push_bounds(&shape.rail);
+    for hint in &shape.hints {
+        push_bounds(hint);
+    }
+    push_u32(shape.projection.xx.to_bits());
+    push_u32(shape.projection.xy.to_bits());
+    push_u32(shape.projection.yy.to_bits());
+    push_u32(shape.projection.depth_x.to_bits());
+    push_u32(shape.projection.depth_y.to_bits());
+    h
 }
 
 #[derive(Clone, Copy, Default)]
@@ -588,6 +616,8 @@ struct PanelApp {
     hover_toggle: Option<ToggleKey>,
     hits: Vec<HitItem>,
     shape: WindowShape,
+    last_applied_shape: Option<u64>,
+    force_render: bool,
     header_bottom: f32,
     panel_visibility: f32,
     blur_tr: SliderTransition,
@@ -855,6 +885,7 @@ impl PanelApp {
             return;
         }
         self.section = idx;
+        self.row_hover = [0.0; 16];
         let now = self.now_secs();
         self.section_t = now;
         self.tab_sweep_t = now;
@@ -1347,11 +1378,17 @@ impl PanelApp {
                 }
             }
             HitAction::ScrollThumb(track_top, travel, limit) => {
+                let thumb_y = if limit > 0.0 {
+                    track_top + travel * (self.scroll[self.section] / limit)
+                } else {
+                    track_top
+                };
+                let grab_y = (pt.1 - thumb_y).clamp(0.0, travel.max(1.0));
                 self.scroll_drag = Some(ScrollDrag {
                     track_top,
                     travel,
                     limit,
-                    grab_y: 0.0,
+                    grab_y,
                 });
                 self.apply_scroll_drag(pt.1);
                 unsafe {
@@ -1897,8 +1934,12 @@ impl PanelApp {
             wb.update(&self.shape, blur_radius, blur_mix * self.panel_visibility);
         }
 
-        // Apply exact rounded/projected HRGN + Present
-        let _ = apply_window_shape(self.hwnd, &self.shape);
+        // Apply exact rounded/projected HRGN only when geometry changed + Present
+        let shape_key = shape_fingerprint(&self.shape);
+        if self.last_applied_shape != Some(shape_key) {
+            let _ = apply_window_shape(self.hwnd, &self.shape);
+            self.last_applied_shape = Some(shape_key);
+        }
         let hr = unsafe { self.gfx.swap.Present(1, Default::default()) };
         self.swap_occluded = hr == DXGI_STATUS_OCCLUDED;
         if hr.is_err() && !self.swap_occluded {
@@ -2209,26 +2250,31 @@ impl PanelApp {
             self.draw_dev_confirm_modal(p_rect, radius, s, ga * self.dev_confirm_anim, mapped_mouse);
         }
 
-        // Reserved Leibox glass-badge upgrade modal overlay
+        // Reserved Daimon-styled crystal-badge upgrade modal overlay
         if self.upgrade_modal.is_visible() {
-            let fmt_ut = self.gfx.font(0, 18.5 * s, true, false).unwrap();
-            let fmt_ub = self.gfx.font(0, 12.2 * s, false, false).unwrap();
-            let fmt_ubtn = self.gfx.font(0, 12.8 * s, true, false).unwrap();
-            self.upgrade_modal.draw(
-                &self.gfx.d2d_factory,
-                &self.gfx.d2d_ctx,
-                &self.gfx.dwrite,
-                &fmt_ut,
-                &fmt_ub,
-                &fmt_ubtn,
-                p_rect,
-                radius,
-                s,
-                ga,
-                &self.theme,
-                self.prefs.ui_lang.is_en(),
-                mapped_mouse,
-            );
+            if let (Some(fmt_ut), Some(fmt_ub), Some(fmt_ubtn)) = (
+                self.gfx.font(0, 18.5 * s, true, false),
+                self.gfx.font(0, 12.2 * s, false, false),
+                self.gfx.font(0, 12.0 * s, true, false),
+            ) {
+                self.upgrade_modal.draw(
+                    &self.gfx.d2d_factory,
+                    &self.gfx.d2d_ctx,
+                    &self.gfx.dwrite,
+                    &fmt_ut,
+                    &fmt_ub,
+                    &fmt_ubtn,
+                    p_rect,
+                    radius,
+                    s,
+                    ga,
+                    self.skin,
+                    &self.theme,
+                    mark_bmp,
+                    self.prefs.ui_lang.is_en(),
+                    mapped_mouse,
+                );
+            }
         }
     }
 
@@ -2805,9 +2851,9 @@ impl PanelApp {
             1 => self.paint_input(inner_x, start_y, inner_w, s, ga, dt, now, mouse),
             2 => self.paint_look(inner_x, start_y, inner_w, s, ga, dt, now, mouse),
             3 => self.paint_motion(inner_x, start_y, inner_w, s, ga, dt, now, mouse),
-            4 => self.paint_lexicon(inner_x, start_y, inner_w, s, ga, now, mouse),
+            4 => self.paint_lexicon(inner_x, start_y, inner_w, s, ga, dt, now, mouse),
             5 => self.paint_ai(inner_x, start_y, inner_w, s, ga, dt, now, mouse),
-            _ => self.paint_keys(inner_x, start_y, inner_w, s, ga, now),
+            _ => self.paint_keys(inner_x, start_y, inner_w, s, ga, dt, now, mouse),
         }
 
         unsafe {
@@ -2845,7 +2891,7 @@ impl PanelApp {
             0 => 228.0 * s + 4.0 * row_h + 18.0 * s,
             1 => 13.0 * row_h + 44.0 * s,
             2 => 126.0 * s + 8.0 * row_h + 28.0 * s,
-            3 => 9.0 * row_h + 24.0 * s,
+            3 => 8.0 * row_h + 24.0 * s,
             4 => {
                 let src_h = self.dict_sources.len().max(1) as f32 * 56.0 * s;
                 let cust_h = (self.custom_dicts.len().max(1) as f32) * 42.0 * s + 34.0 * s;
@@ -3704,7 +3750,7 @@ impl PanelApp {
 
     // ------------------------------------------------------------------ 4 词库 / Lexicon
     #[allow(clippy::too_many_arguments)]
-    fn paint_lexicon(&mut self, x: f32, mut y: f32, w: f32, s: f32, ga: f32, now: f64, mouse: (f32, f32)) {
+    fn paint_lexicon(&mut self, x: f32, mut y: f32, w: f32, s: f32, ga: f32, dt: f32, now: f64, mouse: (f32, f32)) {
         let en = self.prefs.ui_lang.is_en();
         let dict_n = self.stats.as_ref().map(|st| st.dict_entries).unwrap_or(0);
         let learned_n = self.stats.as_ref().map(|st| st.learned_words).unwrap_or(0);
@@ -3713,9 +3759,9 @@ impl PanelApp {
         fill_round_rect_vgrad(&self.gfx.d2d_ctx, bar, 16.0 * s, fade(self.theme.card_top, ga), fade(self.theme.card_bot, ga));
         draw_glass_sheen(&self.gfx.d2d_factory, &self.gfx.d2d_ctx, bar, 16.0 * s, self.theme.night, ga * 0.85);
         draw_crystal_border(&self.gfx.d2d_factory, &self.gfx.d2d_ctx, bar, 16.0 * s, &self.theme, self.prefs.color_refract, mouse, ga);
-        let fmt_xs = self.gfx.font(0, 10.2 * s, false, false).unwrap();
-        let fmt_kpi = self.gfx.font(1, 20.0 * s, true, false).unwrap();
-        let fmt_sm = self.gfx.font(0, 11.2 * s, false, false).unwrap();
+        let Some(fmt_xs) = self.gfx.font(0, 10.2 * s, false, false) else { return; };
+        let Some(fmt_kpi) = self.gfx.font(1, 20.0 * s, true, false) else { return; };
+        let Some(fmt_sm) = self.gfx.font(0, 11.2 * s, false, false) else { return; };
         let seg_w = w / 4.0;
         let kpis = [
             (tr(en, "总词条", "Entries"), format!("{dict_n}"), tr(en, "≤6 音节精简索引", "≤6-syllable compact index")),
@@ -3752,7 +3798,7 @@ impl PanelApp {
             HitAction::SyncDict,
             s,
             ga,
-            1.0 / 60.0,
+            dt,
             mouse,
         );
         self.paint_liquid_button(
@@ -3763,7 +3809,7 @@ impl PanelApp {
             HitAction::ImportCustomDict,
             s,
             ga,
-            1.0 / 60.0,
+            dt,
             mouse,
         );
 
@@ -3800,7 +3846,7 @@ impl PanelApp {
         let sources_snapshot = self.dict_sources.clone();
         for (i, src) in sources_snapshot.iter().enumerate() {
             let (title, desc) = dict_source_meta_for(&src.name, en);
-            let (r, ra) = self.draw_row_shell(x, y, w, 56.0 * s, i, title, desc, s, ga, 1.0 / 60.0, now, mouse);
+            let (r, ra) = self.draw_row_shell(x, y, w, 56.0 * s, i, title, desc, s, ga, dt, now, mouse);
             let sw = 46.0 * s;
             let sh = 24.0 * s;
             let sw_r = RectF::new(x + w - sw, r.y + (56.0 * s - sh) * 0.5, sw, sh);
@@ -4041,9 +4087,9 @@ impl PanelApp {
     }
 
     // ------------------------------------------------------------------ 6 快捷键 / Shortcuts
-    fn paint_keys(&mut self, x: f32, mut y: f32, w: f32, s: f32, ga: f32, now: f64) {
+    fn paint_keys(&mut self, x: f32, mut y: f32, w: f32, s: f32, ga: f32, dt: f32, now: f64, mouse: (f32, f32)) {
         let en = self.prefs.ui_lang.is_en();
-        let fmt_mono = self.gfx.font(2, 11.2 * s, false, false).unwrap();
+        let Some(fmt_mono) = self.gfx.font(2, 11.2 * s, false, false) else { return; };
         let rows: [(&str, &str, &[&str]); 9] = [
             (tr(en, "中英切换", "Toggle Zh / En"), tr(en, "打字时快速切换中文 / 英文模式", "Quickly switch Chinese / English while typing"), &["Shift"]),
             (tr(en, "符号与花体面板", "Symbols & Fancy Fonts"), tr(en, "输入 /bd 标点 · /fh 符号 · /jt 箭头 · /f+词 花体", "Type /bd punct · /fh sym · /jt arrows · /f<word> fonts"), &["/"]),
@@ -4057,7 +4103,7 @@ impl PanelApp {
         ];
         let row_h = 54.0 * s;
         for (i, (name, desc, keys)) in rows.iter().enumerate() {
-            let (r, ra) = self.draw_row_shell(x, y, w, row_h, i, name, desc, s, ga, 1.0 / 60.0, now, (-1.0, -1.0));
+            let (r, ra) = self.draw_row_shell(x, y, w, row_h, i, name, desc, s, ga, dt, now, mouse);
             let mut rx = x + w;
             let cy = r.y + row_h * 0.5;
             for lbl in keys.iter().rev() {
@@ -4073,7 +4119,7 @@ impl PanelApp {
     fn draw_footer(&mut self, p_rect: RectF, pad_x: f32, foot_h: f32, radius: f32, s: f32, ga: f32) {
         let en = self.prefs.ui_lang.is_en();
         let top = p_rect.y + p_rect.h - foot_h;
-        let fmt_xs = self.gfx.font(0, 10.6 * s, false, false).unwrap();
+        let Some(fmt_xs) = self.gfx.font(0, 10.6 * s, false, false) else { return; };
         let ctx = &self.gfx.d2d_ctx;
         unsafe {
             ctx.PushAxisAlignedClip(
@@ -4099,7 +4145,6 @@ impl PanelApp {
                 );
             }
         }
-        let _ = &self.status_text;
         let right_txt = match &self.stats {
             Some(st) => format!(
                 "{} · {:.1} MB · {} us",
@@ -4110,6 +4155,26 @@ impl PanelApp {
             None => tr(en, "守护离线", "Offline").to_owned(),
         };
         let (rw, _) = self.gfx.measure_text(&fmt_xs, &right_txt);
+        if !self.status_text.is_empty() {
+            let is_err = self.status_text.contains("失败")
+                || self.status_text.contains("错误")
+                || self.status_text.contains("无效")
+                || self.status_text.contains("找不到")
+                || self.status_text.contains("无法")
+                || self.status_text.contains("须在");
+            let status_col = if is_err { self.theme.danger } else { self.theme.ink2 };
+            let max_lw = (p_rect.w - pad_x * 2.0 - rw - 24.0 * s).max(40.0);
+            draw_text(
+                ctx,
+                &self.gfx.dwrite,
+                &fmt_xs,
+                &self.status_text,
+                (p_rect.x + pad_x, top + (foot_h - 14.0 * s) * 0.5),
+                max_lw,
+                18.0 * s,
+                fade(status_col, ga),
+            );
+        }
         draw_text(
             ctx,
             &self.gfx.dwrite,
@@ -4304,6 +4369,11 @@ fn run_sync_worker(
     if !pipe_name.trim().is_empty() {
         cmd.push_str(&format!(" --pipe-name \"{}\"", pipe_name.trim()));
     }
+    let app_w: Vec<u16> = sync_exe
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let mut cmd_w: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
     let si = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
@@ -4312,7 +4382,7 @@ fn run_sync_worker(
     let mut pi = PROCESS_INFORMATION::default();
     unsafe {
         CreateProcessW(
-            None,
+            PCWSTR(app_w.as_ptr()),
             PWSTR(cmd_w.as_mut_ptr()),
             None,
             None,
@@ -4575,105 +4645,26 @@ fn open_dict_file_dialog(hwnd: HWND) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
 }
 
-fn create_daimon_app_icon(size: i32) -> HICON {
-    if size <= 0 {
-        return HICON::default();
-    }
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: size,
-            biHeight: -size,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-    let hbm_color = match unsafe {
-        CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
-    } {
-        Ok(bm) if !bits_ptr.is_null() => bm,
-        _ => return HICON::default(),
-    };
-    let src_sz = size as usize;
-    let src = assets_v15::build_crisp_mark_bgra(src_sz, (0xFF, 0xE2, 0xEA), (0xF0, 0x22, 0x42));
-    let pixels =
-        unsafe { std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (size * size) as usize) };
-    let s = size as f32;
-    let pad = s * 0.04;
-    let inner = s - pad * 2.0;
-    let corner_r = s * 0.24;
-    for y in 0..size {
-        for x in 0..size {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let qx = (px - s * 0.5).abs() - (s * 0.5 - 1.0 - corner_r);
-            let qy = (py - s * 0.5).abs() - (s * 0.5 - 1.0 - corner_r);
-            let dist =
-                (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - corner_r;
-            let bg_cov = (0.7 - dist).clamp(0.0, 1.0);
-            let mut out_r = 0x0A as f32;
-            let mut out_g = 0x07 as f32;
-            let mut out_b = 0x0E as f32;
-            let mut out_a = bg_cov;
-            let rim = (1.0 - (dist + 0.8).abs()).clamp(0.0, 1.0) * 0.88 * bg_cov;
-            out_r = out_r * (1.0 - rim) + 0xF0 as f32 * rim;
-            out_g = out_g * (1.0 - rim) + 0x42 as f32 * rim;
-            out_b = out_b * (1.0 - rim) + 0x6A as f32 * rim;
-            if bg_cov > 0.0 && px >= pad && px < pad + inner && py >= pad && py < pad + inner {
-                let fx0 =
-                    ((px - 0.5 - pad) / inner * src_sz as f32).clamp(0.0, (src_sz - 1) as f32);
-                let fx1 = ((px + 0.5 - pad) / inner * src_sz as f32).clamp(fx0 + 1.0, src_sz as f32);
-                let fy0 =
-                    ((py - 0.5 - pad) / inner * src_sz as f32).clamp(0.0, (src_sz - 1) as f32);
-                let fy1 = ((py + 0.5 - pad) / inner * src_sz as f32).clamp(fy0 + 1.0, src_sz as f32);
-                let (mut sb, mut sg, mut sr, mut sa, mut cnt) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
-                for sy in (fy0.floor() as usize)..(fy1.ceil() as usize).min(src_sz) {
-                    for sx in (fx0.floor() as usize)..(fx1.ceil() as usize).min(src_sz) {
-                        let o = (sy * src_sz + sx) * 4;
-                        sb += src[o] as f32;
-                        sg += src[o + 1] as f32;
-                        sr += src[o + 2] as f32;
-                        sa += src[o + 3] as f32;
-                        cnt += 1.0;
-                    }
-                }
-                if cnt > 0.0 {
-                    let a_norm = (sa / cnt) / 255.0;
-                    out_r = (sr / cnt) + out_r * (1.0 - a_norm);
-                    out_g = (sg / cnt) + out_g * (1.0 - a_norm);
-                    out_b = (sb / cnt) + out_b * (1.0 - a_norm);
-                    out_a = (a_norm + bg_cov * (1.0 - a_norm)).clamp(0.0, 1.0);
-                }
-            }
-            let a = (out_a * 255.0).round().clamp(0.0, 255.0) as u32;
-            let r = (out_r * bg_cov).round().clamp(0.0, 255.0) as u32;
-            let g = (out_g * bg_cov).round().clamp(0.0, 255.0) as u32;
-            let b = (out_b * bg_cov).round().clamp(0.0, 255.0) as u32;
-            pixels[(y * size + x) as usize] = (a << 24) | (r << 16) | (g << 8) | b;
-        }
-    }
-    let mask_bytes = vec![0u8; ((size + 15) / 16 * 2 * size) as usize];
-    let hbm_mask =
-        unsafe { CreateBitmap(size, size, 1, 1, Some(mask_bytes.as_ptr() as *const c_void)) };
-    let ii = ICONINFO {
-        fIcon: true.into(),
-        xHotspot: 0,
-        yHotspot: 0,
-        hbmMask: hbm_mask,
-        hbmColor: hbm_color,
-    };
-    let hicon = unsafe { CreateIconIndirect(&ii).unwrap_or_default() };
+fn load_embedded_app_icon(small: bool) -> HICON {
     unsafe {
-        let _ = DeleteObject(HGDIOBJ(hbm_color.0));
-        if !hbm_mask.0.is_null() {
-            let _ = DeleteObject(HGDIOBJ(hbm_mask.0));
+        let Ok(hinst) = GetModuleHandleW(None) else {
+            return HICON::default();
+        };
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForSystem().max(96);
+        let metric = if small { SM_CXSMICON } else { SM_CXICON };
+        let cx = GetSystemMetricsForDpi(metric, dpi).max(if small { 16 } else { 32 });
+        match LoadImageW(
+            hinst,
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            cx,
+            cx,
+            LR_DEFAULTCOLOR,
+        ) {
+            Ok(h) if !h.0.is_null() => HICON(h.0),
+            _ => HICON::default(),
         }
     }
-    hicon
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -4864,8 +4855,8 @@ pub fn run_window(
     let hinstance =
         unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
-    let icon_lg = create_daimon_app_icon(64);
-    let icon_sm = create_daimon_app_icon(32);
+    let icon_lg = load_embedded_app_icon(false);
+    let icon_sm = load_embedded_app_icon(true);
 
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -5044,6 +5035,8 @@ pub fn run_window(
         hover_toggle: None,
         hits: Vec::new(),
         shape: WindowShape::default(),
+        last_applied_shape: None,
+        force_render: true,
         header_bottom: 0.0,
         panel_visibility: 0.0,
         blur_tr: SliderTransition::new(blur_init),
@@ -5076,8 +5069,10 @@ pub fn run_window(
 
     let mut msg = MSG::default();
     while !app.quit {
+        let mut had_msg = false;
         unsafe {
             while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                had_msg = true;
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
                 if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
@@ -5087,6 +5082,9 @@ pub fn run_window(
         }
         if app.quit {
             break;
+        }
+        if had_msg {
+            app.force_render = true;
         }
         if unsafe { IsIconic(hwnd).as_bool() } {
             unsafe {
@@ -5107,6 +5105,34 @@ pub fn run_window(
             }
             app.swap_occluded = false;
         }
+        let now_s = app.now_secs();
+        let active_anim = app.force_render
+            || app.sync_running
+            || app.upgrade_modal.is_visible()
+            || app.dev_confirm_open
+            || app.dev_confirm_anim > 0.01
+            || app.active_drag.is_some()
+            || app.scroll_drag.is_some()
+            || app.gfx.reveal.is_active()
+            || (now_s - app.section_t) < 0.9
+            || (now_s - app.tab_sweep_t) < 0.8
+            || app.ripples.iter().any(|r| r.used && (now_s - r.start) < 0.7)
+            || app.tilt.0.abs() > 0.005
+            || app.tilt.1.abs() > 0.005
+            || app.light_alpha > 0.01
+            || app.last_stats_poll.elapsed() >= Duration::from_secs(1)
+            || (app.scroll[app.section] - app.scroll_target[app.section]).abs() > 0.25;
+        if !active_anim {
+            // Idle sleep keeps Control Center near 0% CPU until input or 1s stats tick.
+            let wait_ms = 1000u32
+                .saturating_sub(app.last_stats_poll.elapsed().as_millis().min(1000) as u32)
+                .max(16);
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+            continue;
+        }
+        app.force_render = false;
         app.render_frame();
     }
 

@@ -9,13 +9,14 @@ use windows::Win32::UI::TextServices::{
     ITfEditSession, ITfEditSession_Impl, ITfInputScope, ITfInsertAtSelection, ITfRange,
     InputScope, GUID_COMPARTMENT_KEYBOARD_DISABLED, GUID_PROP_INPUTSCOPE,
     INSERT_TEXT_AT_SELECTION_FLAGS, IS_PASSWORD, IS_PRIVATE, TF_AE_NONE, TF_ANCHOR_END,
-    TF_DEFAULT_SELECTION, TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE,
+    TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE,
 };
 use windows_core::{implement, Error, Interface, IUnknown, Result};
 
 pub enum EditSessionOp {
     ApplyState {
         preedit: Option<String>,
+        caret_pos: Option<u16>,
         commit_text: Option<String>,
         caret_out: Arc<Mutex<Option<CaretRect>>>,
     },
@@ -54,6 +55,7 @@ impl DaimonEditSession {
         &self,
         ec: u32,
         preedit: &Option<String>,
+        caret_pos: Option<u16>,
         commit_text: &Option<String>,
         caret_out: &Arc<Mutex<Option<CaretRect>>>,
     ) -> Result<()> {
@@ -63,14 +65,14 @@ impl DaimonEditSession {
             if let Some(comp) = active_comp {
                 let range = unsafe { comp.GetRange()? };
                 unsafe { range.SetText(ec, 0, &utf16)? };
-                self.collapse_and_select(ec, &range)?;
+                self.collapse_and_select_at(ec, &range, caret_pos, utf16.len())?;
                 let _ = unsafe { comp.EndComposition(ec) };
             } else {
                 let insert: ITfInsertAtSelection = self.context.cast()?;
                 let range = unsafe {
                     insert.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &utf16)?
                 };
-                self.collapse_and_select(ec, &range)?;
+                self.collapse_and_select_at(ec, &range, caret_pos, utf16.len())?;
             }
         }
 
@@ -94,7 +96,7 @@ impl DaimonEditSession {
                     r
                 };
 
-                self.collapse_and_select(ec, &range)?;
+                self.collapse_and_select_at(ec, &range, caret_pos, utf16.len())?;
                 if let Some(rect) = self.query_text_ext(ec, &range) {
                     if let Ok(mut out) = caret_out.lock() {
                         *out = Some(rect);
@@ -153,9 +155,25 @@ impl DaimonEditSession {
         Ok(())
     }
 
-    fn collapse_and_select(&self, ec: u32, range: &ITfRange) -> Result<()> {
+    fn collapse_and_select_at(
+        &self,
+        ec: u32,
+        range: &ITfRange,
+        caret_pos: Option<u16>,
+        utf16_len: usize,
+    ) -> Result<()> {
         let caret_range = unsafe { range.Clone()? };
-        unsafe { caret_range.Collapse(ec, TF_ANCHOR_END)? };
+        match caret_pos {
+            Some(pos) if (pos as usize) < utf16_len => {
+                unsafe { caret_range.Collapse(ec, TF_ANCHOR_START)? };
+                let mut shifted = 0i32;
+                let _ = unsafe { caret_range.ShiftStart(ec, pos as i32, &mut shifted, std::ptr::null()) };
+                let _ = unsafe { caret_range.Collapse(ec, TF_ANCHOR_START) };
+            }
+            _ => {
+                unsafe { caret_range.Collapse(ec, TF_ANCHOR_END)? };
+            }
+        }
         let mut selections = [TF_SELECTION {
             range: std::mem::ManuallyDrop::new(Some(caret_range)),
             style: TF_SELECTIONSTYLE {
@@ -164,11 +182,14 @@ impl DaimonEditSession {
             },
         }];
         let res = unsafe { self.context.SetSelection(ec, &selections) };
-        // Release ManuallyDrop<Option<ITfRange>> after SetSelection returns.
         unsafe {
             std::mem::ManuallyDrop::drop(&mut selections[0].range);
         }
         res
+    }
+
+    fn collapse_and_select(&self, ec: u32, range: &ITfRange) -> Result<()> {
+        self.collapse_and_select_at(ec, range, None, 0)
     }
 
     fn query_selection_caret(&self, ec: u32) -> Option<CaretRect> {
@@ -227,9 +248,10 @@ impl ITfEditSession_Impl for DaimonEditSession_Impl {
         match &self.op {
             EditSessionOp::ApplyState {
                 preedit,
+                caret_pos,
                 commit_text,
                 caret_out,
-            } => self.apply_state(ec, preedit, commit_text, caret_out),
+            } => self.apply_state(ec, preedit, *caret_pos, commit_text, caret_out),
             EditSessionOp::InspectFocus {
                 is_password_out,
                 keyboard_disabled_out,

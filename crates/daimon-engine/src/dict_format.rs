@@ -786,7 +786,10 @@ impl CompiledDict {
                 entry_records.push((word_off, word_len, syl_off, syl_len, freq));
 
                 let initials = extract_initials(&syllables);
-                if !initials.is_empty() {
+                let syl_count = syllables.split_whitespace().count();
+                // Keep all single-char and <=4-syllable/high-freq phrase initials;
+                // skip ultra-rare 5-6 syllable idiom initials to keep .ddict compact.
+                if !initials.is_empty() && (syl_count <= 4 || freq >= 500) {
                     initials_map.entry(initials).or_default().push((freq, entry_idx));
                 }
             }
@@ -941,7 +944,7 @@ impl StringPoolBuilder {
 }
 
 /// Normalizes a raw pinyin string into `(compact_key, space_separated_syllables)`.
-pub(crate) fn normalize_pinyin(raw: &str) -> Option<(String, String)> {
+pub fn normalize_pinyin(raw: &str) -> Option<(String, String)> {
     let mut cleaned = String::with_capacity(raw.len());
     for ch in raw.chars() {
         let low = ch.to_ascii_lowercase();

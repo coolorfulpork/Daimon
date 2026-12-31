@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CAPITAL, VK_CONTROL, VK_LSHIFT, VK_MENU, VK_RMENU, VK_RSHIFT, VK_SHIFT,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetMessageTime;
 use windows::Win32::UI::TextServices::{
     ITfCandidateListUIElement, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl,
     ITfContext, ITfDocumentMgr, ITfEditSession, ITfKeyEventSink, ITfKeyEventSink_Impl,
@@ -84,14 +86,24 @@ impl IClassFactory_Impl for DaimonClassFactory_Impl {
 }
 
 const VK_TAB_CODE: u16 = 0x09;
-const DUP_WINDOW_NO_KEYUP: Duration = Duration::from_millis(40);
-const DUP_WINDOW_HARD: Duration = Duration::from_millis(16);
+const DUP_WINDOW_NO_KEYUP: Duration = Duration::from_millis(50);
+const DUP_WINDOW_HARD: Duration = Duration::from_millis(20);
 
+#[derive(Clone, Copy)]
 struct LastConsumedDown {
     vk: u16,
-    scan_code: u16,
+    msg_time: i32,
     at: Instant,
     saw_key_up: bool,
+}
+
+thread_local! {
+    /// Monotonic per-UI-thread generation identifying the sole active `DaimonTextService`.
+    /// Silences any stale/duplicate TIP instance left behind after game exit or session-wide
+    /// `ActivateProfile` broadcasts.
+    static ACTIVE_TIP_GEN: Cell<u64> = const { Cell::new(0) };
+    /// Thread-wide last consumed keydown so duplicate deliveries across TIP instances are caught.
+    static THREAD_LAST_DOWN: RefCell<Option<LastConsumedDown>> = const { RefCell::new(None) };
 }
 
 fn is_modifier_vk(vk: u16) -> bool {
@@ -112,23 +124,32 @@ fn needs_keyup_ipc(vk: u16) -> bool {
         || vk == VK_TAB_CODE
 }
 
-/// Detects duplicate non-repeat `OnKeyDown` deliveries emitted by Chromium/CEF
-/// hosts (e.g. Steam Friends chat) or secondary-monitor focus transitions.
+/// Detects duplicate `OnKeyDown` deliveries emitted across TIP instances, Chromium/CEF
+/// hosts (e.g. Steam Friends chat), or post-game / secondary-monitor focus transitions.
 fn is_duplicate_keydown(
-    prev: Option<(u16, u16, Duration, bool)>,
+    prev: Option<(u16, i32, Duration, bool)>,
     vk: u16,
-    scan: u16,
+    msg_time: i32,
     is_os_repeat: bool,
 ) -> bool {
-    if is_os_repeat || is_modifier_vk(vk) {
+    if is_modifier_vk(vk) {
         return false;
     }
-    let Some((p_vk, p_scan, elapsed, saw_key_up)) = prev else {
+    let Some((p_vk, p_msg_time, elapsed, saw_key_up)) = prev else {
         return false;
     };
-    if p_vk != vk || p_scan != scan {
+    if p_vk != vk {
         return false;
     }
+    // Identical OS message timestamp means the exact same WM_KEYDOWN was delivered twice
+    // (catches cross-instance duplicates regardless of IPC latency, scan code, or repeat bit).
+    if p_msg_time == msg_time {
+        return true;
+    }
+    if is_os_repeat {
+        return false;
+    }
+    // Ignore scan_code differences to also catch synthetic/overlay double-sends.
     (!saw_key_up && elapsed < DUP_WINDOW_NO_KEYUP) || elapsed < DUP_WINDOW_HARD
 }
 
@@ -137,11 +158,11 @@ struct ServiceState {
     doc_mgr: Option<ITfDocumentMgr>,
     client_id: u32,
     thread_mgr_sink_cookie: u32,
+    tip_generation: u64,
     pipe: PipeClient,
     ui_element: Option<ITfUIElement>,
     ui_element_id: Option<u32>,
     host_renders_ui: bool,
-    last_consumed_down: Option<LastConsumedDown>,
     is_password: bool,
     keyboard_disabled: bool,
 }
@@ -153,11 +174,11 @@ impl ServiceState {
             doc_mgr: None,
             client_id: TF_INVALID_COOKIE,
             thread_mgr_sink_cookie: TF_INVALID_COOKIE,
+            tip_generation: 0,
             pipe: PipeClient::new(false),
             ui_element: None,
             ui_element_id: None,
             host_renders_ui: false,
-            last_consumed_down: None,
             is_password: false,
             keyboard_disabled: false,
         }
@@ -194,7 +215,7 @@ impl DaimonTextService {
         let (thread_mgr, client_id) = match self.state.lock() {
             Ok(mut st) => {
                 st.doc_mgr = pdimfocus.cloned();
-                st.last_consumed_down = None;
+                THREAD_LAST_DOWN.with(|cell| *cell.borrow_mut() = None);
                 (st.thread_mgr.clone(), st.client_id)
             }
             Err(_) => return,
@@ -282,13 +303,19 @@ impl DaimonTextService {
         if st.is_password || st.keyboard_disabled {
             return FALSE;
         }
+        // Only the most recently activated TIP instance on this thread processes keys.
+        if st.tip_generation == 0 || ACTIVE_TIP_GEN.with(Cell::get) != st.tip_generation {
+            return FALSE;
+        }
 
         if !is_key_up {
-            let prev = st
-                .last_consumed_down
-                .as_ref()
-                .map(|p| (p.vk, p.scan_code, p.at.elapsed(), p.saw_key_up));
-            if is_duplicate_keydown(prev, key.virtual_key, key.scan_code, is_os_repeat) {
+            let msg_time = unsafe { GetMessageTime() };
+            let prev = THREAD_LAST_DOWN.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|p| (p.vk, p.msg_time, p.at.elapsed(), p.saw_key_up))
+            });
+            if is_duplicate_keydown(prev, key.virtual_key, msg_time, is_os_repeat) {
                 return TRUE;
             }
         }
@@ -323,21 +350,29 @@ impl DaimonTextService {
                 if st.is_password || st.keyboard_disabled {
                     return FALSE;
                 }
+                // Only the most recently activated TIP instance on this thread processes keys.
+                if st.tip_generation == 0 || ACTIVE_TIP_GEN.with(Cell::get) != st.tip_generation {
+                    return FALSE;
+                }
+                let msg_time = unsafe { GetMessageTime() };
                 if is_key_up {
-                    if let Some(ref mut prev) = st.last_consumed_down {
-                        if prev.vk == key.virtual_key && prev.scan_code == key.scan_code {
-                            prev.saw_key_up = true;
+                    THREAD_LAST_DOWN.with(|cell| {
+                        if let Some(ref mut prev) = *cell.borrow_mut() {
+                            if prev.vk == key.virtual_key {
+                                prev.saw_key_up = true;
+                            }
                         }
-                    }
+                    });
                     if !needs_keyup_ipc(key.virtual_key) {
                         return FALSE;
                     }
                 } else {
-                    let prev = st
-                        .last_consumed_down
-                        .as_ref()
-                        .map(|p| (p.vk, p.scan_code, p.at.elapsed(), p.saw_key_up));
-                    if is_duplicate_keydown(prev, key.virtual_key, key.scan_code, is_os_repeat) {
+                    let prev = THREAD_LAST_DOWN.with(|cell| {
+                        cell.borrow()
+                            .as_ref()
+                            .map(|p| (p.vk, p.msg_time, p.at.elapsed(), p.saw_key_up))
+                    });
+                    if is_duplicate_keydown(prev, key.virtual_key, msg_time, is_os_repeat) {
                         return TRUE;
                     }
                 }
@@ -346,11 +381,13 @@ impl DaimonTextService {
                 if let Some(ref r) = resp {
                     if !is_key_up && response_should_consume(r) && !is_modifier_vk(key.virtual_key)
                     {
-                        st.last_consumed_down = Some(LastConsumedDown {
-                            vk: key.virtual_key,
-                            scan_code: key.scan_code,
-                            at: Instant::now(),
-                            saw_key_up: false,
+                        THREAD_LAST_DOWN.with(|cell| {
+                            *cell.borrow_mut() = Some(LastConsumedDown {
+                                vk: key.virtual_key,
+                                msg_time,
+                                at: Instant::now(),
+                                saw_key_up: false,
+                            });
                         });
                     }
                 }
@@ -391,6 +428,7 @@ impl DaimonTextService {
         };
 
         let preedit = composition.as_ref().map(|c| c.preedit.clone());
+        let caret_pos = composition.as_ref().map(|c| c.caret_pos);
         let caret_out = Arc::new(Mutex::new(None));
 
         if let Some(context) = pic {
@@ -400,15 +438,29 @@ impl DaimonTextService {
                 self.composition.clone(),
                 EditSessionOp::ApplyState {
                     preedit,
+                    caret_pos,
                     commit_text,
                     caret_out: caret_out.clone(),
                 },
             )
             .into();
 
-            let _ = unsafe {
-                context.RequestEditSession(client_id, &session, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE)
+            let sync_res = unsafe {
+                context.RequestEditSession(
+                    client_id,
+                    &session,
+                    windows::Win32::UI::TextServices::TF_ES_SYNC | TF_ES_READWRITE,
+                )
             };
+            if sync_res.is_err() {
+                let _ = unsafe {
+                    context.RequestEditSession(
+                        client_id,
+                        &session,
+                        TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+                    )
+                };
+            }
         }
 
         self.update_ui_element(thread_mgr, doc_mgr, composition.as_ref());
@@ -527,7 +579,7 @@ impl DaimonTextService {
                 if !matches_active {
                     (false, None)
                 } else {
-                    st.last_consumed_down = None;
+                    THREAD_LAST_DOWN.with(|cell| *cell.borrow_mut() = None);
                     if let Some(dm) = closing_doc {
                         if st.doc_mgr.as_ref() == Some(dm) {
                             st.doc_mgr = None;
@@ -591,21 +643,25 @@ impl ITfTextInputProcessor_Impl for DaimonTextService_Impl {
 
     fn Deactivate(&self) -> Result<()> {
         let res = catch_unwind(AssertUnwindSafe(|| {
-            let (thread_mgr, doc_mgr, client_id, tm_cookie) = match self.state.lock() {
+            let (thread_mgr, doc_mgr, client_id, tm_cookie, old_gen) = match self.state.lock() {
                 Ok(mut st) => {
-                    st.last_consumed_down = None;
                     st.is_password = false;
                     st.keyboard_disabled = false;
                     let tm = st.thread_mgr.take();
                     let dm = st.doc_mgr.take();
                     let cid = st.client_id;
                     let cookie = st.thread_mgr_sink_cookie;
+                    let prev_gen = st.tip_generation;
                     st.client_id = TF_INVALID_COOKIE;
                     st.thread_mgr_sink_cookie = TF_INVALID_COOKIE;
-                    (tm, dm, cid, cookie)
+                    st.tip_generation = 0;
+                    (tm, dm, cid, cookie, prev_gen)
                 }
                 Err(_) => return Ok(()),
             };
+            if old_gen != 0 && ACTIVE_TIP_GEN.with(Cell::get) == old_gen {
+                THREAD_LAST_DOWN.with(|cell| *cell.borrow_mut() = None);
+            }
 
             self.end_ui_element(thread_mgr.as_ref());
             if let Ok(mut st) = self.state.lock() {
@@ -633,6 +689,28 @@ impl ITfTextInputProcessor_Impl for DaimonTextService_Impl {
 impl ITfTextInputProcessorEx_Impl for DaimonTextService_Impl {
     fn ActivateEx(&self, ptim: Option<&ITfThreadMgr>, tid: u32, dwflags: u32) -> Result<()> {
         let res = catch_unwind(AssertUnwindSafe(|| {
+            // Clean up any prior activation on this instance before advising new sinks.
+            let prev_active = self.state.lock().ok().and_then(|mut st| {
+                let tm = st.thread_mgr.take();
+                let cid = st.client_id;
+                let cookie = st.thread_mgr_sink_cookie;
+                st.client_id = TF_INVALID_COOKIE;
+                st.thread_mgr_sink_cookie = TF_INVALID_COOKIE;
+                st.tip_generation = 0;
+                st.pipe.disconnect();
+                tm.map(|t| (t, cid, cookie))
+            });
+            if let Some((old_tm, old_cid, old_cookie)) = prev_active {
+                if let Ok(ks_mgr) = old_tm.cast::<ITfKeystrokeMgr>() {
+                    let _ = unsafe { ks_mgr.UnadviseKeyEventSink(old_cid) };
+                }
+                if old_cookie != TF_INVALID_COOKIE {
+                    if let Ok(source) = old_tm.cast::<ITfSource>() {
+                        let _ = unsafe { source.UnadviseSink(old_cookie) };
+                    }
+                }
+            }
+
             let tm = ptim.ok_or_else(|| Error::from(E_INVALIDARG))?.clone();
             let uiless_requested = (dwflags & TF_TMAE_UIELEMENTENABLEDONLY) != 0;
 
@@ -648,8 +726,23 @@ impl ITfTextInputProcessorEx_Impl for DaimonTextService_Impl {
 
             let key_sink: ITfKeyEventSink = self.to_interface();
             if let Ok(ks_mgr) = tm.cast::<ITfKeystrokeMgr>() {
-                unsafe { ks_mgr.AdviseKeyEventSink(tid, &key_sink, TRUE)? };
+                if let Err(err) = unsafe { ks_mgr.AdviseKeyEventSink(tid, &key_sink, TRUE) } {
+                    // Roll back thread manager sink on partial failure to prevent COM leak.
+                    if tm_cookie != TF_INVALID_COOKIE {
+                        if let Ok(source) = tm.cast::<ITfSource>() {
+                            let _ = unsafe { source.UnadviseSink(tm_cookie) };
+                        }
+                    }
+                    return Err(err);
+                }
             }
+
+            let next_gen = ACTIVE_TIP_GEN.with(|cell| {
+                let g = cell.get().wrapping_add(1).max(1);
+                cell.set(g);
+                g
+            });
+            THREAD_LAST_DOWN.with(|cell| *cell.borrow_mut() = None);
 
             let initial_focus = unsafe { tm.GetFocus().ok() };
 
@@ -657,6 +750,7 @@ impl ITfTextInputProcessorEx_Impl for DaimonTextService_Impl {
                 st.thread_mgr = Some(tm);
                 st.client_id = tid;
                 st.thread_mgr_sink_cookie = tm_cookie;
+                st.tip_generation = next_gen;
                 st.pipe.set_uiless_requested(uiless_requested);
                 let _ = st.pipe.connect();
             }
@@ -800,7 +894,7 @@ impl ITfCompositionSink_Impl for DaimonTextService_Impl {
                 *comp = None;
             }
             let thread_mgr = self.state.lock().ok().and_then(|mut st| {
-                st.last_consumed_down = None;
+                THREAD_LAST_DOWN.with(|cell| *cell.borrow_mut() = None);
                 let _ = st.pipe.request(&IpcRequest::Reset);
                 st.thread_mgr.clone()
             });
@@ -869,41 +963,54 @@ mod tests {
     #[test]
     fn duplicate_keydown_shield_catches_cef_and_allows_human_taps() {
         let vk_n = b'N' as u16;
-        let scan_n = 0x31u16;
+        let t0 = 1000i32;
 
-        // Hard window (<16ms) catches double delivery even if keyup arrived in between.
+        // Identical OS message timestamp catches duplicate delivery even after long IPC delay or repeat bit.
         assert!(is_duplicate_keydown(
-            Some((vk_n, scan_n, Duration::from_millis(8), true)),
+            Some((vk_n, t0, Duration::from_millis(120), true)),
             vk_n,
-            scan_n,
+            t0,
             false
         ));
-        // Missing keyup window (<40ms) catches Steam/CEF duplicate keydown.
         assert!(is_duplicate_keydown(
-            Some((vk_n, scan_n, Duration::from_millis(32), false)),
+            Some((vk_n, t0, Duration::from_millis(5), false)),
             vk_n,
-            scan_n,
-            false
-        ));
-        // OS auto-repeat (bit 30) is never suppressed.
-        assert!(!is_duplicate_keydown(
-            Some((vk_n, scan_n, Duration::from_millis(5), false)),
-            vk_n,
-            scan_n,
+            t0,
             true
         ));
-        // Normal human double-tap (>=50ms) passes cleanly.
-        assert!(!is_duplicate_keydown(
-            Some((vk_n, scan_n, Duration::from_millis(55), false)),
+        // Hard window (<20ms) catches synthetic double delivery even with new timestamp.
+        assert!(is_duplicate_keydown(
+            Some((vk_n, t0, Duration::from_millis(10), true)),
             vk_n,
-            scan_n,
+            t0 + 10,
+            false
+        ));
+        // Missing keyup window (<50ms) catches Steam/CEF/post-game duplicate keydown.
+        assert!(is_duplicate_keydown(
+            Some((vk_n, t0, Duration::from_millis(38), false)),
+            vk_n,
+            t0 + 38,
+            false
+        ));
+        // Genuine OS auto-repeat (bit 30 + new message timestamp) is never suppressed.
+        assert!(!is_duplicate_keydown(
+            Some((vk_n, t0, Duration::from_millis(30), false)),
+            vk_n,
+            t0 + 30,
+            true
+        ));
+        // Normal human double-tap (>=60ms with new message timestamp) passes cleanly.
+        assert!(!is_duplicate_keydown(
+            Some((vk_n, t0, Duration::from_millis(60), false)),
+            vk_n,
+            t0 + 60,
             false
         ));
         // Different key passes immediately.
         assert!(!is_duplicate_keydown(
-            Some((vk_n, scan_n, Duration::from_millis(4), false)),
+            Some((vk_n, t0, Duration::from_millis(4), false)),
             b'I' as u16,
-            0x17,
+            t0,
             false
         ));
     }

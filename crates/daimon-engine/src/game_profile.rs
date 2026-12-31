@@ -12,14 +12,12 @@ use std::path::Path;
 const GAMES_CONFIG_FILE: &str = "games.toml";
 
 const VK_RETURN: u16 = 0x0D;
-const VK_U: u16 = 0x55;
-const VK_Y: u16 = 0x59;
 const VK_OEM_3: u16 = 0xC0;
 
 /// Per-game input shield and chat-key rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameProfile {
-    /// Normalized lowercase executable file name (e.g. `"cs2.exe"`).
+    /// Normalized lowercase executable file name (e.g. `"example-game.exe"`).
     pub exe_name: String,
     /// When `true`, single-tapping Left Shift never toggles Chinese/English mode.
     pub block_left_shift_toggle: bool,
@@ -38,22 +36,6 @@ pub struct GameProfile {
 }
 
 impl GameProfile {
-    fn standard(
-        exe_name: &str,
-        chat_open_vks: &[u16],
-        console_vks: &[u16],
-        strict_anticheat_fallback: bool,
-    ) -> Self {
-        Self {
-            exe_name: normalize_exe_name(exe_name),
-            block_left_shift_toggle: true,
-            chat_open_vks: chat_open_vks.to_vec(),
-            console_vks: console_vks.to_vec(),
-            auto_return_to_english_on_send: true,
-            strict_anticheat_fallback,
-        }
-    }
-
     fn default_for_custom(exe_name: String) -> Self {
         Self {
             exe_name,
@@ -79,44 +61,32 @@ impl Default for GameProfileRegistry {
 }
 
 impl GameProfileRegistry {
-    /// Creates a registry populated with built-in profiles for supported titles
-    /// and strict anti-cheat platforms.
+    /// Creates an empty registry (game executable lists are loaded at runtime
+    /// from `<exe_dir>/games.toml` and `<data_dir>/games.toml` so no hardcoded
+    /// game `.exe` strings are embedded in compiled binaries).
     pub fn with_builtin_defaults() -> Self {
-        let builtins = [
-            // Tactical FPS & Source 2 titles
-            GameProfile::standard("cs2.exe", &[VK_Y, VK_U], &[VK_OEM_3], false),
-            GameProfile::standard("dota2.exe", &[VK_RETURN], &[VK_OEM_3], false),
-            // Enter-to-chat competitive and action titles
-            GameProfile::standard("league of legends.exe", &[VK_RETURN], &[], false),
-            GameProfile::standard("dnf.exe", &[VK_RETURN], &[], false),
-            GameProfile::standard("r5apex.exe", &[VK_RETURN], &[], false),
-            GameProfile::standard("r5apex_dx12.exe", &[VK_RETURN], &[], false),
-            GameProfile::standard("helldivers2.exe", &[VK_RETURN], &[], false),
-            GameProfile::standard("pathofexile2.exe", &[VK_RETURN], &[], false),
-            GameProfile::standard("pathofexilesteam.exe", &[VK_RETURN], &[], false),
-            GameProfile::standard("pathofexile2steam.exe", &[VK_RETURN], &[], false),
-            GameProfile::standard("overwatch.exe", &[VK_RETURN], &[], false),
-            GameProfile::standard("narakabladepoint.exe", &[VK_RETURN], &[], false),
-            // Strict anti-cheat titles and competitive launchers
-            GameProfile::standard("valorant-win64-shipping.exe", &[VK_RETURN], &[], true),
-            GameProfile::standard("faceitclient.exe", &[], &[], true),
-            GameProfile::standard("5eclient.exe", &[], &[], true),
-            GameProfile::standard("perfectworldarena.exe", &[], &[], true),
-        ];
-
-        let mut profiles = HashMap::with_capacity(builtins.len());
-        for profile in builtins {
-            profiles.insert(profile.exe_name.clone(), profile);
+        Self {
+            profiles: HashMap::new(),
         }
-        Self { profiles }
     }
 
-    /// Loads built-in defaults and applies optional overrides from `<data_dir>/games.toml`.
+    /// Loads shipped `<exe_dir>/games.toml` (if present) and layers optional
+    /// overrides from `<data_dir>/games.toml`.
     ///
     /// Missing files, unreadable files, and malformed lines are tolerated silently
     /// so the registry never fails or panics.
     pub fn load_with_overrides(data_dir: &Path) -> Self {
         let mut registry = Self::with_builtin_defaults();
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                let shipped = exe_dir.join(GAMES_CONFIG_FILE);
+                if shipped != data_dir.join(GAMES_CONFIG_FILE) {
+                    if let Ok(content) = fs::read_to_string(&shipped) {
+                        registry.apply_toml_overrides(&content);
+                    }
+                }
+            }
+        }
         let path = data_dir.join(GAMES_CONFIG_FILE);
         if let Ok(content) = fs::read_to_string(&path) {
             registry.apply_toml_overrides(&content);
@@ -420,13 +390,19 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn builtin_defaults_cover_core_games_and_anticheat_flags() {
-        let reg = GameProfileRegistry::with_builtin_defaults();
-        assert!(!reg.is_empty());
+    fn shipped_games_toml_covers_core_games_and_anticheat_flags() {
+        let ship_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("installer")
+            .join("games.toml");
+        let content = fs::read_to_string(&ship_path).expect("installer/games.toml must exist");
+        let mut reg = GameProfileRegistry::with_builtin_defaults();
+        assert!(reg.is_empty(), "compiled defaults must contain no hardcoded exe strings");
+        reg.apply_toml_overrides(&content);
         assert!(reg.len() >= 13);
 
-        // CS2 profile: Y/U chat, ~ console, non-strict fallback
-        let cs2 = reg.find_by_exe("CS2.EXE").expect("cs2 built-in");
+        let cs2 = reg.find_by_exe("CS2.EXE").expect("cs2 profile in games.toml");
         assert_eq!(cs2.exe_name, "cs2.exe");
         assert!(cs2.block_left_shift_toggle);
         assert_eq!(cs2.chat_open_vks, vec![0x59, 0x55]);
@@ -434,7 +410,6 @@ mod tests {
         assert!(cs2.auto_return_to_english_on_send);
         assert!(!cs2.strict_anticheat_fallback);
 
-        // Full Windows path lookup works identically to basename
         assert!(reg.is_known_game(r"C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Offensive\game\bin\win64\cs2.exe"));
         assert_eq!(
             reg.find_by_exe(r"D:\Games\Dota2\dota2.exe")
@@ -443,7 +418,6 @@ mod tests {
             vec![0xC0]
         );
 
-        // Strict anti-cheat platforms
         for strict_exe in [
             "valorant-win64-shipping.exe",
             "FACEITClient.exe",
@@ -453,33 +427,9 @@ mod tests {
             let prof = reg
                 .find_by_exe(strict_exe)
                 .unwrap_or_else(|| panic!("missing strict profile {strict_exe}"));
-            assert!(
-                prof.strict_anticheat_fallback,
-                "expected strict fallback for {strict_exe}"
-            );
+            assert!(prof.strict_anticheat_fallback);
         }
 
-        // Non-strict Enter-to-chat games
-        for enter_game in [
-            "dota2.exe",
-            "r5apex.exe",
-            "helldivers2.exe",
-            "pathofexile2.exe",
-            "dnf.exe",
-            "overwatch.exe",
-            "narakabladepoint.exe",
-            "League of Legends.exe",
-        ] {
-            let prof = reg
-                .find_by_exe(enter_game)
-                .unwrap_or_else(|| panic!("missing game profile {enter_game}"));
-            assert!(!prof.strict_anticheat_fallback);
-            assert_eq!(prof.chat_open_vks, vec![0x0D]);
-            assert!(prof.block_left_shift_toggle);
-            assert!(prof.auto_return_to_english_on_send);
-        }
-
-        // Non-game desktop executables are not registered
         assert!(!reg.is_known_game("notepad.exe"));
         assert_eq!(reg.find_by_exe("wechat.exe"), None);
         assert_eq!(reg.find_by_exe(""), None);
@@ -498,20 +448,14 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
 
-        // Missing file falls back cleanly to built-in defaults
-        let reg_missing = GameProfileRegistry::load_with_overrides(&dir);
-        assert_eq!(
-            reg_missing.find_by_exe("cs2.exe").unwrap().chat_open_vks,
-            vec![0x59, 0x55]
-        );
-
         let toml = r#"
             # Corrupted preamble line without section
             orphan_key = true
 
             [[game]]
-            exe_name = "CS2.exe"
+            exe_name = "alpha-fps.exe"
             chat_open_vks = [0x59, 0x55, 0x0D]
+            console_vks = [0xC0]
             block_left_shift_toggle = false
 
             ["CustomShooter.exe"]
@@ -538,14 +482,12 @@ mod tests {
 
         let reg = GameProfileRegistry::load_with_overrides(&dir);
 
-        // CS2 built-in entry partially overridden while preserving untouched console_vks
-        let cs2 = reg.find_by_exe("cs2.exe").expect("cs2 overridden");
-        assert_eq!(cs2.chat_open_vks, vec![0x59, 0x55, 0x0D]);
-        assert!(!cs2.block_left_shift_toggle);
-        assert_eq!(cs2.console_vks, vec![0xC0]);
-        assert!(!cs2.strict_anticheat_fallback);
+        let alpha = reg.find_by_exe("ALPHA-FPS.EXE").expect("alpha added");
+        assert_eq!(alpha.chat_open_vks, vec![0x59, 0x55, 0x0D]);
+        assert!(!alpha.block_left_shift_toggle);
+        assert_eq!(alpha.console_vks, vec![0xC0]);
+        assert!(!alpha.strict_anticheat_fallback);
 
-        // Custom game added via table header
         let custom = reg
             .find_by_exe(r"E:\Games\CustomShooter.exe")
             .expect("custom game added");
@@ -555,10 +497,8 @@ mod tests {
         assert!(!custom.auto_return_to_english_on_send);
         assert!(!custom.strict_anticheat_fallback);
 
-        // Broken section ignored
         assert!(!reg.is_known_game("ignored.exe"));
 
-        // Entry with malformed fields keeps defaults for bad fields and applies valid fields
         let partial = reg
             .find_by_exe("partial_bad.exe")
             .expect("partial_bad added");

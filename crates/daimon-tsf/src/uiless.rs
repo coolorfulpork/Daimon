@@ -26,6 +26,8 @@ pub struct CandidateUiData {
     candidates: Vec<String>,
     selected: u32,
     page_index: u32,
+    total_candidates: u32,
+    page_size: u32,
     shown: bool,
     updated_flags: u32,
 }
@@ -40,6 +42,8 @@ impl CandidateUiData {
             (state.selected as usize).min(self.candidates.len() - 1) as u32
         };
         self.page_index = state.page_index as u32;
+        self.page_size = (state.page_size as u32).clamp(1, 9);
+        self.total_candidates = (state.total_candidates as u32).max(self.candidates.len() as u32);
         self.updated_flags = UPDATED_FLAGS_ALL;
     }
 
@@ -47,6 +51,8 @@ impl CandidateUiData {
         self.candidates.clear();
         self.selected = 0;
         self.page_index = 0;
+        self.total_candidates = 0;
+        self.page_size = 7;
         self.updated_flags = UPDATED_FLAGS_ALL;
     }
 }
@@ -120,7 +126,11 @@ impl ITfCandidateListUIElement_Impl for DaimonCandidateUiElement_Impl {
             return Err(Error::from(E_INVALIDARG));
         }
 
-        let is_empty = self.data.lock().map(|g| g.candidates.is_empty()).unwrap_or(true);
+        let (total, page_sz, is_empty) = self
+            .data
+            .lock()
+            .map(|g| (g.total_candidates, g.page_size.max(1), g.candidates.is_empty()))
+            .unwrap_or((0, 7, true));
         if is_empty {
             unsafe {
                 *pupagecnt = 0;
@@ -128,13 +138,17 @@ impl ITfCandidateListUIElement_Impl for DaimonCandidateUiElement_Impl {
             return Ok(());
         }
 
-        if usize > 0 && !pindex.is_null() {
-            unsafe {
-                *pindex = 0;
+        let page_count = total.div_ceil(page_sz).max(1);
+        if !pindex.is_null() && usize > 0 {
+            let write_cnt = page_count.min(usize);
+            for i in 0..write_cnt {
+                unsafe {
+                    *pindex.add(i as usize) = i * page_sz;
+                }
             }
         }
         unsafe {
-            *pupagecnt = 1;
+            *pupagecnt = page_count;
         }
         Ok(())
     }

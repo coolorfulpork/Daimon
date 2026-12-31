@@ -357,6 +357,7 @@ struct CardResources {
     status_format: IDWriteTextFormat,
     percent_format: IDWriteTextFormat,
     render_target: Option<ID2D1HwndRenderTarget>,
+    rt_size: (u32, u32),
     dpi: f32,
 }
 
@@ -434,6 +435,7 @@ impl CardResources {
             status_format,
             percent_format,
             render_target: None,
+            rt_size: (0, 0),
             dpi,
         })
     }
@@ -449,8 +451,13 @@ impl CardResources {
             height: height_px.max(1),
         };
         if let Some(rt) = &self.render_target {
+            if self.rt_size != (size.width, size.height) {
+                unsafe {
+                    let _ = rt.Resize(&size);
+                }
+                self.rt_size = (size.width, size.height);
+            }
             unsafe {
-                let _ = rt.Resize(&size);
                 rt.SetDpi(self.dpi, self.dpi);
             }
             return Ok(rt.clone());

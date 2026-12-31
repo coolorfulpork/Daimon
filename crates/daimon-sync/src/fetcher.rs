@@ -63,7 +63,7 @@ const MAX_REMOTE_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum payload size accepted per local custom dictionary file (32 MiB).
 const MAX_CUSTOM_DICT_BYTES: u64 = 32 * 1024 * 1024;
 const CUSTOM_DICTS_DIR_NAME: &str = "custom_dicts";
-const WINHTTP_USER_AGENT: &str = "DaimonImeSync/0.1";
+const WINHTTP_USER_AGENT: &str = concat!("DaimonImeSync/", env!("CARGO_PKG_VERSION"));
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -107,7 +107,7 @@ enabled = false\n\
 name = \"rime_ice_41448\"\n\
 url = \"https://cdn.jsdelivr.net/gh/iDvel/rime-ice@main/cn_dicts/41448.dict.yaml\"\n\
 fallback_url = \"https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/41448.dict.yaml\"\n\
-enabled = false\n";
+enabled = true\n";
 
 /// Ensures `<data_dir>/sync_sources.toml` contains all open-source preset URLs,
 /// upgrading legacy 3-source files cleanly while preserving user toggles.
@@ -138,6 +138,15 @@ pub fn ensure_default_sources(data_dir: &Path) -> Result<PathBuf, FetchError> {
             existing.sources.push(def);
             changed = true;
         }
+    }
+    // Enable secondary 41448 char tier on upgrade so single-syllable rare chars stay complete.
+    if let Some(s41448) = existing
+        .sources
+        .iter_mut()
+        .find(|s| s.name == "rime_ice_41448" && !s.enabled)
+    {
+        s41448.enabled = true;
+        changed = true;
     }
     if changed {
         let mut out = String::from(
@@ -782,7 +791,10 @@ pub fn fetch_https_with_etag(
     })
     .map_err(|e| FetchError::WinHttp(format!("WinHttpOpenRequest failed: {e}")))?;
 
-    if let Some(tag) = etag.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(tag) = etag
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0))
+    {
         let header = format!("If-None-Match: {tag}\r\n");
         let header_w: Vec<u16> = header.encode_utf16().collect();
         unsafe {

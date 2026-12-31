@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod ai_bridge;
 mod compiler;
 mod fetcher;
 mod sync_card;
 
 use compiler::{
-    compile_and_write_snapshot, default_session_pipe_name, maintain_habits, notify_daemon_reload,
-    CompileReport, HabitMaintenanceReport, NotifyOutcome,
+    cleanup_stale_snapshots, compile_and_write_snapshot, default_session_pipe_name,
+    maintain_habits, notify_daemon_reload, CompileReport, HabitMaintenanceReport, NotifyOutcome,
 };
 use daimon_ipc::guids::IPC_PROTOCOL_VERSION;
 use fetcher::{
@@ -30,6 +31,7 @@ const DIAG_LOG_ENV: &str = "DAIMON_DIAG_LOG";
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliOptions {
     show_version: bool,
+    aux_stdin: bool,
     dry_run: bool,
     force_online: bool,
     local_only: bool,
@@ -46,6 +48,7 @@ impl Default for CliOptions {
     fn default() -> Self {
         Self {
             show_version: false,
+            aux_stdin: false,
             dry_run: false,
             force_online: false,
             local_only: false,
@@ -80,6 +83,7 @@ where
     while i < list.len() {
         match list[i].as_str() {
             "--version" => opts.show_version = true,
+            "--aux-stdin" => opts.aux_stdin = true,
             "--dry-run" => opts.dry_run = true,
             "--force-online" => opts.force_online = true,
             "--local-only" => opts.local_only = true,
@@ -261,6 +265,7 @@ fn run_sync_pipeline(
         c.update("正在通知守护进程热切换...", 0.94);
     }
     let notify = notify_daemon_reload(pipe_name, &compile.snapshot_path);
+    cleanup_stale_snapshots(data_dir, &compile.snapshot_path);
     let notify_code = match notify {
         NotifyOutcome::Reloaded => 0,
         NotifyOutcome::DaemonUnavailable => 1,
@@ -311,6 +316,15 @@ fn main() -> ExitCode {
         attach_parent_console_if_needed();
         println!("daimon-sync {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
+    }
+
+    if opts.aux_stdin {
+        let code = ai_bridge::run_aux_stdin();
+        return if code == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
 
     if opts.demo_card {

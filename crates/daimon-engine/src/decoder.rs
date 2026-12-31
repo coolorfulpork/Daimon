@@ -780,9 +780,15 @@ fn run_single_lattice(
             }
         }
 
-        // Prune beams at subsequent nodes touched by edges starting here.
+        // Prune each touched target beam once after expanding all states at `pos`.
+        let mut touched = vec![false; n + 1];
         for edge in &edges_by_pos[pos] {
-            prune_beam(&mut beams[edge.end], BEAM_WIDTH);
+            touched[edge.end] = true;
+        }
+        for (end_idx, is_touched) in touched.into_iter().enumerate() {
+            if is_touched {
+                prune_beam(&mut beams[end_idx], BEAM_WIDTH);
+            }
         }
     }
 
@@ -815,43 +821,20 @@ fn run_single_lattice(
         });
     }
 
-    // 1b. Direct full-key lookup bypasses MAX_ENTRIES_PER_EDGE=8 and BEAM_WIDTH=16
-    //     so single-syllable characters (`shi` -> 示/施/诗...) and exact phrases
-    //     (`xianshi` -> 显示...) are completely reachable across up to 24 pages.
-    if global_penalty == 0 && mapped_full_len == n && !config.scheme.is_shuangpin() {
-        let is_single_syl = is_valid_syllable(input);
-        let direct_cap = if is_single_syl { 256 } else { 48 };
+    // 1b. Direct full-key / initial / single-syllable Shuangpin lookup bypasses
+    //     MAX_ENTRIES_PER_EDGE=8 and BEAM_WIDTH=16 so single letters (`y`, `zh`),
+    //     single syllables (`shi`, `lv`, `you`), and Shuangpin pairs (`ui` -> `shi`)
+    //     expose full multi-page character lists cleanly.
+    if global_penalty == 0 && mapped_full_len == n {
         let prev = prev_word.unwrap_or("");
-        dict.visit_exact(input, direct_cap, |entry| {
-            let compact: String = entry.syllables.split_whitespace().collect();
-            if habits.is_some_and(|h| h.is_suppressed(&compact, entry.word)) {
-                return;
-            }
-            let freq_unit = normalize_freq_score(entry.freq);
-            let habit_boost = habits
-                .map(|h| h.unigram_boost(&compact, entry.word, now_secs))
-                .unwrap_or(0);
-            let bigram = habits
-                .filter(|_| !prev.is_empty())
-                .map(|h| h.bigram_boost(prev, entry.word, now_secs))
-                .unwrap_or(0);
-            let score = freq_unit - WORD_BOUNDARY_COST + habit_boost + bigram;
-            candidates.push(DecodedCandidate {
-                text: entry.word.to_owned(),
-                matched_len: n,
-                syllables: entry.syllables.to_owned(),
-                compact_key: compact,
-                score,
-                comment: None,
-                has_abbrev: false,
-                is_typo: false,
-            });
-        });
-
-        if is_single_syl {
-            if let Some(valid) = lookup_valid_syllable(input) {
-                for fuzzy_syl in expand_fuzzy_syllable(valid, config.fuzzy) {
-                    dict.visit_exact(fuzzy_syl, 32, |entry| {
+        if config.scheme.is_shuangpin() {
+            if n == 2 {
+                let b = input.as_bytes();
+                for syl in decode_shuangpin_pair(config.scheme, b[0] as char, b[1] as char) {
+                    dict.visit_exact(syl, 256, |entry| {
+                        if entry.syllables.contains(' ') {
+                            return;
+                        }
                         let compact: String = entry.syllables.split_whitespace().collect();
                         if habits.is_some_and(|h| h.is_suppressed(&compact, entry.word)) {
                             return;
@@ -864,11 +847,7 @@ fn run_single_lattice(
                             .filter(|_| !prev.is_empty())
                             .map(|h| h.bigram_boost(prev, entry.word, now_secs))
                             .unwrap_or(0);
-                        let score = freq_unit
-                            - WORD_BOUNDARY_COST
-                            + PENALTY_FUZZY
-                            + habit_boost
-                            + bigram;
+                        let score = freq_unit - WORD_BOUNDARY_COST + 200 + habit_boost + bigram;
                         candidates.push(DecodedCandidate {
                             text: entry.word.to_owned(),
                             matched_len: n,
@@ -880,6 +859,163 @@ fn run_single_lattice(
                             is_typo: false,
                         });
                     });
+                    if let Some(valid) = lookup_valid_syllable(syl) {
+                        for fuzzy_syl in expand_fuzzy_syllable(valid, config.fuzzy) {
+                            dict.visit_exact(fuzzy_syl, 32, |entry| {
+                                if entry.syllables.contains(' ') {
+                                    return;
+                                }
+                                let compact: String = entry.syllables.split_whitespace().collect();
+                                if habits.is_some_and(|h| h.is_suppressed(&compact, entry.word)) {
+                                    return;
+                                }
+                                let freq_unit = normalize_freq_score(entry.freq);
+                                let habit_boost = habits
+                                    .map(|h| h.unigram_boost(&compact, entry.word, now_secs))
+                                    .unwrap_or(0);
+                                let bigram = habits
+                                    .filter(|_| !prev.is_empty())
+                                    .map(|h| h.bigram_boost(prev, entry.word, now_secs))
+                                    .unwrap_or(0);
+                                let score = freq_unit
+                                    - WORD_BOUNDARY_COST
+                                    + PENALTY_FUZZY
+                                    + habit_boost
+                                    + bigram;
+                                candidates.push(DecodedCandidate {
+                                    text: entry.word.to_owned(),
+                                    matched_len: n,
+                                    syllables: entry.syllables.to_owned(),
+                                    compact_key: compact,
+                                    score,
+                                    comment: None,
+                                    has_abbrev: false,
+                                    is_typo: true,
+                                });
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            let is_single_syl = is_valid_syllable(input);
+            let is_single_initial = (n == 1 && input.as_bytes()[0].is_ascii_lowercase())
+                || matches!(input, "zh" | "ch" | "sh");
+            let direct_cap = if is_single_syl { 256 } else { 48 };
+            dict.visit_exact(input, direct_cap, |entry| {
+                let compact: String = entry.syllables.split_whitespace().collect();
+                if habits.is_some_and(|h| h.is_suppressed(&compact, entry.word)) {
+                    return;
+                }
+                let is_multi_syl_collision = is_single_syl && entry.syllables.contains(' ');
+                let freq_unit = normalize_freq_score(entry.freq);
+                let habit_boost = habits
+                    .map(|h| h.unigram_boost(&compact, entry.word, now_secs))
+                    .unwrap_or(0);
+                let bigram = habits
+                    .filter(|_| !prev.is_empty())
+                    .map(|h| h.bigram_boost(prev, entry.word, now_secs))
+                    .unwrap_or(0);
+                let collision_adj = if is_single_syl && !is_multi_syl_collision {
+                    200
+                } else {
+                    0
+                };
+                let score = freq_unit - WORD_BOUNDARY_COST + collision_adj + habit_boost + bigram;
+                candidates.push(DecodedCandidate {
+                    text: entry.word.to_owned(),
+                    matched_len: n,
+                    syllables: entry.syllables.to_owned(),
+                    compact_key: compact,
+                    score,
+                    comment: None,
+                    has_abbrev: false,
+                    is_typo: is_multi_syl_collision,
+                });
+            });
+
+            // Direct initial expansion for single-letter consonants (`b..z`) and digraphs (`zh/ch/sh`).
+            if is_single_initial {
+                let init_key = if matches!(input, "zh" | "ch" | "sh") {
+                    &input[..1]
+                } else {
+                    input
+                };
+                let want_digraph = matches!(input, "zh" | "ch" | "sh");
+                let scan_cap = if want_digraph { 2048 } else { 512 };
+                let mut accepted = 0usize;
+                dict.visit_initials(init_key, scan_cap, |entry| {
+                    if want_digraph && !entry.syllables.starts_with(input) {
+                        return true;
+                    }
+                    if entry.word.chars().count() != 1 {
+                        return true;
+                    }
+                    let compact: String = entry.syllables.split_whitespace().collect();
+                    if habits.is_some_and(|h| h.is_suppressed(&compact, entry.word)) {
+                        return true;
+                    }
+                    let freq_unit = normalize_freq_score(entry.freq);
+                    let habit_boost = habits
+                        .map(|h| h.unigram_boost(&compact, entry.word, now_secs))
+                        .unwrap_or(0);
+                    let bigram = habits
+                        .filter(|_| !prev.is_empty())
+                        .map(|h| h.bigram_boost(prev, entry.word, now_secs))
+                        .unwrap_or(0);
+                    let score = freq_unit - WORD_BOUNDARY_COST + habit_boost + bigram;
+                    candidates.push(DecodedCandidate {
+                        text: entry.word.to_owned(),
+                        matched_len: n,
+                        syllables: entry.syllables.to_owned(),
+                        compact_key: compact,
+                        score,
+                        comment: None,
+                        has_abbrev: false,
+                        is_typo: false,
+                    });
+                    accepted += 1;
+                    accepted < 168
+                });
+            }
+
+            // Fuzzy single-syllable matches go into Tier 1 (strictly below exact matches).
+            if is_single_syl {
+                if let Some(valid) = lookup_valid_syllable(input) {
+                    for fuzzy_syl in expand_fuzzy_syllable(valid, config.fuzzy) {
+                        dict.visit_exact(fuzzy_syl, 32, |entry| {
+                            if entry.syllables.contains(' ') {
+                                return;
+                            }
+                            let compact: String = entry.syllables.split_whitespace().collect();
+                            if habits.is_some_and(|h| h.is_suppressed(&compact, entry.word)) {
+                                return;
+                            }
+                            let freq_unit = normalize_freq_score(entry.freq);
+                            let habit_boost = habits
+                                .map(|h| h.unigram_boost(&compact, entry.word, now_secs))
+                                .unwrap_or(0);
+                            let bigram = habits
+                                .filter(|_| !prev.is_empty())
+                                .map(|h| h.bigram_boost(prev, entry.word, now_secs))
+                                .unwrap_or(0);
+                            let score = freq_unit
+                                - WORD_BOUNDARY_COST
+                                + PENALTY_FUZZY
+                                + habit_boost
+                                + bigram;
+                            candidates.push(DecodedCandidate {
+                                text: entry.word.to_owned(),
+                                matched_len: n,
+                                syllables: entry.syllables.to_owned(),
+                                compact_key: compact,
+                                score,
+                                comment: None,
+                                has_abbrev: false,
+                                is_typo: true,
+                            });
+                        });
+                    }
                 }
             }
         }
@@ -941,7 +1077,7 @@ fn run_single_lattice(
 
         // 3. Prefix completion fallback if nothing reached `n` (e.g. user is mid-syllable like `zhon` without missing-g or `shur`).
         if beams[n].is_empty() && !config.scheme.is_shuangpin() {
-            for (_, entry) in dict.lookup_prefix(input, 8) {
+            for (_, entry) in dict.lookup_prefix(input, 48) {
                 let compact: String = entry.syllables.split_whitespace().collect();
                 if habits.is_some_and(|h| h.is_suppressed(&compact, entry.word)) {
                     continue;
@@ -1293,7 +1429,7 @@ fn build_word_lattice(
     for start in 0..n {
         let mut best_for_span: HashMap<(usize, String), WordEdge> = HashMap::new();
         let mut visits = 0usize;
-        let visit_cap = if n > 10 { MAX_VISITS_PER_START } else { usize::MAX };
+        let visit_cap = if n > 10 { MAX_VISITS_PER_START } else { 2_000 };
         expand_word_chains(
             dict,
             habits,

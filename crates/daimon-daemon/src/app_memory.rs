@@ -17,7 +17,8 @@ use windows::Win32::System::Threading::{
 
 const APP_MODES_FILE_NAME: &str = "app_modes.txt";
 
-/// Executables that default to English input mode unless overridden by the user.
+/// Productivity executables that default to English input mode unless overridden by the user.
+/// Game executable names are loaded at runtime from `games.toml` instead of hardcoded here.
 const ENGLISH_DEFAULT_APPS: &[&str] = &[
     "code.exe",
     "devenv.exe",
@@ -26,10 +27,6 @@ const ENGLISH_DEFAULT_APPS: &[&str] = &[
     "pwsh.exe",
     "cmd.exe",
     "windowsterminal.exe",
-    "cs2.exe",
-    "valorant-win64-shipping.exe",
-    "dota2.exe",
-    "league of legends.exe",
 ];
 
 struct OwnedHandle(HANDLE);
@@ -240,7 +237,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn builtin_default_rules_match_ide_terminal_games_and_desktop() {
+    fn builtin_default_rules_match_ide_terminal_and_desktop() {
         for app in [
             "code.exe",
             "Code.EXE",
@@ -250,10 +247,6 @@ mod tests {
             "pwsh.exe",
             "cmd.exe",
             "windowsterminal.exe",
-            "cs2.exe",
-            "valorant-win64-shipping.exe",
-            "dota2.exe",
-            "league of legends.exe",
         ] {
             assert_eq!(
                 default_mode_for_app(app, InputMode::Chinese),
@@ -306,7 +299,7 @@ mod tests {
             InputMode::English
         );
         assert_eq!(
-            reloaded.mode_for_app(Some("league of legends.exe")),
+            reloaded.mode_for_app(Some("windowsterminal.exe")),
             InputMode::English
         );
 

@@ -12,6 +12,7 @@
 use crate::aux_provider::{AuxConfig, AuxProvider};
 use crate::candidate_ui::{CandidateAppearance, CandidateUiHandle};
 use crate::config::DaemonConfig;
+use crate::pipe_server::DaemonMetrics;
 use daimon_engine::{Engine, PinyinScheme};
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -50,9 +51,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateBitmap, CreateDIBSection, DeleteObject, EndPaint, GetMonitorInfoW,
-    MonitorFromPoint, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ,
-    MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
+    BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
@@ -62,21 +62,24 @@ use windows::Win32::System::Threading::{
     CreateProcessW, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
 };
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI,
+};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, LoadImageW,
     PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    CREATESTRUCTW, GWLP_USERDATA, HICON, HMENU, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_HAND, MSG,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WINDOW_EX_STYLE,
-    WM_ACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CREATESTRUCTW, GWLP_USERDATA, HICON, HMENU, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MSG, SM_CXSMICON, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, SW_SHOWNOACTIVATE,
+    WA_INACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 const TRAY_CLASS: PCWSTR = w!("DaimonImeTrayHostV1");
@@ -411,7 +414,8 @@ struct HitItem {
 
 struct TrayMenuState {
     host_hwnd: HWND,
-    data_dir: PathBuf,
+    cached_cfg: DaemonConfig,
+    cached_en: bool,
     demo_mode: bool,
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
@@ -752,8 +756,8 @@ impl TrayMenuState {
     }
 
     fn paint(&mut self, hwnd: HWND) {
-        let cfg = DaemonConfig::load_or_default(&self.data_dir);
-        let en = read_ui_lang_is_en(&self.data_dir);
+        let cfg = self.cached_cfg.clone();
+        let en = self.cached_en;
         let pal = menu_palette(&cfg.theme, cfg.glass_opacity);
         if self.last_is_light != Some(pal.is_light) {
             apply_acrylic_backdrop(hwnd, pal.is_light, pal.win10_tint_abgr);
@@ -1480,6 +1484,8 @@ unsafe extern "system" fn menu_wnd_proc(
                     }
                 } else {
                     let host = st.host_hwnd;
+                    // Update cached snapshot optimistically so keeps_open toggles repaint immediately.
+                    apply_menu_toggle_optimistic(&mut st.cached_cfg, hit_id);
                     let _ = PostMessageW(host, WM_COMMAND, WPARAM(hit_id), LPARAM(0));
                     if keeps_open {
                         st.paint(hwnd);
@@ -1611,12 +1617,18 @@ fn spawn_menu_window(
         };
 
         let dpi = {
-            let d = if !host_hwnd.0.is_null() {
-                GetDpiForWindow(host_hwnd)
+            let mut dx = 0u32;
+            let mut dy = 0u32;
+            if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+                dx as f32
             } else {
-                0
-            };
-            if d == 0 { 96.0 } else { d as f32 }
+                let d = if !host_hwnd.0.is_null() {
+                    GetDpiForWindow(host_hwnd)
+                } else {
+                    0
+                };
+                if d == 0 { 96.0 } else { d as f32 }
+            }
         };
         let scale = (dpi / 96.0).max(0.75);
         let win_w = (MENU_W_DIP * scale).ceil() as i32;
@@ -1635,11 +1647,21 @@ fn spawn_menu_window(
             )
         };
 
+        // Ensure only one popup menu exists at a time.
+        if !demo_mode {
+            if let Ok(prev) = FindWindowW(MENU_CLASS, PCWSTR::null()) {
+                if !prev.0.is_null() {
+                    let _ = DestroyWindow(prev);
+                }
+            }
+        }
         let cfg = DaemonConfig::load_or_default(&data_dir);
+        let cached_en = read_ui_lang_is_en(&data_dir);
         let pal = menu_palette(&cfg.theme, cfg.glass_opacity);
         let st = Box::new(TrayMenuState {
             host_hwnd,
-            data_dir,
+            cached_cfg: cfg,
+            cached_en,
             demo_mode,
             d2d,
             dwrite,
@@ -1723,11 +1745,13 @@ struct TrayState {
     pipe_name: String,
     engine: Arc<Engine>,
     aux_provider: Arc<AuxProvider>,
+    metrics: Arc<DaemonMetrics>,
     ui_handle: Option<CandidateUiHandle>,
     config_generation: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
     taskbar_created_msg: u32,
     hicon: HICON,
+    last_settings_open: std::cell::Cell<Option<Instant>>,
 }
 
 impl TrayState {
@@ -1755,6 +1779,7 @@ impl TrayState {
         self.engine.update_config(cfg.to_engine_config());
         self.aux_provider
             .update_config(AuxConfig::from_daemon_config(cfg));
+        self.metrics.update_flags(cfg.offline_only, cfg.game_shield);
         if let Some(ref handle) = self.ui_handle {
             handle.update_appearance(CandidateAppearance::from_config(cfg));
         }
@@ -1772,6 +1797,12 @@ impl TrayState {
         if !target.is_file() {
             return;
         }
+        let app_w: Vec<u16> = target
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let mut cmd = if args.is_empty() {
             format!("\"{}\"", target.display())
         } else {
@@ -1791,7 +1822,7 @@ impl TrayState {
         };
         unsafe {
             if CreateProcessW(
-                None,
+                PCWSTR(app_w.as_ptr()),
                 PWSTR(cmd_w.as_mut_ptr()),
                 None,
                 None,
@@ -1813,17 +1844,29 @@ impl TrayState {
     fn wake_pipe_and_quit(&self, hwnd: HWND) {
         self.stop_flag.store(true, Ordering::SeqCst);
         let pipe_w = HSTRING::from(self.pipe_name.as_str());
-        unsafe {
-            if let Ok(h) = CreateFileW(
-                &pipe_w,
-                FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
-                None,
-            ) {
-                let _ = CloseHandle(h);
+        for attempt in 0..4 {
+            let res = unsafe {
+                CreateFileW(
+                    &pipe_w,
+                    FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+                    None,
+                )
+            };
+            match res {
+                Ok(h) => {
+                    unsafe {
+                        let _ = CloseHandle(h);
+                    }
+                    break;
+                }
+                Err(_) if attempt < 3 => {
+                    thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(_) => break,
             }
         }
         self.delete_icon(hwnd);
@@ -1949,78 +1992,54 @@ fn make_nid(hwnd: HWND, hicon: HICON) -> NOTIFYICONDATAW {
     nid
 }
 
-fn create_tray_icon() -> HICON {
-    let size: i32 = 32;
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: size,
-            biHeight: -size,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-    let hbm_color = match unsafe {
-        CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
-    } {
-        Ok(bm) if !bits_ptr.is_null() => bm,
-        _ => return HICON::default(),
-    };
-    let pixels =
-        unsafe { std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (size * size) as usize) };
-    let cx = 16.0f32;
-    let cy = 16.0f32;
-    for y in 0..size {
-        for x in 0..size {
-            let px = x as f32 + 0.5 - cx;
-            let py = y as f32 + 0.5 - cy;
-            let dist = (px * px + py * py).sqrt();
-            let bg = (15.2 - dist).clamp(0.0, 1.0);
-            let mut r = 10.0f32;
-            let mut g = 6.0f32;
-            let mut b = 10.0f32;
-            let rim = (1.0 - (dist - 14.0).abs()).clamp(0.0, 1.0);
-            r = r * (1.0 - rim) + 216.0 * rim;
-            g = g * (1.0 - rim) + 22.0 * rim;
-            b = b * (1.0 - rim) + 42.0 * rim;
-            let d_outer = ((px + 0.8).powi(2) + (py + 0.3).powi(2)).sqrt();
-            let d_inner = ((px - 3.6).powi(2) + (py + 2.1).powi(2)).sqrt();
-            let moon = ((10.2 - d_outer).clamp(0.0, 1.0) * (d_inner - 7.8).clamp(0.0, 1.0))
-                .clamp(0.0, 1.0);
-            if moon > 0.0 {
-                r = r * (1.0 - moon) + 250.0 * moon;
-                g = g * (1.0 - moon) + 230.0 * moon;
-                b = b * (1.0 - moon) + 234.0 * moon;
-            }
-            let a = (bg * 255.0).round().clamp(0.0, 255.0) as u32;
-            let pr = (r * bg).round().clamp(0.0, 255.0) as u32;
-            let pg = (g * bg).round().clamp(0.0, 255.0) as u32;
-            let pb = (b * bg).round().clamp(0.0, 255.0) as u32;
-            pixels[(y * size + x) as usize] = (a << 24) | (pr << 16) | (pg << 8) | pb;
-        }
+fn apply_menu_toggle_optimistic(cfg: &mut DaemonConfig, id: usize) {
+    match id {
+        ID_THEME_CRIMSON => cfg.theme = "crimson_obsidian".to_owned(),
+        ID_THEME_AMETHYST => cfg.theme = "amethyst_night".to_owned(),
+        ID_THEME_IVORY => cfg.theme = "ivory_gold".to_owned(),
+        ID_LAYOUT_HORIZ => cfg.candidate_layout = "horizontal".to_owned(),
+        ID_LAYOUT_VERT => cfg.candidate_layout = "vertical".to_owned(),
+        ID_SCHEME_FULL => cfg.scheme = PinyinScheme::FullPinyin,
+        ID_SCHEME_XIAOHE => cfg.scheme = PinyinScheme::Xiaohe,
+        ID_SCHEME_ZIRANMA => cfg.scheme = PinyinScheme::Ziranma,
+        ID_SCHEME_MS => cfg.scheme = PinyinScheme::Microsoft,
+        ID_SCHEME_WUBI => cfg.scheme = PinyinScheme::Wubi86,
+        ID_SCHEME_JP => cfg.scheme = PinyinScheme::JapaneseRomaji,
+        ID_SCHEME_KR => cfg.scheme = PinyinScheme::Korean2Set,
+        ID_TOGGLE_CN_PUNCT => cfg.chinese_punctuation = !cfg.chinese_punctuation,
+        ID_CYCLE_FONT => cfg.special_font = cfg.special_font.next(),
+        ID_TOGGLE_OFFLINE => cfg.offline_only = !cfg.offline_only,
+        _ => {}
     }
-    let mask_bytes = vec![0u8; ((size + 15) / 16 * 2 * size) as usize];
-    let hbm_mask =
-        unsafe { CreateBitmap(size, size, 1, 1, Some(mask_bytes.as_ptr() as *const c_void)) };
-    let ii = ICONINFO {
-        fIcon: true.into(),
-        xHotspot: 0,
-        yHotspot: 0,
-        hbmMask: hbm_mask,
-        hbmColor: hbm_color,
-    };
-    let hicon = unsafe { CreateIconIndirect(&ii).unwrap_or_default() };
+}
+
+fn load_embedded_tray_icon(hwnd: HWND) -> HICON {
     unsafe {
-        let _ = DeleteObject(HGDIOBJ(hbm_color.0));
-        if !hbm_mask.0.is_null() {
-            let _ = DeleteObject(HGDIOBJ(hbm_mask.0));
+        let Ok(hinst) = GetModuleHandleW(None) else {
+            return HICON::default();
+        };
+        let dpi = {
+            let d = if !hwnd.0.is_null() {
+                GetDpiForWindow(hwnd)
+            } else {
+                0
+            };
+            if d == 0 { 96 } else { d }
+        };
+        let cx = GetSystemMetricsForDpi(SM_CXSMICON, dpi).max(16);
+        let h = LoadImageW(
+            hinst,
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            cx,
+            cx,
+            LR_DEFAULTCOLOR,
+        );
+        match h {
+            Ok(handle) if !handle.0.is_null() => HICON(handle.0),
+            _ => HICON::default(),
         }
     }
-    hicon
 }
 
 unsafe extern "system" fn tray_wnd_proc(
@@ -2049,10 +2068,22 @@ unsafe extern "system" fn tray_wnd_proc(
                 match ev {
                     WM_RBUTTONUP => st.show_context_menu(hwnd),
                     WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                        st.open_sibling("daimon-settings.exe", "", false);
+                        let now = Instant::now();
+                        let should_open = st
+                            .last_settings_open
+                            .get()
+                            .is_none_or(|prev| now.duration_since(prev).as_millis() >= 600);
+                        if should_open {
+                            st.last_settings_open.set(Some(now));
+                            st.open_sibling("daimon-settings.exe", "", false);
+                        }
                     }
                     _ => {}
                 }
+                return LRESULT(0);
+            }
+            WM_CLOSE => {
+                st.wake_pipe_and_quit(hwnd);
                 return LRESULT(0);
             }
             WM_COMMAND => {
@@ -2089,6 +2120,7 @@ impl TrayIcon {
         pipe_name: String,
         engine: Arc<Engine>,
         aux_provider: Arc<AuxProvider>,
+        metrics: Arc<DaemonMetrics>,
         ui_handle: Option<CandidateUiHandle>,
         config_generation: Arc<AtomicU64>,
         stop_flag: Arc<AtomicBool>,
@@ -2115,17 +2147,19 @@ impl TrayIcon {
                     let _ = RegisterClassExW(&wc);
                 }
                 let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-                let hicon = create_tray_icon();
+                let hicon = load_embedded_tray_icon(HWND::default());
                 let mut state = Box::new(TrayState {
                     data_dir,
                     pipe_name,
                     engine,
                     aux_provider,
+                    metrics,
                     ui_handle,
                     config_generation,
                     stop_flag,
                     taskbar_created_msg,
                     hicon,
+                    last_settings_open: std::cell::Cell::new(None),
                 });
                 let hwnd = unsafe {
                     CreateWindowExW(

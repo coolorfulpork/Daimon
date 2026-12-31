@@ -181,11 +181,7 @@ impl DaemonConfig {
                 }
                 "page_size" => {
                     if let Ok(v) = val.trim().parse::<u8>() {
-                        cfg.page_size = match v {
-                            5 => 5,
-                            9 => 9,
-                            _ => 7,
-                        };
+                        cfg.page_size = v.clamp(5, 9);
                     }
                 }
                 "candidate_font_size" => {
@@ -558,7 +554,6 @@ fn format_input_mode(mode: InputMode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::{dpapi_protect_hex, dpapi_unprotect_hex};
 
     #[test]
     fn config_toml_roundtrip_all_fields() {
@@ -603,8 +598,9 @@ mod tests {
         assert!(def.api_key_dpapi_hex.is_empty());
         assert_eq!(def.aux_auto_debounce_ms, 0);
 
-        let raw_key = b"sk-test-daimon-secret-key-999";
-        let encrypted_hex = dpapi_protect_hex(raw_key).expect("DPAPI hex encrypt");
+        // DPAPI protection/unprotection lives in daimon-settings and daimon-sync so
+        // daimon-daemon stays free of crypt32.dll. Verify config persists the opaque hex blob.
+        let encrypted_hex = "0102030405060708abcdef".to_owned();
         let cfg = DaemonConfig {
             offline_only: false,
             translate_target_lang: "en".to_owned(),
@@ -621,10 +617,7 @@ mod tests {
 
         let reparsed = DaemonConfig::parse_toml(&serialized);
         assert_eq!(reparsed, cfg);
-
-        let decrypted =
-            dpapi_unprotect_hex(&reparsed.api_key_dpapi_hex).expect("DPAPI hex decrypt");
-        assert_eq!(decrypted.as_bytes(), raw_key);
+        assert_eq!(reparsed.api_key_dpapi_hex, encrypted_hex);
     }
 
     #[test]

@@ -216,11 +216,7 @@ impl SettingsConfig {
                 }
                 "page_size" => {
                     if let Ok(v) = val.trim().parse::<u8>() {
-                        cfg.page_size = match v {
-                            5 => 5,
-                            9 => 9,
-                            _ => 7,
-                        };
+                        cfg.page_size = v.clamp(5, 9);
                     }
                 }
                 "candidate_font_size" => {

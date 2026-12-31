@@ -22,7 +22,8 @@ $Required = @(
     "daimon_tsf_x86.dll",
     "daimon-daemon.exe",
     "daimon-sync.exe",
-    "daimon-settings.exe"
+    "daimon-settings.exe",
+    "games.toml"
 )
 foreach ($f in $Required) {
     $p = Join-Path $DistDir $f

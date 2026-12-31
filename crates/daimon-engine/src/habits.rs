@@ -27,6 +27,8 @@ const AUTO_WORD_BURST_WINDOW_SECS: u64 = 30;
 const RETRACTION_WINDOW_SECS: u64 = 4;
 /// Minimum repeated observations required to promote an auto-formed phrase.
 const AUTO_WORD_THRESHOLD: u32 = 2;
+/// Maximum learned words retained to prevent unbounded growth & O(L) bloat.
+const MAX_LEARNED_WORDS: usize = 2_000;
 
 static HABIT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -104,6 +106,8 @@ pub struct HabitStore {
     unigrams: HashMap<(String, String), UnigramRecord>,
     bigrams: HashMap<(String, String), BigramRecord>,
     learned_words: HashMap<(String, String), LearnedWord>,
+    learned_by_compact: HashMap<String, Vec<(String, String)>>,
+    learned_by_initials: HashMap<String, Vec<(String, String)>>,
     pending_phrases: HashMap<(String, String), u32>,
     suppressed: HashSet<(String, String)>,
     recent_commits: Vec<RecentCommit>,
@@ -126,6 +130,8 @@ impl HabitStore {
             unigrams: HashMap::new(),
             bigrams: HashMap::new(),
             learned_words: HashMap::new(),
+            learned_by_compact: HashMap::new(),
+            learned_by_initials: HashMap::new(),
             pending_phrases: HashMap::new(),
             suppressed: HashSet::new(),
             recent_commits: Vec::new(),
@@ -252,10 +258,24 @@ impl HabitStore {
         uni.penalty *= 0.35 * factor;
         uni.last_ts = now_secs;
 
-        // 2. Instant personal word promotion for 2..=8 char CJK words/phrases on commit.
+        // 2. Promote 2..=8 char CJK phrases into learned_words only after >= 2 observations
+        //    so one-off mis-segmentations never pollute candidate #1.
         let cjk_len = text.chars().count();
-        if (2..=8).contains(&cjk_len) && !self.is_suppressed(&compact_key, text) {
-            self.promote_learned_word_with_base(&compact_key, &norm_syllables, text, 80_000, now_secs);
+        if (2..=8).contains(&cjk_len) && !self.is_suppressed_compact(&compact_key, text) {
+            let hits = self
+                .pending_phrases
+                .entry((norm_syllables.clone(), text.to_owned()))
+                .or_insert(0);
+            *hits = hits.saturating_add(1);
+            if *hits >= AUTO_WORD_THRESHOLD {
+                self.promote_learned_word_with_base(
+                    &compact_key,
+                    &norm_syllables,
+                    text,
+                    80_000,
+                    now_secs,
+                );
+            }
         }
 
         // 3. Update bigram context (`prev_word -> text`) with decay.
@@ -399,7 +419,7 @@ impl HabitStore {
         uni.penalty = uni.penalty * factor + 0.6;
         uni.last_ts = now_secs;
         if uni.count <= 0.01 {
-            self.learned_words.remove(&(pinyin, text.clone()));
+            self.remove_learned_word(&(pinyin, text.clone()));
         }
 
         // Revert bigram increment if applicable.
@@ -438,7 +458,7 @@ impl HabitStore {
             .unwrap_or_else(|| pinyin.trim().to_ascii_lowercase());
 
         self.unigrams.remove(&(compact.clone(), text.to_owned()));
-        self.learned_words.remove(&(compact.clone(), text.to_owned()));
+        self.remove_learned_word(&(compact.clone(), text.to_owned()));
         self.pending_phrases.retain(|(_, w), _| w != text);
         self.suppressed.insert((compact, text.to_owned()));
 
@@ -449,13 +469,27 @@ impl HabitStore {
         }
     }
 
+    /// Fast suppression lookup when `compact_key` is already normalized (avoids `split_syllables` DP).
+    #[inline]
+    pub fn is_suppressed_compact(&self, compact_key: &str, text: &str) -> bool {
+        self.suppressed
+            .contains(&(compact_key.to_owned(), text.to_owned()))
+            || self.suppressed.contains(&(String::new(), text.to_owned()))
+    }
+
     /// Returns true if `(pinyin, text)` has been suppressed via `demote_or_delete`.
     pub fn is_suppressed(&self, pinyin: &str, text: &str) -> bool {
+        let is_already_compact = !pinyin.is_empty()
+            && pinyin
+                .bytes()
+                .all(|b| b.is_ascii_lowercase());
+        if is_already_compact {
+            return self.is_suppressed_compact(pinyin, text);
+        }
         let compact = normalize_pinyin(pinyin)
             .map(|(c, _)| c)
             .unwrap_or_else(|| pinyin.trim().to_ascii_lowercase());
-        self.suppressed.contains(&(compact, text.to_owned()))
-            || self.suppressed.contains(&(String::new(), text.to_owned()))
+        self.is_suppressed_compact(&compact, text)
     }
 
     /// Computes the time-decayed unigram score adjustment for `(pinyin, text)` at `now_secs`.
@@ -517,7 +551,13 @@ impl HabitStore {
             .bigrams
             .iter()
             .filter(|((prev, next), _)| {
-                prev == prev_word && !self.suppressed.contains(&(String::new(), next.clone()))
+                prev == prev_word
+                    && !self.suppressed.contains(&(String::new(), next.clone()))
+                    && !self
+                        .learned_by_compact
+                        .values()
+                        .flatten()
+                        .any(|(c, w)| w == next && self.suppressed.contains(&(c.clone(), w.clone())))
             })
             .filter_map(|((_, next), rec)| {
                 let factor = decay_factor(rec.last_ts, now_secs, self.half_life_secs);
@@ -534,23 +574,29 @@ impl HabitStore {
         items
     }
 
-    /// Looks up auto-formed / learned words matching an exact compact pinyin key.
+    /// Looks up auto-formed / learned words matching an exact compact pinyin key (O(k) indexed).
     pub fn lookup_learned_exact(&self, compact_key: &str) -> Vec<&LearnedWord> {
-        let mut out: Vec<&LearnedWord> = self
-            .learned_words
-            .values()
-            .filter(|w| w.compact_key == compact_key && !self.is_suppressed(&w.compact_key, &w.word))
+        let Some(keys) = self.learned_by_compact.get(compact_key) else {
+            return Vec::new();
+        };
+        let mut out: Vec<&LearnedWord> = keys
+            .iter()
+            .filter_map(|k| self.learned_words.get(k))
+            .filter(|w| !self.is_suppressed_compact(&w.compact_key, &w.word))
             .collect();
         out.sort_by(|a, b| b.freq.cmp(&a.freq).then_with(|| a.word.cmp(&b.word)));
         out
     }
 
-    /// Looks up auto-formed / learned words matching an exact initials sequence.
+    /// Looks up auto-formed / learned words matching an exact initials sequence (O(k) indexed).
     pub fn lookup_learned_initials(&self, initials: &str) -> Vec<&LearnedWord> {
-        let mut out: Vec<&LearnedWord> = self
-            .learned_words
-            .values()
-            .filter(|w| w.initials == initials && !self.is_suppressed(&w.compact_key, &w.word))
+        let Some(keys) = self.learned_by_initials.get(initials) else {
+            return Vec::new();
+        };
+        let mut out: Vec<&LearnedWord> = keys
+            .iter()
+            .filter_map(|k| self.learned_words.get(k))
+            .filter(|w| !self.is_suppressed_compact(&w.compact_key, &w.word))
             .collect();
         out.sort_by(|a, b| b.freq.cmp(&a.freq).then_with(|| a.word.cmp(&b.word)));
         out
@@ -558,9 +604,14 @@ impl HabitStore {
 
     /// Returns true if any learned word has initials starting with `prefix`.
     pub fn has_learned_initials_prefix(&self, prefix: &str) -> bool {
-        self.learned_words
-            .values()
-            .any(|w| w.initials.starts_with(prefix) && !self.is_suppressed(&w.compact_key, &w.word))
+        self.learned_by_initials.iter().any(|(init, keys)| {
+            init.starts_with(prefix)
+                && keys.iter().any(|k| {
+                    self.learned_words
+                        .get(k)
+                        .is_some_and(|w| !self.is_suppressed_compact(&w.compact_key, &w.word))
+                })
+        })
     }
 
     /// Returns total count of learned/auto-formed words currently active.
@@ -678,19 +729,73 @@ impl HabitStore {
         base_freq: i32,
         _now_secs: u64,
     ) {
+        let map_key = (compact_key.to_owned(), word.to_owned());
+        if !self.learned_words.contains_key(&map_key) && self.learned_words.len() >= MAX_LEARNED_WORDS {
+            if let Some(evict_key) = self
+                .learned_words
+                .iter()
+                .min_by_key(|(_, lw)| lw.freq)
+                .map(|(k, _)| k.clone())
+            {
+                self.remove_learned_word(&evict_key);
+            }
+        }
         let initials = extract_initials(syllables);
+        let is_new = !self.learned_words.contains_key(&map_key);
         let entry = self
             .learned_words
-            .entry((compact_key.to_owned(), word.to_owned()))
+            .entry(map_key.clone())
             .or_insert_with(|| LearnedWord {
                 compact_key: compact_key.to_owned(),
                 syllables: syllables.to_owned(),
-                initials,
+                initials: initials.clone(),
                 word: word.to_owned(),
                 freq: base_freq,
             });
         entry.freq = entry.freq.max(base_freq);
         entry.freq = entry.freq.saturating_add(60_000).min(2_500_000);
+        if is_new {
+            self.learned_by_compact
+                .entry(compact_key.to_owned())
+                .or_default()
+                .push(map_key.clone());
+            self.learned_by_initials
+                .entry(initials)
+                .or_default()
+                .push(map_key);
+        }
+    }
+
+    fn remove_learned_word(&mut self, key: &(String, String)) {
+        if let Some(lw) = self.learned_words.remove(key) {
+            if let Some(list) = self.learned_by_compact.get_mut(&lw.compact_key) {
+                list.retain(|k| k != key);
+                if list.is_empty() {
+                    self.learned_by_compact.remove(&lw.compact_key);
+                }
+            }
+            if let Some(list) = self.learned_by_initials.get_mut(&lw.initials) {
+                list.retain(|k| k != key);
+                if list.is_empty() {
+                    self.learned_by_initials.remove(&lw.initials);
+                }
+            }
+        }
+    }
+
+    fn rebuild_learned_indexes(&mut self) {
+        self.learned_by_compact.clear();
+        self.learned_by_initials.clear();
+        for (k, lw) in &self.learned_words {
+            self.learned_by_compact
+                .entry(lw.compact_key.clone())
+                .or_default()
+                .push(k.clone());
+            self.learned_by_initials
+                .entry(lw.initials.clone())
+                .or_default()
+                .push(k.clone());
+        }
     }
 
     fn serialize(&self) -> String {
@@ -860,6 +965,19 @@ impl HabitStore {
                 };
             }
         }
+        // Cap learned_words on load by keeping the highest-frequency entries.
+        if self.learned_words.len() > MAX_LEARNED_WORDS {
+            let mut entries: Vec<((String, String), i32)> = self
+                .learned_words
+                .iter()
+                .map(|(k, lw)| (k.clone(), lw.freq))
+                .collect();
+            entries.sort_by(|a, b| b.1.cmp(&a.1));
+            for (k, _) in entries.into_iter().skip(MAX_LEARNED_WORDS) {
+                self.learned_words.remove(&k);
+            }
+        }
+        self.rebuild_learned_indexes();
     }
 }
 
