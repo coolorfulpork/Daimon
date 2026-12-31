@@ -42,7 +42,11 @@ jobs:
 
       - name: Run workspace tests (locked)
         shell: pwsh
-        run: cargo test --workspace --locked
+        run: |
+          cargo build --bin daimon-sync --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build dual-arch release artifacts
         shell: pwsh
@@ -191,32 +195,62 @@ jobs:
             release/daimon-ime-windows-x64.zip
             release/SHA256SUMS.txt
 
+      - name: Extract release notes from CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          @'
+          import os, pathlib, re
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          ver = tag.lstrip("v")
+          changelog_path = pathlib.Path("CHANGELOG.md")
+          section = ""
+          if changelog_path.is_file():
+              text = changelog_path.read_text(encoding="utf-8")
+              pattern = rf"(?ms)^##\s+\[{re.escape(tag)}\][^\n]*\n(.*?)(?=^##\s+|\Z)"
+              m = re.search(pattern, text)
+              if not m:
+                  pattern2 = rf"(?ms)^##\s+{re.escape(ver)}\b[^\n]*\n(.*?)(?=^##\s+|\Z)"
+                  m = re.search(pattern2, text)
+              if m:
+                  section = m.group(1).strip()
+
+          if not section:
+              section = (
+                  "纯 Rust 打造、超低占用（常驻约 `10.5 MB` 内存、空闲 CPU `0%`）、兼容游戏的 Windows 输入法。\n\n"
+                  "详见仓库 [CHANGELOG.md](https://github.com/coolorfulpork/Daimon/blob/main/CHANGELOG.md)。"
+              )
+
+          body = f"""## Daimon IME {tag}
+
+          {section}
+
+          ### 下载说明
+          - `DaimonIME-Setup-{tag}-x64.exe` — 推荐的一键安装包（自动注册 x64 + x86 TSF DLL 并配置自启）。
+          - `daimon-ime-windows-x64.zip` — 便携归档包（含 `install.ps1` / `uninstall.ps1`）。
+          - `SHA256SUMS.txt` — SHA-256 校验文件。
+
+          ### 快速上手
+          1. 运行 `DaimonIME-Setup-{tag}-x64.exe` 完成安装或覆盖升级。
+          2. 使用 **`Win + Space`** 切换至 **Daimon IME**。
+          3. 右键系统托盘图标或打开 **Daimon IME 控制中心** 进行皮肤、方案与更新设置。
+          """
+          # Dedent multiline literal indentation cleanly.
+          lines = [line[10:] if line.startswith("          ") else line for line in body.splitlines()]
+          out_path = pathlib.Path("release/RELEASE_NOTES.md")
+          out_path.parent.mkdir(parents=True, exist_ok=True)
+          out_path.write_text("\n".join(lines).strip() + "\n", encoding="utf-8")
+          print(f"Wrote {out_path} ({out_path.stat().st_size} bytes)")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Publish GitHub Release on version tags
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
           name: Daimon IME ${{ github.ref_name }}
-          body: |
-            ## Daimon IME ${{ github.ref_name }}
-
-            Pure-Rust, ultra-lightweight (`~10.5 MB` resident RAM, `0%` idle CPU), gaming-compatible Windows input method (TSF + Direct2D + D3D11 + DirectComposition + Windows 11 Acrylic).
-
-            ### Highlights
-            - **Zero bloat**: Static CRT (`+crt-static`), zero VC++ redistributable, zero WebView2/Electron, zero network DLLs in `daimon_tsf_*.dll` and `daimon-settings.exe`.
-            - **7 input schemes**: Full Pinyin, Xiaohe, Ziranma, Microsoft, Wubi 86, Japanese Romaji, Korean 2-Set + mixed CN/EN input.
-            - **Symbols & special fonts**: `/` symbol palette (`/bd`, `/fh`, `/jt`, `/sx`, `/xh`, `/xl`, `/dw`, `/bq`), `/f<text>` 10 Unicode font styles, `Ctrl + .` CN/EN punctuation toggle.
-            - **Liquid-glass Control Center & Acrylic Tray**: 3 themes (`CrimsonObsidian`, `AmethystNight`, `IvoryGold`), bilingual Zh/En UI, crystal decanter live memory gauge, refractive crystal lens sliders, Windows 11 Acrylic tray menu, reserved local upgrade modal.
-            - **Game Shield**: Safe English pass-through and fallback on strict anti-cheat / exclusive fullscreen; zero DLL injection or hooks.
-
-            ### Downloads
-            - `DaimonIME-Setup-${{ github.ref_name }}-x64.exe` — Recommended one-click Windows installer (registers x64 + x86 TSF DLLs & logon tasks).
-            - `daimon-ime-windows-x64.zip` — Portable archive with `install.ps1` / `uninstall.ps1`.
-            - `SHA256SUMS.txt` — SHA-256 verification checksums.
-
-            ### Quick Start
-            1. Run `DaimonIME-Setup-${{ github.ref_name }}-x64.exe`.
-            2. Switch input method with **`Win + Space` → Daimon IME**.
-            3. Right-click the tray icon or open **Daimon IME 控制中心** to customize themes, schemes, and AI translation.
+          body_path: release/RELEASE_NOTES.md
           files: |
             release/DaimonIME-Setup-*.exe
             release/daimon-ime-windows-x64.zip

@@ -3,7 +3,7 @@
 ; Zero taskkill, zero PowerShell Bypass, zero schtasks, zero regsvr32.exe spawns.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.0"
+  #define MyAppVersion "1.2.1"
 #endif
 
 #define MyAppName "Daimon IME"

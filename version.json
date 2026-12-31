@@ -1,13 +1,13 @@
 {
-  "version": "1.2.0",
-  "title_zh": "Daimon IME v1.2.0",
-  "title_en": "Daimon IME v1.2.0",
-  "notes_zh": "重做高帧率蚀月脉冲常驻内存仪表盘，修复右键玻璃菜单斜切高光，新增多源镜像检查更新，并升级超长候选栏自适应扩容排版。",
-  "notes_en": "Redesigned high-FPS Eclipse Pulse memory gauge, refined liquid-glass tray menu sheen, added multi-channel update checker with CDN fallback, and dynamic auto-expanding candidate layout for long inputs.",
-  "github_url": "https://github.com/coolorfulpork/Daimon/releases/tag/v1.2.0",
-  "download_url": "https://github.com/coolorfulpork/Daimon/releases/download/v1.2.0/DaimonIME-Setup-v1.2.0-x64.exe",
+  "version": "1.2.1",
+  "title_zh": "Daimon IME v1.2.1",
+  "title_en": "Daimon IME v1.2.1",
+  "notes_zh": "修复 5E 对战平台等桌面大厅无法打字的问题，优化游戏护盾优先回退系统中文输入法；修复 GitHub CI 构建顺序并上线全新中文 README 与实机细节动效。",
+  "notes_en": "Fixed input lockout in 5E Arena and desktop matchmaking launchers, prioritized zh-CN system IME during Game Shield fallback, fixed CI integration test build ordering, and refreshed Chinese README with live showcase animations.",
+  "github_url": "https://github.com/coolorfulpork/Daimon/releases/tag/v1.2.1",
+  "download_url": "https://github.com/coolorfulpork/Daimon/releases/download/v1.2.1/DaimonIME-Setup-v1.2.1-x64.exe",
   "mirror_urls": [
-    "https://ghfast.top/https://github.com/coolorfulpork/Daimon/releases/download/v1.2.0/DaimonIME-Setup-v1.2.0-x64.exe",
-    "https://gh-proxy.com/https://github.com/coolorfulpork/Daimon/releases/download/v1.2.0/DaimonIME-Setup-v1.2.0-x64.exe"
+    "https://ghfast.top/https://github.com/coolorfulpork/Daimon/releases/download/v1.2.1/DaimonIME-Setup-v1.2.1-x64.exe",
+    "https://gh-proxy.com/https://github.com/coolorfulpork/Daimon/releases/download/v1.2.1/DaimonIME-Setup-v1.2.1-x64.exe"
   ]
 }

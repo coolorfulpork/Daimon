@@ -840,6 +840,38 @@ fn switch_to_system_ime(fg_hwnd: HWND) -> bool {
     false
 }
 
+fn select_fallback_profile(profiles: &[TF_INPUTPROCESSORPROFILE]) -> Option<TF_INPUTPROCESSORPROFILE> {
+    let mut zh_cn_tip_fallback: Option<TF_INPUTPROCESSORPROFILE> = None;
+    let mut other_tip_fallback: Option<TF_INPUTPROCESSORPROFILE> = None;
+    let mut keyboard_fallback: Option<TF_INPUTPROCESSORPROFILE> = None;
+
+    for &prof in profiles {
+        if (prof.dwFlags & TF_IPP_FLAG_ENABLED) == 0 {
+            continue;
+        }
+        if prof.clsid == CLSID_DAIMON_TEXT_SERVICE {
+            continue;
+        }
+        if prof.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR {
+            if prof.langid == LANGID_ZH_CN {
+                if zh_cn_tip_fallback.is_none() {
+                    zh_cn_tip_fallback = Some(prof);
+                    break;
+                }
+            } else if other_tip_fallback.is_none() {
+                other_tip_fallback = Some(prof);
+            }
+        } else if prof.dwProfileType == TF_PROFILETYPE_KEYBOARDLAYOUT && keyboard_fallback.is_none()
+        {
+            keyboard_fallback = Some(prof);
+        }
+    }
+
+    zh_cn_tip_fallback
+        .or(other_tip_fallback)
+        .or(keyboard_fallback)
+}
+
 fn try_activate_system_profile_via_tsf() -> bool {
     let profile_mgr: ITfInputProcessorProfileMgr = match unsafe {
         CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)
@@ -861,32 +893,17 @@ fn try_activate_system_profile_via_tsf() -> bool {
         Err(_) => return false,
     };
 
-    let mut keyboard_fallback: Option<TF_INPUTPROCESSORPROFILE> = None;
-    let mut system_tip_fallback: Option<TF_INPUTPROCESSORPROFILE> = None;
-
+    let mut profiles = Vec::new();
     loop {
         let mut batch = [TF_INPUTPROCESSORPROFILE::default(); 1];
         let mut fetched = 0u32;
         if unsafe { enumerator.Next(&mut batch, &mut fetched) }.is_err() || fetched == 0 {
             break;
         }
-        let prof = batch[0];
-        if (prof.dwFlags & TF_IPP_FLAG_ENABLED) == 0 {
-            continue;
-        }
-        if prof.clsid == CLSID_DAIMON_TEXT_SERVICE {
-            continue;
-        }
-        if prof.dwProfileType == TF_PROFILETYPE_KEYBOARDLAYOUT && keyboard_fallback.is_none() {
-            keyboard_fallback = Some(prof);
-            break;
-        }
-        if prof.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR && system_tip_fallback.is_none() {
-            system_tip_fallback = Some(prof);
-        }
+        profiles.push(batch[0]);
     }
 
-    let Some(target) = keyboard_fallback.or(system_tip_fallback) else {
+    let Some(target) = select_fallback_profile(&profiles) else {
         return false;
     };
 
@@ -1173,8 +1190,80 @@ mod tests {
             classify_exe(&reg, Some("VALORANT-Win64-Shipping.exe")),
             (true, true)
         );
+        assert_eq!(classify_exe(&reg, Some("5EClient.exe")), (false, false));
+        assert_eq!(
+            classify_exe(&reg, Some("完美世界竞技平台.exe")),
+            (false, false)
+        );
         assert_eq!(classify_exe(&reg, Some("notepad.exe")), (false, false));
         assert_eq!(classify_exe(&reg, None), (false, false));
+    }
+
+    #[test]
+    fn fallback_selector_prefers_zh_cn_system_ime_over_keyboard_layout() {
+        use windows::core::GUID;
+
+        let en_us_guid = GUID::from_u128(0x1111_1111_1111_1111_1111_1111_1111_1111);
+        let ms_pinyin_clsid = GUID::from_u128(0x2222_2222_2222_2222_2222_2222_2222_2222);
+        let jp_tip_clsid = GUID::from_u128(0x3333_3333_3333_3333_3333_3333_3333_3333);
+
+        let make_prof = |profile_type, langid, clsid, flags| TF_INPUTPROCESSORPROFILE {
+            dwProfileType: profile_type,
+            langid,
+            clsid,
+            guidProfile: en_us_guid,
+            dwFlags: flags,
+            ..Default::default()
+        };
+
+        let daimon_tip = make_prof(
+            TF_PROFILETYPE_INPUTPROCESSOR,
+            LANGID_ZH_CN,
+            CLSID_DAIMON_TEXT_SERVICE,
+            TF_IPP_FLAG_ENABLED,
+        );
+        let us_keyboard = make_prof(
+            TF_PROFILETYPE_KEYBOARDLAYOUT,
+            0x0409,
+            GUID::zeroed(),
+            TF_IPP_FLAG_ENABLED,
+        );
+        let jp_tip = make_prof(
+            TF_PROFILETYPE_INPUTPROCESSOR,
+            0x0411,
+            jp_tip_clsid,
+            TF_IPP_FLAG_ENABLED,
+        );
+        let zh_tip_disabled = make_prof(
+            TF_PROFILETYPE_INPUTPROCESSOR,
+            LANGID_ZH_CN,
+            ms_pinyin_clsid,
+            0,
+        );
+        let zh_tip = make_prof(
+            TF_PROFILETYPE_INPUTPROCESSOR,
+            LANGID_ZH_CN,
+            ms_pinyin_clsid,
+            TF_IPP_FLAG_ENABLED,
+        );
+
+        // Priority 1: enabled zh-CN system TIP beats keyboard layout and Daimon itself.
+        let sel1 = select_fallback_profile(&[daimon_tip, us_keyboard, jp_tip, zh_tip])
+            .expect("should pick zh-CN system TIP");
+        assert_eq!(sel1.clsid, ms_pinyin_clsid);
+
+        // Priority 2: enabled non-zh TIP beats keyboard layout when zh-CN TIP is disabled.
+        let sel2 = select_fallback_profile(&[daimon_tip, us_keyboard, zh_tip_disabled, jp_tip])
+            .expect("should pick other enabled TIP");
+        assert_eq!(sel2.clsid, jp_tip_clsid);
+
+        // Priority 3: keyboard layout is used when no other system TIP is enabled.
+        let sel3 = select_fallback_profile(&[daimon_tip, zh_tip_disabled, us_keyboard])
+            .expect("should fall back to keyboard layout");
+        assert_eq!(sel3.dwProfileType, TF_PROFILETYPE_KEYBOARDLAYOUT);
+
+        // None when only Daimon or disabled profiles exist.
+        assert!(select_fallback_profile(&[daimon_tip, zh_tip_disabled]).is_none());
     }
 
     #[test]

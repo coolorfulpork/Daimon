@@ -24,6 +24,10 @@ if ($env:CARGO_ENCODED_RUSTFLAGS) {
 # Ensure CARGO_ENCODED_RUSTFLAGS takes precedence cleanly without conflicting RUSTFLAGS.
 Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
 
+Write-Host "==> Building daimon-sync helper for integration tests..." -ForegroundColor Cyan
+cargo build --bin daimon-sync --locked
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 Write-Host "==> Running workspace tests (locked)..." -ForegroundColor Cyan
 cargo test --workspace --locked
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -107,26 +107,6 @@ console_vks = []
 auto_return_to_english_on_send = true
 strict_anticheat_fallback = true
 
-[[game]]
-exe_name = "faceitclient.exe"
-block_left_shift_toggle = true
-chat_open_vks = []
-console_vks = []
-auto_return_to_english_on_send = true
-strict_anticheat_fallback = true
-
-[[game]]
-exe_name = "5eclient.exe"
-block_left_shift_toggle = true
-chat_open_vks = []
-console_vks = []
-auto_return_to_english_on_send = true
-strict_anticheat_fallback = true
-
-[[game]]
-exe_name = "perfectworldarena.exe"
-block_left_shift_toggle = true
-chat_open_vks = []
-console_vks = []
-auto_return_to_english_on_send = true
-strict_anticheat_fallback = true
+# Desktop matchmaking launchers (5E / Perfect World Arena / FACEIT) are intentionally
+# excluded so lobby and friend chat input work natively; the launched game binary
+# (e.g. cs2.exe) applies in-match Game Shield rules.

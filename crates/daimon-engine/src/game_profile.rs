@@ -418,16 +418,23 @@ mod tests {
             vec![0xC0]
         );
 
-        for strict_exe in [
-            "valorant-win64-shipping.exe",
-            "FACEITClient.exe",
+        let valorant = reg
+            .find_by_exe("valorant-win64-shipping.exe")
+            .expect("missing strict profile valorant-win64-shipping.exe");
+        assert!(valorant.strict_anticheat_fallback);
+
+        // Desktop matchmaking launchers must remain unmanaged so lobby/chat input works natively.
+        for launcher_exe in [
             "5eclient.exe",
+            "FACEITClient.exe",
             "PerfectWorldArena.exe",
+            "完美世界竞技平台.exe",
         ] {
-            let prof = reg
-                .find_by_exe(strict_exe)
-                .unwrap_or_else(|| panic!("missing strict profile {strict_exe}"));
-            assert!(prof.strict_anticheat_fallback);
+            assert_eq!(
+                reg.find_by_exe(launcher_exe),
+                None,
+                "desktop launcher {launcher_exe} must not trigger game pass-through"
+            );
         }
 
         assert!(!reg.is_known_game("notepad.exe"));
