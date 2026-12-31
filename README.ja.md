@@ -83,6 +83,7 @@
 
 - **IME 切替**：**`Win + Space`** で **Daimon IME** を選択。
 - **アンインストール**：**Windows 設定 → アプリ**、スタートメニュー、または `scripts/uninstall.ps1`（`-PurgeData` 付与で学習データも削除）。
+- **コード署名**：Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).（[コード署名方針](docs/CODE_SIGNING_POLICY.md)・[プライバシーポリシー](PRIVACY.md)）
 
 ---
 

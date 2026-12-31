@@ -83,6 +83,7 @@
 
 - **입력기 전환**: **`Win + Space`**에서 **Daimon IME** 선택.
 - **제거**: **Windows 설정 → 앱**, 시작 메뉴, 또는 `scripts/uninstall.ps1`(`-PurgeData` 옵션 시 학습 데이터까지 삭제).
+- **코드 서명**: Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). ([코드 서명 정책](docs/CODE_SIGNING_POLICY.md) · [개인정보 처리방침](PRIVACY.md))
 
 ---
 

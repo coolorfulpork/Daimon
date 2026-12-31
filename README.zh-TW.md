@@ -85,6 +85,7 @@
 
 - **切換輸入法**：隨時按下 **`Win + Space`** 選擇 **Daimon IME**。
 - **解除安裝**：透過 **Windows 設定 → 應用程式**、開始功能表「**卸载 Daimon IME**」，或執行 `scripts/uninstall.ps1`（預設保留個人詞庫與習慣，附加 `-PurgeData` 可徹底清除）。
+- **程式碼簽章**：Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).（詳見 [程式碼簽章政策](docs/CODE_SIGNING_POLICY.md) 與 [隱私權政策](PRIVACY.md)）
 
 ---
 

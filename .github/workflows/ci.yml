@@ -235,6 +235,10 @@ jobs:
           1. 运行 `DaimonIME-Setup-{tag}-x64.exe` 完成安装或覆盖升级。
           2. 使用 **`Win + Space`** 切换至 **Daimon IME**。
           3. 右键系统托盘图标或打开 **Daimon IME 控制中心** 进行皮肤、方案与更新设置。
+
+          ### 代码签名
+          Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+          详见 [CODE_SIGNING_POLICY.md](https://github.com/coolorfulpork/Daimon/blob/main/docs/CODE_SIGNING_POLICY.md) 与 [PRIVACY.md](https://github.com/coolorfulpork/Daimon/blob/main/PRIVACY.md)。
           """
           # Dedent multiline literal indentation cleanly.
           lines = [line[10:] if line.startswith("          ") else line for line in body.splitlines()]

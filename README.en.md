@@ -85,6 +85,7 @@ Download the latest release from [GitHub Releases](https://github.com/coolorfulp
 
 - **Switch IME**: press **`Win + Space`** anytime and select **Daimon IME**.
 - **Uninstall**: via **Windows Settings → Apps**, Start Menu **Uninstall Daimon IME**, or `scripts/uninstall.ps1` (preserves user dictionaries and habits unless `-PurgeData` is passed).
+- **Code Signing**: Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). (See [Code Signing Policy](docs/CODE_SIGNING_POLICY.md) and [Privacy Policy](PRIVACY.md).)
 
 ---
 
