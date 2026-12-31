@@ -85,7 +85,7 @@
 
 - **切换输入法**：随时按下 **`Win + Space`** 选择 **Daimon IME**。
 - **卸载方式**：通过 **Windows 设置 → 应用**、开始菜单「**卸载 Daimon IME**」，或在管理员 PowerShell 运行 `scripts/uninstall.ps1`（默认保留个人词库与习惯，附加 `-PurgeData` 可彻底清除）。
-- **代码签名**：Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).（详见 [代码签名策略](docs/CODE_SIGNING_POLICY.md) 与 [隐私政策](PRIVACY.md)）
+- **代码签名**：当前发布产物**暂未代码签名**，均由 GitHub Actions 公开源码自动构建，请通过 `SHA256SUMS.txt` 校验完整性；后续计划再次申请 [SignPath Foundation](https://signpath.org/) 开源签名（详见 [代码签名策略](docs/CODE_SIGNING_POLICY.md) 与 [隐私政策](PRIVACY.md)）。
 
 ---
 

@@ -237,7 +237,7 @@ jobs:
           3. 右键系统托盘图标或打开 **Daimon IME 控制中心** 进行皮肤、方案与更新设置。
 
           ### 代码签名
-          Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+          当前发布产物暂未代码签名，均由 GitHub Actions 公开源码自动构建，请通过 `SHA256SUMS.txt` 校验完整性。
           详见 [CODE_SIGNING_POLICY.md](https://github.com/coolorfulpork/Daimon/blob/main/docs/CODE_SIGNING_POLICY.md) 与 [PRIVACY.md](https://github.com/coolorfulpork/Daimon/blob/main/PRIVACY.md)。
           """
           # Dedent multiline literal indentation cleanly.

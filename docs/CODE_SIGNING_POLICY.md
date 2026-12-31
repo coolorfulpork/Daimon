@@ -2,7 +2,7 @@
 
 This policy documents the open-source code signing model for **Daimon IME**.
 
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+> Status: Release artifacts are currently **unsigned** (verify integrity via `SHA256SUMS.txt` and public GitHub Actions provenance). We plan to re-apply for open-source code signing through [SignPath Foundation](https://signpath.org/) once community adoption grows.
 
 ## Purpose
 
