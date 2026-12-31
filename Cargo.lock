@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "daimon-daemon"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "daimon-engine",
  "daimon-ipc",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "daimon-engine"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "daimon-ipc",
  "windows",
@@ -22,14 +22,14 @@ dependencies = [
 
 [[package]]
 name = "daimon-ipc"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "windows-core",
 ]
 
 [[package]]
 name = "daimon-settings"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "daimon-engine",
  "daimon-ipc",
@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "daimon-sync"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "daimon-engine",
  "daimon-ipc",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "daimon-tsf"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "daimon-ipc",
  "windows",

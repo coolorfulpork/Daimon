@@ -48,6 +48,8 @@ pub struct UpdateNotice {
     pub notes_zh: String,
     pub notes_en: String,
     pub download_url: String,
+    pub mirror_url: String,
+    pub source: String,
     pub dismissed: bool,
     pub from_file: bool,
 }
@@ -73,10 +75,12 @@ impl UpdateNotice {
             notes_zh: String::new(),
             notes_en: String::new(),
             download_url: DEFAULT_RELEASES_URL.to_owned(),
+            mirror_url: String::new(),
+            source: String::new(),
             dismissed: false,
             from_file: true,
         };
-        for line in raw.lines() {
+        for line in raw.trim_start_matches('\u{feff}').lines() {
             let t = line.trim();
             if t.is_empty() || t.starts_with('#') {
                 continue;
@@ -92,10 +96,16 @@ impl UpdateNotice {
                 "notes_zh" => n.notes_zh = v.replace("\\n", "\n"),
                 "notes_en" => n.notes_en = v.replace("\\n", "\n"),
                 "download_url" => {
-                    if v.starts_with("https://") {
+                    if is_safe_https_release_url(v) {
                         n.download_url = v.to_owned();
                     }
                 }
+                "mirror_url" => {
+                    if is_safe_https_release_url(v) {
+                        n.mirror_url = v.to_owned();
+                    }
+                }
+                "source" => n.source = v.to_owned(),
                 "dismissed" => n.dismissed = matches!(v, "1" | "true" | "TRUE"),
                 _ => {}
             }
@@ -116,6 +126,8 @@ impl UpdateNotice {
             notes_zh: format!("当前已是最新版本 v{cur}。\n新版本发布后将在此处提示并引导升级。"),
             notes_en: format!("You are up to date on v{cur}.\nFuture releases will appear right here."),
             download_url: DEFAULT_RELEASES_URL.to_owned(),
+            mirror_url: String::new(),
+            source: String::new(),
             dismissed: false,
             from_file: false,
         }
@@ -127,13 +139,15 @@ impl UpdateNotice {
             return;
         }
         let content = format!(
-            "version={}\ntitle_zh={}\ntitle_en={}\nnotes_zh={}\nnotes_en={}\ndownload_url={}\ndismissed=true\n",
+            "version={}\ntitle_zh={}\ntitle_en={}\nnotes_zh={}\nnotes_en={}\ndownload_url={}\nmirror_url={}\nsource={}\ndismissed=true\n",
             self.version,
             self.title_zh,
             self.title_en,
             self.notes_zh.replace('\n', "\\n"),
             self.notes_en.replace('\n', "\\n"),
             self.download_url,
+            self.mirror_url,
+            self.source,
         );
         let _ = atomic_write(&data_dir.join(NOTICE_FILE), content.as_bytes());
     }
@@ -263,6 +277,7 @@ impl BadgeBody {
 pub struct UpgradeHits {
     pub card: RectF,
     pub primary_btn: RectF,
+    pub mirror_btn: RectF,
     pub secondary_btn: RectF,
 }
 
@@ -709,9 +724,17 @@ impl UpgradeModalState {
                 );
             }
 
-            // Version pill below divider
-            let ver_text = format!("v{}", self.notice.version.trim_start_matches('v'));
-            let pill_w = (ver_text.len() as f32 * 7.2 + 20.0).max(58.0) * s;
+            // Version pill below divider (with optional CDN/API source badge)
+            let ver_text = if self.notice.source.is_empty() {
+                format!("v{}", self.notice.version.trim_start_matches('v'))
+            } else {
+                format!(
+                    "v{} · {}",
+                    self.notice.version.trim_start_matches('v'),
+                    self.notice.source
+                )
+            };
+            let pill_w = (ver_text.chars().count() as f32 * 7.2 + 22.0).clamp(58.0, card.w - 64.0) * s;
             let pill_h = 20.0 * s;
             let pill_r = RectF::new(
                 card.x + (card.w - pill_w) * 0.5,
@@ -857,19 +880,53 @@ impl UpgradeModalState {
                 fade(th.btn_text, ma),
             );
 
-            // Secondary Button (`Not now` / `暂时不用`)
-            let sec_hov = sec_r.contains(mouse.0, mouse.1);
-            let sec_bg = fade(if sec_hov { th.row_hover } else { th.chip_bg }, ma);
-            fill_round_rect(ctx, sec_r, btn_rad, sec_bg);
-            stroke_round_rect(ctx, sec_r, btn_rad, fade(th.hair, ma), 1.0);
-            draw_text_centered(
-                ctx,
-                dwrite,
-                fmt_btn,
-                if en { "Not now" } else { "暂时不用" },
-                sec_r,
-                fade(th.ink2, ma),
-            );
+            // Secondary row: optional Mirror Download button alongside `Not now` / `暂时不用`
+            let has_mirror = self.notice.from_file && !self.notice.mirror_url.is_empty();
+            if has_mirror {
+                let half_w = (btn_w - 10.0 * s) * 0.5;
+                let mir_r = RectF::new(btn_x, sec_y, half_w, btn_h);
+                let dis_r = RectF::new(btn_x + half_w + 10.0 * s, sec_y, half_w, btn_h);
+                self.hits.mirror_btn = mir_r;
+                self.hits.secondary_btn = dis_r;
+
+                let mir_hov = mir_r.contains(mouse.0, mouse.1);
+                fill_round_rect(ctx, mir_r, btn_rad, fade(if mir_hov { th.row_hover } else { th.chip_bg }, ma));
+                stroke_round_rect(ctx, mir_r, btn_rad, fade(th.accent_rim, (if mir_hov { 0.72 } else { 0.45 }) * ma), 1.0);
+                draw_text_centered(
+                    ctx,
+                    dwrite,
+                    fmt_btn,
+                    if en { "Mirror Download" } else { "镜像加速下载" },
+                    mir_r,
+                    fade(th.accent, ma),
+                );
+
+                let sec_hov = dis_r.contains(mouse.0, mouse.1);
+                fill_round_rect(ctx, dis_r, btn_rad, fade(if sec_hov { th.row_hover } else { th.chip_bg }, ma));
+                stroke_round_rect(ctx, dis_r, btn_rad, fade(th.hair, ma), 1.0);
+                draw_text_centered(
+                    ctx,
+                    dwrite,
+                    fmt_btn,
+                    if en { "Not now" } else { "暂时不用" },
+                    dis_r,
+                    fade(th.ink2, ma),
+                );
+            } else {
+                self.hits.mirror_btn = RectF::new(0.0, 0.0, 0.0, 0.0);
+                let sec_hov = sec_r.contains(mouse.0, mouse.1);
+                let sec_bg = fade(if sec_hov { th.row_hover } else { th.chip_bg }, ma);
+                fill_round_rect(ctx, sec_r, btn_rad, sec_bg);
+                stroke_round_rect(ctx, sec_r, btn_rad, fade(th.hair, ma), 1.0);
+                draw_text_centered(
+                    ctx,
+                    dwrite,
+                    fmt_btn,
+                    if en { "Not now" } else { "暂时不用" },
+                    sec_r,
+                    fade(th.ink2, ma),
+                );
+            }
 
             ctx.PopLayer();
             ManuallyDrop::drop(&mut lp.geometricMask);

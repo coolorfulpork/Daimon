@@ -11,6 +11,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
 };
 
+#[allow(dead_code)]
 pub fn make_radial_aura(
     rt: &ID2D1RenderTarget,
     center: D2D_POINT_2F,

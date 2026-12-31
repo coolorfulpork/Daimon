@@ -5,6 +5,7 @@ mod ai_bridge;
 mod compiler;
 mod fetcher;
 mod sync_card;
+mod updater;
 
 use compiler::{
     cleanup_stale_snapshots, compile_and_write_snapshot, default_session_pipe_name,
@@ -32,6 +33,7 @@ const DIAG_LOG_ENV: &str = "DAIMON_DIAG_LOG";
 struct CliOptions {
     show_version: bool,
     aux_stdin: bool,
+    check_update: bool,
     dry_run: bool,
     force_online: bool,
     local_only: bool,
@@ -49,6 +51,7 @@ impl Default for CliOptions {
         Self {
             show_version: false,
             aux_stdin: false,
+            check_update: false,
             dry_run: false,
             force_online: false,
             local_only: false,
@@ -84,6 +87,7 @@ where
         match list[i].as_str() {
             "--version" => opts.show_version = true,
             "--aux-stdin" => opts.aux_stdin = true,
+            "--check-update" => opts.check_update = true,
             "--dry-run" => opts.dry_run = true,
             "--force-online" => opts.force_online = true,
             "--local-only" => opts.local_only = true,
@@ -343,6 +347,14 @@ fn main() -> ExitCode {
     }
 
     let data_dir = resolve_data_dir(opts.data_dir.as_deref());
+    if opts.check_update {
+        let code = updater::run_check_update(&data_dir, opts.force_online);
+        return if code == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     let pipe_name = opts
         .pipe_name
         .clone()

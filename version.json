@@ -1,0 +1,13 @@
+{
+  "version": "1.2.0",
+  "title_zh": "Daimon IME v1.2.0",
+  "title_en": "Daimon IME v1.2.0",
+  "notes_zh": "重做高帧率蚀月脉冲常驻内存仪表盘，修复右键玻璃菜单斜切高光，新增多源镜像检查更新，并升级超长候选栏自适应扩容排版。",
+  "notes_en": "Redesigned high-FPS Eclipse Pulse memory gauge, refined liquid-glass tray menu sheen, added multi-channel update checker with CDN fallback, and dynamic auto-expanding candidate layout for long inputs.",
+  "github_url": "https://github.com/coolorfulpork/Daimon/releases/tag/v1.2.0",
+  "download_url": "https://github.com/coolorfulpork/Daimon/releases/download/v1.2.0/DaimonIME-Setup-v1.2.0-x64.exe",
+  "mirror_urls": [
+    "https://ghfast.top/https://github.com/coolorfulpork/Daimon/releases/download/v1.2.0/DaimonIME-Setup-v1.2.0-x64.exe",
+    "https://gh-proxy.com/https://github.com/coolorfulpork/Daimon/releases/download/v1.2.0/DaimonIME-Setup-v1.2.0-x64.exe"
+  ]
+}

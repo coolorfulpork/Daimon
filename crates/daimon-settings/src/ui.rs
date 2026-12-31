@@ -24,11 +24,11 @@ use crate::panel_math::{
 };
 use crate::panel_theme::{fade, with_alpha, PanelTheme, UiSkin};
 use crate::panel_widgets::{
-    draw_candidate_preview, draw_crimson_glass_vial, draw_crystal_border, draw_glass_button,
-    draw_glass_sheen, draw_glass_slider, draw_kbd, draw_liquid_glass_button, draw_pill_button,
-    draw_ripple, draw_spring_switch, draw_text, draw_text_centered, draw_text_spaced,
-    fill_round_rect, fill_round_rect_vgrad, kbd_size, stroke_round_rect, top_inner_highlight,
-    D2dField,
+    draw_candidate_preview, draw_crystal_border, draw_glass_button, draw_glass_sheen,
+    draw_glass_slider, draw_kbd, draw_liquid_glass_button, draw_memory_telemetry_panel,
+    draw_pill_button, draw_ripple, draw_spring_switch, draw_text, draw_text_centered,
+    draw_text_spaced, fill_round_rect, fill_round_rect_vgrad, kbd_size, stroke_round_rect,
+    top_inner_highlight, D2dField,
 };
 use crate::settings_store::{atomic_write, zeroize_string, SettingsConfig};
 use crate::upgrade_modal::{open_https_release_url, UpdateNotice, UpgradeModalState};
@@ -101,6 +101,7 @@ const WINDOW_TITLE: PCWSTR = w!("Daimon IME");
 
 const WM_APP_AI_TEST_DONE: u32 = WM_APP + 10;
 const WM_APP_SYNC_DONE: u32 = WM_APP + 11;
+const WM_APP_UPDATE_DONE: u32 = WM_APP + 12;
 const CF_UNICODETEXT_ID: u32 = 13;
 const SC_KEYMENU: usize = 0xF100;
 const PANEL_PREFS_FILE: &str = "panel_ui.ini";
@@ -515,6 +516,7 @@ enum HitAction {
     SaveAi,
     ClearApiKey,
     OpenUpgradeModal,
+    CheckUpdate,
     LiquidBtn(u64, Box<HitAction>),
     ScrollThumb(f32, f32, f32), // (track_top, travel, limit)
 }
@@ -566,6 +568,8 @@ struct PanelApp {
     snapshot_size_mb: f64,
     vial_display_mb: f32,
     vial_start: Instant,
+    mem_history: [f32; 48],
+    mem_history_seeded: bool,
     last_stats_poll: Instant,
 
     skin: UiSkin,
@@ -627,9 +631,12 @@ struct PanelApp {
     active_field: Option<usize>,
     status_text: String,
     sync_running: bool,
+    update_checking: bool,
+    last_update_msg: String,
     ai_test_status: TestStatus,
     ai_test_result_shared: Arc<Mutex<Option<(bool, u32, String)>>>,
     sync_result_shared: Arc<Mutex<Option<Result<String, String>>>>,
+    update_result_shared: Arc<Mutex<Option<(String, String, String, String)>>>,
 
     prefs_dirty: bool,
     config_dirty: bool,
@@ -876,6 +883,13 @@ impl PanelApp {
             if self.vial_display_mb <= 0.01 {
                 self.vial_display_mb = target;
             }
+            if !self.mem_history_seeded {
+                self.mem_history = [target; 48];
+                self.mem_history_seeded = true;
+            } else {
+                self.mem_history.rotate_left(1);
+                self.mem_history[47] = target;
+            }
         }
         self.last_stats_poll = Instant::now();
     }
@@ -931,6 +945,51 @@ impl PanelApp {
                 let _ = PostMessageW(
                     HWND(hwnd_raw as *mut c_void),
                     WM_APP_SYNC_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn trigger_update_check(&mut self) {
+        if self.update_checking {
+            return;
+        }
+        let en = self.prefs.ui_lang.is_en();
+        if self.config.offline_only {
+            let msg = tr(
+                en,
+                "离线模式已开启，请先关闭后再检查更新",
+                "Offline mode is active; disable it to check for updates",
+            )
+            .to_owned();
+            self.last_update_msg = msg.clone();
+            self.status_text = msg;
+            return;
+        }
+        self.update_checking = true;
+        let checking = tr(
+            en,
+            "正在依次检测 GitHub 与加速镜像源...",
+            "Checking GitHub and CDN mirrors...",
+        )
+        .to_owned();
+        self.last_update_msg = checking.clone();
+        self.status_text = checking;
+
+        let data_dir = self.data_dir.clone();
+        let shared = Arc::clone(&self.update_result_shared);
+        let hwnd_raw = self.hwnd.0 as isize;
+        thread::spawn(move || {
+            let outcome = run_update_check_worker(&data_dir);
+            if let Ok(mut g) = shared.lock() {
+                *g = Some(outcome);
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut c_void),
+                    WM_APP_UPDATE_DONE,
                     WPARAM(0),
                     LPARAM(0),
                 );
@@ -1265,6 +1324,13 @@ impl PanelApp {
         if self.upgrade_modal.open {
             if self.upgrade_modal.hits.primary_btn.contains(mapped.0, mapped.1) {
                 self.upgrade_modal.primary_pressed = true;
+            } else if self.upgrade_modal.hits.mirror_btn.w > 1.0
+                && self.upgrade_modal.hits.mirror_btn.contains(mapped.0, mapped.1)
+            {
+                let url = self.upgrade_modal.notice.mirror_url.clone();
+                if !url.is_empty() {
+                    let _ = open_https_release_url(&url);
+                }
             } else if self.upgrade_modal.hits.secondary_btn.contains(mapped.0, mapped.1)
                 || !self.upgrade_modal.hits.card.contains(mapped.0, mapped.1)
             {
@@ -1408,6 +1474,7 @@ impl PanelApp {
                     .unwrap_or_else(UpdateNotice::reserved_preview);
                 self.upgrade_modal.open_with(notice);
             }
+            HitAction::CheckUpdate => self.trigger_update_check(),
             HitAction::LiquidBtn(_, inner) => {
                 self.execute_action(*inner, rect, pt);
             }
@@ -2888,7 +2955,7 @@ impl PanelApp {
     fn measure_section_height(&self, s: f32) -> f32 {
         let row_h = 56.0 * s;
         match self.section {
-            0 => 228.0 * s + 4.0 * row_h + 18.0 * s,
+            0 => 206.0 * s + 5.0 * (46.0 * s) + 12.0 * s,
             1 => 13.0 * row_h + 44.0 * s,
             2 => 126.0 * s + 8.0 * row_h + 28.0 * s,
             3 => 8.0 * row_h + 24.0 * s,
@@ -3152,7 +3219,7 @@ impl PanelApp {
     ) {
         let en = self.prefs.ui_lang.is_en();
         let gap = 14.0 * s;
-        let hero_h = 214.0 * s;
+        let hero_h = 194.0 * s;
         let lw = ((w - gap) * 0.59).round();
         let rw = w - gap - lw;
         let fmt_sec = self.gfx.font(0, 12.0 * s, true, false).unwrap();
@@ -3171,106 +3238,25 @@ impl PanelApp {
         }
 
         let online = self.stats.is_some();
-        let mem_mb = self.stats.as_ref().map(|st| st.working_set_kb as f64 / 1024.0).unwrap_or(0.0);
         let lat_us = self.stats.as_ref().map(|st| st.avg_key_latency_us).unwrap_or(0);
-        let fill_ratio = if online {
-            (self.vial_display_mb / 50.0).clamp(0.18, 0.92)
-        } else {
-            0.12
-        };
-        let vial_r = RectF::new(hero_l.x + 16.0 * s, hero_l.y + 12.0 * s, 156.0 * s, 190.0 * s);
-        draw_crimson_glass_vial(
+        draw_memory_telemetry_panel(
             &self.gfx.d2d_factory,
             ctx,
             &self.gfx.dwrite,
+            &fmt_sec,
+            &fmt_hero,
+            &fmt_sm,
             &fmt_xs,
-            vial_r,
-            fill_ratio,
-            self.vial_start.elapsed().as_secs_f32(),
+            hero_l,
+            self.vial_display_mb,
+            &self.mem_history,
+            lat_us,
             online,
+            en,
+            self.vial_start.elapsed().as_secs_f32(),
             &self.theme,
             ga,
-        );
-
-        let info_x = vial_r.x + vial_r.w + 22.0 * s;
-        let info_w = (hero_l.x + hero_l.w - info_x - 18.0 * s).max(120.0 * s);
-
-        draw_text(ctx, &self.gfx.dwrite, &fmt_sec, tr(en, "常驻内存", "Resident RAM"), (info_x, hero_l.y + 22.0 * s), info_w, 18.0 * s, fade(self.theme.ink2, ga));
-        let num = if online { format!("{mem_mb:.1} MB") } else { "-- MB".to_owned() };
-        draw_text(ctx, &self.gfx.dwrite, &fmt_hero, &num, (info_x, hero_l.y + 44.0 * s), info_w, 42.0 * s, fade(self.theme.ink, ga));
-
-        let mem_ok = !online || mem_mb <= 35.0;
-        let br = RectF::new(info_x, hero_l.y + 92.0 * s, if en { 142.0 } else { 126.0 } * s, 22.0 * s);
-        fill_round_rect(ctx, br, 11.0 * s, fade(if online && mem_ok { self.theme.success_bg } else { self.theme.danger_bg }, ga));
-        draw_text_centered(
-            ctx,
-            &self.gfx.dwrite,
-            &fmt_xs,
-            if !online {
-                tr(en, "守护离线", "Daemon Offline")
-            } else if mem_ok {
-                tr(en, "✓ 低于 35MB 红线", "✓ Under 35MB Budget")
-            } else {
-                tr(en, "⚠ 内存偏高", "⚠ High Memory")
-            },
-            br,
-            fade(if online && mem_ok { self.theme.success } else { self.theme.danger }, ga),
-        );
-
-        // Graduated live memory budget gauge bar (0..50 MB with 35 MB gold pin at 70%)
-        let bar_y = hero_l.y + 124.0 * s;
-        let bar_h = 7.0 * s;
-        let gauge_r = RectF::new(info_x, bar_y, info_w, bar_h);
-        fill_round_rect(ctx, gauge_r, bar_h * 0.5, fade(self.theme.track, ga * 1.15));
-        if online {
-            let pct = (mem_mb as f32 / 50.0).clamp(0.04, 1.0);
-            let fw = (gauge_r.w * pct).max(bar_h);
-            let fill_g = RectF::new(gauge_r.x, gauge_r.y, fw, bar_h);
-            fill_round_rect_vgrad(
-                ctx,
-                fill_g,
-                bar_h * 0.5,
-                fade(if mem_ok { self.theme.success } else { self.theme.accent_a }, ga),
-                fade(if mem_ok { self.theme.accent_a } else { self.theme.accent_b }, ga * 0.90),
-            );
-        }
-        let pin_x = gauge_r.x + gauge_r.w * 0.70;
-        let pin_col = if self.theme.night {
-            fade(self.theme.gold, ga * 0.95)
-        } else {
-            windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { r: 0.541, g: 0.361, b: 0.078, a: 0.95 * ga }
-        };
-        if let Ok(pbr) = unsafe { ctx.CreateSolidColorBrush(&pin_col, None) } {
-            unsafe {
-                ctx.DrawLine(
-                    D2D_POINT_2F { x: pin_x, y: gauge_r.y - 2.5 * s },
-                    D2D_POINT_2F { x: pin_x, y: gauge_r.y + gauge_r.h + 2.5 * s },
-                    &pbr,
-                    1.5,
-                    None,
-                );
-            }
-        }
-
-        draw_text(
-            ctx,
-            &self.gfx.dwrite,
-            &fmt_sm,
-            &format!("{}  {lat_us} us", tr(en, "击键延迟", "Key Latency")),
-            (info_x, hero_l.y + 144.0 * s),
-            info_w,
-            18.0 * s,
-            fade(self.theme.ink2, ga),
-        );
-        draw_text(
-            ctx,
-            &self.gfx.dwrite,
-            &fmt_xs,
-            tr(en, "OS mmap 零拷贝 · 仅开面板监测", "OS mmap zero-copy · Polled while open"),
-            (info_x, hero_l.y + 168.0 * s),
-            info_w,
-            16.0 * s,
-            fade(self.theme.ink3, ga),
+            s,
         );
 
         // Right: Live candidate preview card (ni'hao -> 你好)
@@ -3285,9 +3271,9 @@ impl PanelApp {
         let is_vert = self.config.candidate_layout == "vertical";
         let pv = RectF::new(
             hero_r.x + 18.0 * s,
-            hero_r.y + if is_vert { 46.0 } else { 60.0 } * s,
+            hero_r.y + if is_vert { 40.0 } else { 52.0 } * s,
             hero_r.w - 36.0 * s,
-            if is_vert { 108.0 } else { 70.0 } * s,
+            if is_vert { 104.0 } else { 70.0 } * s,
         );
         draw_candidate_preview(
             &self.gfx.d2d_factory,
@@ -3303,7 +3289,7 @@ impl PanelApp {
             false,
             ga,
         );
-        let meta_y = hero_r.y + 174.0 * s;
+        let meta_y = hero_r.y + 158.0 * s;
         draw_text(
             ctx,
             &self.gfx.dwrite,
@@ -3320,8 +3306,8 @@ impl PanelApp {
             fade(self.theme.ink2, ga),
         );
 
-        let mut ry = y + hero_h + 12.0 * s;
-        let row_h = 56.0 * s;
+        let mut ry = y + hero_h + 10.0 * s;
+        let row_h = 46.0 * s;
         let dict_n = self.stats.as_ref().map(|st| st.dict_entries).unwrap_or(0);
         let learned_n = self.stats.as_ref().map(|st| st.learned_words).unwrap_or(0);
         let dict_lbl = if en {
@@ -3451,6 +3437,48 @@ impl PanelApp {
             );
             self.hits.push(HitItem { rect: pr, action: HitAction::SetUiLang(lang), hand: true });
         }
+        ry += row_h;
+
+        let upd_sub = if !self.last_update_msg.is_empty() {
+            self.last_update_msg.clone()
+        } else {
+            tr(
+                en,
+                concat!("当前 v", env!("CARGO_PKG_VERSION"), " · 支持 GitHub 与 CDN 镜像自动切换"),
+                concat!("Current v", env!("CARGO_PKG_VERSION"), " · GitHub + CDN mirror fallback"),
+            )
+            .to_owned()
+        };
+        let (r4, ra4) = self.draw_row_shell(
+            x,
+            ry,
+            w,
+            row_h,
+            4,
+            tr(en, "检查更新", "Software Updates"),
+            &upd_sub,
+            s,
+            ga,
+            dt,
+            now,
+            mouse,
+        );
+        let ub = RectF::new(x + w - 114.0 * s, r4.y + (row_h - 30.0 * s) * 0.5, 114.0 * s, 30.0 * s);
+        self.paint_liquid_button(
+            102,
+            ub,
+            if self.update_checking {
+                tr(en, "检查中...", "Checking...")
+            } else {
+                tr(en, "检查更新", "Check Updates")
+            },
+            false,
+            HitAction::CheckUpdate,
+            s,
+            ga * ra4,
+            dt,
+            mouse,
+        );
     }
 
     // ------------------------------------------------------------------ 1 输入 / Input
@@ -4408,6 +4436,86 @@ fn run_sync_worker(
     }
 }
 
+fn run_update_check_worker(data_dir: &Path) -> (String, String, String, String) {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let sync_exe = exe_dir.join("daimon-sync.exe");
+    if !sync_exe.is_file() {
+        return (
+            "unreachable".to_owned(),
+            String::new(),
+            String::new(),
+            format!("missing {}", sync_exe.display()),
+        );
+    }
+    let cmd = format!(
+        "\"{}\" --check-update --data-dir \"{}\"",
+        sync_exe.display(),
+        data_dir.display()
+    );
+    let app_w: Vec<u16> = sync_exe
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut cmd_w: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+    let si = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    let spawned = unsafe {
+        CreateProcessW(
+            PCWSTR(app_w.as_ptr()),
+            PWSTR(cmd_w.as_mut_ptr()),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW,
+            None,
+            None,
+            &si,
+            &mut pi,
+        )
+        .is_ok()
+    };
+    if !spawned {
+        return (
+            "unreachable".to_owned(),
+            String::new(),
+            String::new(),
+            "failed to launch daimon-sync.exe".to_owned(),
+        );
+    }
+    unsafe {
+        let _ = WaitForSingleObject(pi.hProcess, 20_000);
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+    }
+    let result_path = data_dir.join("update_check_result.ini");
+    let raw = std::fs::read_to_string(&result_path).unwrap_or_default();
+    let mut status = "unreachable".to_owned();
+    let mut version = String::new();
+    let mut source = String::new();
+    let mut error = String::new();
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        match k.trim() {
+            "status" => status = v.to_owned(),
+            "version" => version = v.to_owned(),
+            "source" => source = v.to_owned(),
+            "error" => error = v.to_owned(),
+            _ => {}
+        }
+    }
+    (status, version, source, error)
+}
+
 fn default_preset_sources() -> Vec<DictSourceEntry> {
     vec![
         DictSourceEntry {
@@ -4830,6 +4938,64 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             LRESULT(0)
         }
+        WM_APP_UPDATE_DONE => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PanelApp;
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                st.update_checking = false;
+                let en = st.prefs.ui_lang.is_en();
+                if let Some((status, version, source, err)) = st
+                    .update_result_shared
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                {
+                    match status.as_str() {
+                        "update_available" => {
+                            let msg = if en {
+                                format!("New version {version} found via {source}")
+                            } else {
+                                format!("发现新版本 {version}（{source}）")
+                            };
+                            st.last_update_msg = msg.clone();
+                            st.status_text = msg;
+                            if let Some(notice) = UpdateNotice::load_pending(&st.data_dir) {
+                                st.upgrade_modal.open_with(notice);
+                            }
+                        }
+                        "up_to_date" => {
+                            let msg = if en {
+                                format!("Up to date on v{} (verified via {source})", env!("CARGO_PKG_VERSION"))
+                            } else {
+                                format!("已是最新版本 v{}（经 {source} 验证）", env!("CARGO_PKG_VERSION"))
+                            };
+                            st.last_update_msg = msg.clone();
+                            st.status_text = msg;
+                        }
+                        "offline_blocked" => {
+                            let msg = tr(
+                                en,
+                                "离线模式已开启，已跳过联网检查",
+                                "Offline mode enabled; skipped network check",
+                            )
+                            .to_owned();
+                            st.last_update_msg = msg.clone();
+                            st.status_text = msg;
+                        }
+                        _ => {
+                            let msg = if en {
+                                format!("All update channels unreachable ({err})")
+                            } else {
+                                format!("所有更新源均不可达（请检查网络或切换镜像）：{err}")
+                            };
+                            st.last_update_msg = msg.clone();
+                            st.status_text = msg;
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
@@ -4958,6 +5124,7 @@ pub fn run_window(
     let skin = UiSkin::from_id(&config.theme);
     let theme = PanelTheme::for_skin(skin);
     let stats = fetch_daemon_stats(&pipe_name);
+    let mem_history_seeded = stats.is_some();
     let initial_mb = stats.as_ref().map(|s| s.working_set_kb as f32 / 1024.0).unwrap_or(0.0);
     let snapshot_size_mb = measure_active_dict_mb(&data_dir);
 
@@ -4992,6 +5159,8 @@ pub fn run_window(
         snapshot_size_mb,
         vial_display_mb: initial_mb,
         vial_start: now_inst,
+        mem_history: [initial_mb; 48],
+        mem_history_seeded,
         last_stats_poll: now_inst,
         skin,
         theme,
@@ -5045,9 +5214,12 @@ pub fn run_window(
         active_field: None,
         status_text: String::new(),
         sync_running: false,
+        update_checking: false,
+        last_update_msg: String::new(),
         ai_test_status: TestStatus::Idle,
         ai_test_result_shared: Arc::new(Mutex::new(None)),
         sync_result_shared: Arc::new(Mutex::new(None)),
+        update_result_shared: Arc::new(Mutex::new(None)),
         prefs_dirty: false,
         config_dirty: false,
         last_reload_sent: now_inst,
@@ -5108,6 +5280,8 @@ pub fn run_window(
         let now_s = app.now_secs();
         let active_anim = app.force_render
             || app.sync_running
+            || app.update_checking
+            || (app.section == 0 && !app.prefs.reduce_motion)
             || app.upgrade_modal.is_visible()
             || app.dev_confirm_open
             || app.dev_confirm_anim > 0.01

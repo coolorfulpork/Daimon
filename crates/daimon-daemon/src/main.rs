@@ -38,6 +38,7 @@ struct CliOptions {
     show_game_check: bool,
     headless: bool,
     demo_ui: bool,
+    demo_long_candidate: bool,
     demo_tray_menu: bool,
     offline_only: bool,
     no_game_shield: bool,
@@ -53,6 +54,7 @@ fn parse_args() -> CliOptions {
         show_game_check: false,
         headless: false,
         demo_ui: false,
+        demo_long_candidate: false,
         demo_tray_menu: false,
         offline_only: false,
         no_game_shield: false,
@@ -68,6 +70,7 @@ fn parse_args() -> CliOptions {
             "--game-check" => opts.show_game_check = true,
             "--headless" => opts.headless = true,
             "--demo-ui" => opts.demo_ui = true,
+            "--demo-long-candidate" => opts.demo_long_candidate = true,
             "--demo-tray-menu" => opts.demo_tray_menu = true,
             "--offline-only" => opts.offline_only = true,
             "--no-game-shield" => opts.no_game_shield = true,
@@ -228,6 +231,55 @@ fn main() {
         println!("  aux_auto_debounce_ms: {}", daemon_cfg.aux_auto_debounce_ms);
         println!("  lexicon_entries: {}", engine.lexicon().len());
         println!("  target_resident_ram: 15-35 MB (idle 0% CPU)");
+        return;
+    }
+
+    if opts.demo_long_candidate {
+        let mut ui = match CandidateUi::start() {
+            Ok(ui) => ui,
+            Err(_) => std::process::exit(1),
+        };
+        let long_pre = format!("ni'hao{}", "'a".repeat(48));
+        let long_txt = format!("你好{}", "啊".repeat(28));
+        let comp = CompositionState {
+            preedit: long_pre.clone(),
+            caret_pos: long_pre.chars().count() as u16,
+            candidates: vec![
+                CandidateItem {
+                    text: long_txt.clone(),
+                    comment: None,
+                },
+                CandidateItem {
+                    text: long_txt.clone(),
+                    comment: None,
+                },
+                CandidateItem {
+                    text: long_txt,
+                    comment: None,
+                },
+            ],
+            selected: 0,
+            page_index: 0,
+            total_candidates: 30,
+            page_size: 3,
+        };
+        let handle = ui.handle();
+        handle.update_appearance(candidate_ui::CandidateAppearance::from_config(&daemon_cfg));
+        handle.update(
+            Some(comp),
+            CaretRect {
+                left: 160,
+                top: 220,
+                right: 162,
+                bottom: 244,
+            },
+            InputMode::Chinese,
+            true,
+            false,
+        );
+        std::thread::sleep(Duration::from_secs(6));
+        handle.hide();
+        ui.shutdown();
         return;
     }
 

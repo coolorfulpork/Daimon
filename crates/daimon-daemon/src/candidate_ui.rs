@@ -39,7 +39,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS,
     DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
@@ -106,7 +106,9 @@ const ITEM_PAD_Y: f32 = 3.0;
 const GAME_CORNER_RADIUS: f32 = 6.0;
 const ITEM_RADIUS: f32 = 7.0;
 const MIN_WIDTH: f32 = 216.0;
-const MAX_WIDTH: f32 = 820.0;
+const FALLBACK_MAX_WIDTH: f32 = 1200.0;
+const PREEDIT_MAX_HEIGHT: f32 = 120.0;
+const CAND_ROW_GAP: f32 = 4.0;
 const VERTICAL_ROW_HEIGHT: f32 = 28.0;
 const VERTICAL_ROW_GAP: f32 = 2.0;
 const MONITOR_MARGIN: i32 = 8;
@@ -498,6 +500,118 @@ pub struct UiSnapshot {
     pub corner_radius: u8,
 }
 
+#[derive(Debug, Clone)]
+struct PlacedCandidate {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    idx_w: f32,
+    cand_w: f32,
+    text_max_w: f32,
+    tag_kind: Option<u8>,
+    tag_label: String,
+    tag_w: f32,
+}
+
+#[derive(Debug, Clone)]
+struct ComputedCandidateLayout {
+    base_dip_h: f32,
+    preedit_h: f32,
+    preedit_max_w: f32,
+    div_y: f32,
+    placed: Vec<PlacedCandidate>,
+}
+
+impl Default for ComputedCandidateLayout {
+    fn default() -> Self {
+        Self {
+            base_dip_h: PAD_Y * 2.0 + PREEDIT_HEIGHT,
+            preedit_h: PREEDIT_HEIGHT,
+            preedit_max_w: MIN_WIDTH - PAD_X * 2.0,
+            div_y: PAD_Y + PREEDIT_HEIGHT + 2.0,
+            placed: Vec::new(),
+        }
+    }
+}
+
+fn compute_work_area_max_dip_w(caret: CaretRect, scale: f32) -> f32 {
+    let caret_missing =
+        caret.left == 0 && caret.top == 0 && caret.right == 0 && caret.bottom == 0;
+    let anchor = if caret_missing {
+        POINT { x: 0, y: 0 }
+    } else {
+        POINT {
+            x: caret.left,
+            y: caret.bottom.max(caret.top),
+        }
+    };
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let monitor = unsafe { MonitorFromPoint(anchor, MONITOR_DEFAULTTOPRIMARY) };
+    if unsafe { GetMonitorInfoW(monitor, &mut mi) }.as_bool() {
+        let work_w_dip = (mi.rcWork.right - mi.rcWork.left).max(400) as f32 / scale.max(0.5);
+        return (work_w_dip * 0.84).clamp(520.0, 1480.0);
+    }
+    FALLBACK_MAX_WIDTH
+}
+
+#[cfg(test)]
+fn compute_horizontal_wrap_layout(
+    preedit_w: f32,
+    preedit_h: f32,
+    badge_reserve: f32,
+    items: &[(f32, f32)],
+    max_dip_w: f32,
+) -> (f32, f32, f32, Vec<(f32, f32, f32, f32)>) {
+    let max_dip_w = max_dip_w.max(MIN_WIDTH);
+    let max_inner_w = (max_dip_w - PAD_X * 2.0).max(120.0);
+    let eff_pre_h = preedit_h.ceil().clamp(PREEDIT_HEIGHT, PREEDIT_MAX_HEIGHT);
+    let div_y = PAD_Y + eff_pre_h + 4.0;
+    let cands_top = div_y + DIVIDER_GAP - 2.0;
+
+    let mut placed: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(items.len());
+    let mut cursor_x = PAD_X;
+    let mut row_y = cands_top;
+    let mut row_start = 0usize;
+    let mut row_max_h = CANDIDATE_ROW_HEIGHT;
+    let mut widest_row = (preedit_w + badge_reserve).min(max_inner_w);
+
+    for &(iw, ih) in items {
+        let clamped_w = iw.min(max_inner_w);
+        let eff_h = ih.max(CANDIDATE_ROW_HEIGHT);
+        if cursor_x > PAD_X && cursor_x + clamped_w > PAD_X + max_inner_w {
+            for p in &mut placed[row_start..] {
+                p.3 = row_max_h;
+            }
+            widest_row = widest_row.max((cursor_x - CANDIDATE_GAP) - PAD_X);
+            cursor_x = PAD_X;
+            row_y += row_max_h + CAND_ROW_GAP;
+            row_start = placed.len();
+            row_max_h = CANDIDATE_ROW_HEIGHT;
+        }
+        placed.push((cursor_x, row_y, clamped_w, eff_h));
+        row_max_h = row_max_h.max(eff_h);
+        cursor_x += clamped_w + CANDIDATE_GAP;
+    }
+    if !items.is_empty() {
+        for p in &mut placed[row_start..] {
+            p.3 = row_max_h;
+        }
+        widest_row = widest_row.max((cursor_x - CANDIDATE_GAP) - PAD_X);
+    }
+    let dip_w = (PAD_X * 2.0 + widest_row).clamp(MIN_WIDTH, max_dip_w);
+    let base_dip_h = if items.is_empty() {
+        PAD_Y * 2.0 + eff_pre_h
+    } else {
+        row_y + row_max_h + PAD_Y
+    };
+    (dip_w, base_dip_h, div_y, placed)
+}
+
+#[cfg(test)]
 fn compute_window_dip_height_for_layout(
     candidate_count: usize,
     layout: CandidateLayout,
@@ -762,7 +876,7 @@ impl WindowResources {
         let font = w!("Microsoft YaHei UI");
 
         let preedit_format = unsafe {
-            dwrite_factory
+            let fmt = dwrite_factory
                 .CreateTextFormat(
                     font,
                     None,
@@ -772,7 +886,9 @@ impl WindowResources {
                     14.0,
                     locale,
                 )
-                .map_err(|e| format!("CreateTextFormat(preedit) failed: {e}"))?
+                .map_err(|e| format!("CreateTextFormat(preedit) failed: {e}"))?;
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+            fmt
         };
         let mode_format = unsafe {
             dwrite_factory
@@ -801,7 +917,7 @@ impl WindowResources {
                 .map_err(|e| format!("CreateTextFormat(index) failed: {e}"))?
         };
         let cand_format = unsafe {
-            dwrite_factory
+            let fmt = dwrite_factory
                 .CreateTextFormat(
                     font,
                     None,
@@ -811,7 +927,9 @@ impl WindowResources {
                     15.0,
                     locale,
                 )
-                .map_err(|e| format!("CreateTextFormat(cand) failed: {e}"))?
+                .map_err(|e| format!("CreateTextFormat(cand) failed: {e}"))?;
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+            fmt
         };
         let aux_label_format = unsafe {
             dwrite_factory
@@ -891,6 +1009,9 @@ impl WindowResources {
                 w!("zh-cn"),
             )
         } {
+            unsafe {
+                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+            }
             self.cand_format = fmt;
             self.cand_font_size = clamped;
         }
@@ -939,11 +1060,17 @@ impl WindowResources {
         Ok(rt)
     }
 
-    fn create_layout(&self, text: &str, format: &IDWriteTextFormat, max_w: f32) -> Option<(IDWriteTextLayout, DWRITE_TEXT_METRICS)> {
+    fn create_layout_sized(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        max_w: f32,
+        max_h: f32,
+    ) -> Option<(IDWriteTextLayout, DWRITE_TEXT_METRICS)> {
         let wide: Vec<u16> = HSTRING::from(text).as_wide().to_vec();
         let layout = unsafe {
             self.dwrite_factory
-                .CreateTextLayout(&wide, format, max_w, 64.0)
+                .CreateTextLayout(&wide, format, max_w.max(8.0), max_h.max(16.0))
                 .ok()?
         };
         let mut metrics = DWRITE_TEXT_METRICS::default();
@@ -952,13 +1079,25 @@ impl WindowResources {
         }
         Some((layout, metrics))
     }
+
+    fn create_layout(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        max_w: f32,
+    ) -> Option<(IDWriteTextLayout, DWRITE_TEXT_METRICS)> {
+        self.create_layout_sized(text, format, max_w, 160.0)
+    }
 }
 
 struct MotionState {
     pill_x: CriticallyDampedSpring,
+    pill_y: CriticallyDampedSpring,
     pill_w: CriticallyDampedSpring,
+    pill_h: CriticallyDampedSpring,
     pill_initialized: bool,
     caret_x: CriticallyDampedSpring,
+    caret_y: CriticallyDampedSpring,
     caret_initialized: bool,
     win_x: CriticallyDampedSpring,
     win_y: CriticallyDampedSpring,
@@ -985,9 +1124,12 @@ impl MotionState {
         let now = Instant::now();
         Self {
             pill_x: CriticallyDampedSpring::new(PAD_X, PILL_SPRING_OMEGA),
+            pill_y: CriticallyDampedSpring::new(PAD_Y + PREEDIT_HEIGHT + DIVIDER_GAP, PILL_SPRING_OMEGA),
             pill_w: CriticallyDampedSpring::new(0.0, PILL_SPRING_OMEGA),
+            pill_h: CriticallyDampedSpring::new(CANDIDATE_ROW_HEIGHT, PILL_SPRING_OMEGA),
             pill_initialized: false,
             caret_x: CriticallyDampedSpring::new(PAD_X, caret_omega_for_smoothness(2)),
+            caret_y: CriticallyDampedSpring::new(PAD_Y, caret_omega_for_smoothness(2)),
             caret_initialized: false,
             win_x: CriticallyDampedSpring::new(0.0, WINDOW_GLIDE_OMEGA),
             win_y: CriticallyDampedSpring::new(0.0, WINDOW_GLIDE_OMEGA),
@@ -1027,8 +1169,11 @@ impl MotionState {
 
     fn all_springs_settled(&self) -> bool {
         self.pill_x.is_settled(SPRING_SETTLE_EPS)
+            && self.pill_y.is_settled(SPRING_SETTLE_EPS)
             && self.pill_w.is_settled(SPRING_SETTLE_EPS)
+            && self.pill_h.is_settled(SPRING_SETTLE_EPS)
             && self.caret_x.is_settled(SPRING_SETTLE_EPS)
+            && self.caret_y.is_settled(SPRING_SETTLE_EPS)
             && self.win_x.is_settled(SPRING_SETTLE_EPS)
             && self.win_y.is_settled(SPRING_SETTLE_EPS)
     }
@@ -1037,11 +1182,20 @@ impl MotionState {
         if self.pill_x.is_settled(SPRING_SETTLE_EPS) {
             self.pill_x.snap();
         }
+        if self.pill_y.is_settled(SPRING_SETTLE_EPS) {
+            self.pill_y.snap();
+        }
         if self.pill_w.is_settled(SPRING_SETTLE_EPS) {
             self.pill_w.snap();
         }
+        if self.pill_h.is_settled(SPRING_SETTLE_EPS) {
+            self.pill_h.snap();
+        }
         if self.caret_x.is_settled(SPRING_SETTLE_EPS) {
             self.caret_x.snap();
+        }
+        if self.caret_y.is_settled(SPRING_SETTLE_EPS) {
+            self.caret_y.snap();
         }
         if self.win_x.is_settled(SPRING_SETTLE_EPS) {
             self.win_x.snap();
@@ -1100,6 +1254,7 @@ struct WindowState {
     last_height_px: u32,
     last_dip_w: f32,
     last_dip_h: f32,
+    last_layout: ComputedCandidateLayout,
     last_visible: bool,
     last_rendered: Option<RenderSnapshotKey>,
 }
@@ -1122,31 +1277,37 @@ fn sync_anim_timer(hwnd: HWND, ws: &mut WindowState, snap: &UiSnapshot) {
     }
 }
 
-fn measure_caret_x(
+fn measure_caret_xy(
     resources: &WindowResources,
     preedit: &str,
     caret_pos: usize,
     max_preedit_w: f32,
-) -> f32 {
+) -> (f32, f32) {
     if preedit.is_empty() || caret_pos == 0 {
-        return PAD_X;
+        return (PAD_X, PAD_Y);
     }
-    if let Some((layout, metrics)) =
-        resources.create_layout(preedit, &resources.preedit_format, max_preedit_w)
+    if let Some((layout, _metrics)) =
+        resources.create_layout_sized(preedit, &resources.preedit_format, max_preedit_w, PREEDIT_MAX_HEIGHT + 24.0)
     {
         let char_count = preedit.chars().count();
-        if caret_pos >= char_count {
-            return PAD_X + metrics.widthIncludingTrailingWhitespace.min(max_preedit_w) + 1.5;
-        }
-        let utf16_pos: usize = preedit.chars().take(caret_pos).map(char::len_utf16).sum();
+        let (target_u16, trailing) = if caret_pos >= char_count {
+            let last_len = preedit.encode_utf16().count();
+            (last_len.saturating_sub(1) as u32, true)
+        } else {
+            let u16_pos: usize = preedit.chars().take(caret_pos).map(char::len_utf16).sum();
+            (u16_pos as u32, false)
+        };
         let mut pt_x = 0.0f32;
         let mut pt_y = 0.0f32;
         let mut hit = DWRITE_HIT_TEST_METRICS::default();
-        if unsafe { layout.HitTestTextPosition(utf16_pos as u32, false, &mut pt_x, &mut pt_y, &mut hit) }.is_ok() {
-            return PAD_X + pt_x.clamp(0.0, max_preedit_w) + 1.0;
+        if unsafe { layout.HitTestTextPosition(target_u16, trailing, &mut pt_x, &mut pt_y, &mut hit) }.is_ok() {
+            return (
+                PAD_X + pt_x.clamp(0.0, max_preedit_w) + 1.0,
+                PAD_Y + pt_y.clamp(0.0, PREEDIT_MAX_HEIGHT - CARET_BAR_HEIGHT),
+            );
         }
     }
-    PAD_X
+    (PAD_X, PAD_Y)
 }
 
 fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
@@ -1230,21 +1391,38 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
     let dpi = dpi_u32 as f32;
     ws.resources.dpi = dpi;
     let scale = dpi / 96.0;
+    let max_dip_w = compute_work_area_max_dip_w(snap.caret, scale);
+    let max_inner_w = (max_dip_w - PAD_X * 2.0).max(160.0);
 
-    // Measure desired DIP width from preedit + candidate items (horizontal or vertical).
-    let preedit_w = ws
+    let badge_reserve = if comp.total_candidates as usize > (comp.page_size as usize).clamp(1, 9) {
+        94.0
+    } else {
+        54.0
+    };
+    let is_vertical = snap.layout == CandidateLayout::Vertical;
+    let selected = comp.selected as usize;
+
+    // Measure preedit on a generous single line first, then re-measure wrapped at final max width.
+    let preedit_single_w = ws
         .resources
-        .create_layout(&comp.preedit, &ws.resources.preedit_format, 600.0)
+        .create_layout_sized(&comp.preedit, &ws.resources.preedit_format, 4096.0, PREEDIT_MAX_HEIGHT)
         .map(|(_, m)| m.widthIncludingTrailingWhitespace)
         .unwrap_or(60.0);
+    let desired_pre_row_w = (preedit_single_w + badge_reserve).min(max_inner_w);
 
-    let mut row_w = 0.0f32;
-    let mut max_vert_w = 0.0f32;
-    let mut cursor_x = PAD_X;
-    let mut selected_pill: Option<(f32, f32)> = None;
-    let selected = comp.selected as usize;
-    let is_vertical = snap.layout == CandidateLayout::Vertical;
-
+    // Measure each candidate item without the old 260px ceiling so long phrases grow smoothly.
+    struct RawItem {
+        idx_w: f32,
+        cand_w: f32,
+        cand_h: f32,
+        text_max_w: f32,
+        tag_kind: Option<u8>,
+        tag_label: String,
+        tag_w: f32,
+        item_w: f32,
+        item_h: f32,
+    }
+    let mut raw_items: Vec<RawItem> = Vec::with_capacity(comp.candidates.len());
     for (i, item) in comp.candidates.iter().enumerate() {
         let idx_str = format!("{}.", i + 1);
         let idx_w = ws
@@ -1252,68 +1430,165 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
             .create_layout(&idx_str, &ws.resources.index_format, 40.0)
             .map(|(_, m)| m.widthIncludingTrailingWhitespace)
             .unwrap_or(14.0);
-        let txt_w = ws
-            .resources
-            .create_layout(&item.text, &ws.resources.cand_format, 260.0)
-            .map(|(_, m)| m.widthIncludingTrailingWhitespace)
-            .unwrap_or(28.0);
-        let tag_extra = match item.comment.as_deref() {
-            Some("荐") => 19.0,
-            Some("EN") => 22.0,
+        let (tag_kind, tag_label, tag_w) = match item.comment.as_deref() {
+            Some("荐") => (Some(0u8), String::new(), 16.0),
+            Some("EN") => (Some(1u8), "EN".to_owned(), 18.0),
             Some(lbl) if !lbl.is_empty() => {
                 let lw = ws
                     .resources
-                    .create_layout(lbl, &ws.resources.mode_format, 64.0)
-                    .map(|(_, m)| m.widthIncludingTrailingWhitespace)
+                    .create_layout(lbl, &ws.resources.mode_format, 72.0)
+                    .map(|(_, m)| m.widthIncludingTrailingWhitespace + 2.0)
                     .unwrap_or(24.0);
-                lw + 6.0
+                (Some(2u8), lbl.to_owned(), lw)
             }
-            _ => 0.0,
+            _ => (None, String::new(), 0.0),
         };
-        let item_w = ITEM_PAD_X * 2.0 + idx_w + 3.0 + txt_w + tag_extra;
-        if is_vertical {
-            max_vert_w = max_vert_w.max(item_w + 24.0);
-            if i == selected {
-                let row_y = PAD_Y + PREEDIT_HEIGHT + DIVIDER_GAP
-                    + i as f32 * (VERTICAL_ROW_HEIGHT + VERTICAL_ROW_GAP);
-                selected_pill = Some((row_y, VERTICAL_ROW_HEIGHT));
-            }
+        let tag_extra = if tag_kind.is_some() { tag_w + 4.0 } else { 0.0 };
+        let max_text_w = (max_inner_w - ITEM_PAD_X * 2.0 - idx_w - 3.0 - tag_extra).max(120.0);
+        let (cand_w, cand_h) = ws
+            .resources
+            .create_layout_sized(&item.text, &ws.resources.cand_format, max_text_w, 160.0)
+            .map(|(_, m)| (m.widthIncludingTrailingWhitespace, m.height))
+            .unwrap_or((28.0, 20.0));
+        let item_w = (ITEM_PAD_X * 2.0 + idx_w + 3.0 + cand_w + tag_extra).min(max_inner_w);
+        let item_h = if is_vertical {
+            (cand_h.ceil() + 10.0).max(VERTICAL_ROW_HEIGHT)
         } else {
-            if i == selected {
-                selected_pill = Some((cursor_x, item_w));
-            }
-            cursor_x += item_w + CANDIDATE_GAP;
-            row_w += item_w;
-            if i + 1 < comp.candidates.len() {
-                row_w += CANDIDATE_GAP;
-            }
-        }
+            (cand_h.ceil() + ITEM_PAD_Y * 2.0 + 6.0).max(CANDIDATE_ROW_HEIGHT)
+        };
+        raw_items.push(RawItem {
+            idx_w,
+            cand_w,
+            cand_h,
+            text_max_w: max_text_w,
+            tag_kind,
+            tag_label,
+            tag_w,
+            item_w,
+            item_h,
+        });
     }
 
-    // Measure desired DIP width solely from preedit + top 1..7 candidates so
-    // the dedicated bottom AuxSlot row never widens or shifts local candidates.
-    let badge_reserve = if comp.total_candidates as usize > comp.candidates.len() {
-        88.0
+    // Preliminary pass finds widest row so preedit wraps accurately to the final window width.
+    let mut widest_inner = desired_pre_row_w;
+    if is_vertical {
+        for r in &raw_items {
+            widest_inner = widest_inner.max(r.item_w + 18.0);
+        }
+        widest_inner = widest_inner.max(204.0).min(max_inner_w);
     } else {
-        48.0
-    };
-    let content_w = if is_vertical {
-        (preedit_w + badge_reserve).max(max_vert_w).max(204.0)
+        let mut cx = 0.0f32;
+        for r in &raw_items {
+            if cx > 0.0 && cx + CANDIDATE_GAP + r.item_w > max_inner_w {
+                widest_inner = widest_inner.max(cx);
+                cx = r.item_w;
+            } else {
+                cx += if cx > 0.0 { CANDIDATE_GAP + r.item_w } else { r.item_w };
+            }
+        }
+        widest_inner = widest_inner.max(cx).min(max_inner_w);
+    }
+    let dip_w = (PAD_X * 2.0 + widest_inner).clamp(MIN_WIDTH, max_dip_w);
+    let preedit_max_w = (dip_w - PAD_X * 2.0 - badge_reserve).max(40.0);
+    let preedit_h = ws
+        .resources
+        .create_layout_sized(&comp.preedit, &ws.resources.preedit_format, preedit_max_w, PREEDIT_MAX_HEIGHT + 24.0)
+        .map(|(_, m)| m.height.ceil())
+        .unwrap_or(PREEDIT_HEIGHT)
+        .clamp(PREEDIT_HEIGHT, PREEDIT_MAX_HEIGHT);
+    let div_y = PAD_Y + preedit_h + 4.0;
+    let cands_top = div_y + DIVIDER_GAP - 2.0;
+
+    let mut placed: Vec<PlacedCandidate> = Vec::with_capacity(raw_items.len());
+    let mut selected_pill: Option<(f32, f32, f32, f32)> = None;
+    let base_dip_h = if raw_items.is_empty() {
+        PAD_Y * 2.0 + preedit_h
+    } else if is_vertical {
+        let mut ry = cands_top;
+        for r in raw_items {
+            let pw = dip_w - PAD_X * 2.0;
+            let ph = r.item_h;
+            let _ = r.cand_h;
+            placed.push(PlacedCandidate {
+                x: PAD_X,
+                y: ry,
+                w: pw,
+                h: ph,
+                idx_w: r.idx_w,
+                cand_w: r.cand_w,
+                text_max_w: r.text_max_w,
+                tag_kind: r.tag_kind,
+                tag_label: r.tag_label,
+                tag_w: r.tag_w,
+            });
+            ry += ph + VERTICAL_ROW_GAP;
+        }
+        ry - VERTICAL_ROW_GAP + PAD_Y
     } else {
-        (preedit_w + badge_reserve).max(row_w)
+        let mut cx = PAD_X;
+        let mut ry = cands_top;
+        let mut row_start = 0usize;
+        let mut row_max_h = CANDIDATE_ROW_HEIGHT;
+        for r in raw_items {
+            if cx > PAD_X && cx + r.item_w > dip_w - PAD_X + 0.5 {
+                for p in &mut placed[row_start..] {
+                    p.h = row_max_h;
+                }
+                cx = PAD_X;
+                ry += row_max_h + CAND_ROW_GAP;
+                row_start = placed.len();
+                row_max_h = CANDIDATE_ROW_HEIGHT;
+            }
+            let _ = r.cand_h;
+            placed.push(PlacedCandidate {
+                x: cx,
+                y: ry,
+                w: r.item_w,
+                h: r.item_h,
+                idx_w: r.idx_w,
+                cand_w: r.cand_w,
+                text_max_w: r.text_max_w,
+                tag_kind: r.tag_kind,
+                tag_label: r.tag_label,
+                tag_w: r.tag_w,
+            });
+            row_max_h = row_max_h.max(r.item_h);
+            cx += r.item_w + CANDIDATE_GAP;
+        }
+        for p in &mut placed[row_start..] {
+            p.h = row_max_h;
+        }
+        ry + row_max_h + PAD_Y
     };
-    let dip_w = (PAD_X * 2.0 + content_w).clamp(MIN_WIDTH, MAX_WIDTH);
+
+    if let Some(sel) = placed.get(selected) {
+        selected_pill = Some((sel.x, sel.y, sel.w, sel.h));
+    }
+    ws.last_layout = ComputedCandidateLayout {
+        base_dip_h,
+        preedit_h,
+        preedit_max_w,
+        div_y,
+        placed,
+    };
 
     let fast_snap = should_snap_fast_typing(elapsed_ms) || is_game_mode || was_hidden;
 
-    // 1. Guardian Pill Spring.
-    if let Some((sel_x, sel_w)) = selected_pill {
+    // 1. Guardian Pill Spring (2D position & size for multi-row / multi-line candidates).
+    if let Some((sel_x, sel_y, sel_w, sel_h)) = selected_pill {
         ws.motion.pill_x.set_target(sel_x);
+        ws.motion.pill_y.set_target(sel_y);
         ws.motion.pill_w.set_target(sel_w);
-        if is_game_mode || was_hidden || !ws.motion.pill_initialized || comp.page_index != ws.motion.last_page_index
+        ws.motion.pill_h.set_target(sel_h);
+        if is_game_mode
+            || was_hidden
+            || !ws.motion.pill_initialized
+            || comp.page_index != ws.motion.last_page_index
         {
             ws.motion.pill_x.snap();
+            ws.motion.pill_y.snap();
             ws.motion.pill_w.snap();
+            ws.motion.pill_h.snap();
             ws.motion.pill_initialized = true;
         }
     } else {
@@ -1321,17 +1596,19 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
     }
     ws.motion.last_page_index = comp.page_index;
 
-    // 2. Always-On Smooth Gliding Preedit Caret (never blinks, never fast-snaps while visible).
-    let max_preedit_w = (dip_w - PAD_X * 2.0 - badge_reserve).max(12.0);
-    let caret_target_x = measure_caret_x(
+    // 2. Always-On Smooth Gliding Preedit Caret (tracks wrapped X & Y cleanly).
+    let (caret_target_x, caret_target_y) = measure_caret_xy(
         &ws.resources,
         &comp.preedit,
         comp.caret_pos as usize,
-        max_preedit_w,
+        preedit_max_w,
     );
+    let line_changed = (caret_target_y - ws.motion.caret_y.value).abs() > 4.0;
     ws.motion.caret_x.set_target(caret_target_x);
-    if is_game_mode || was_hidden || !ws.motion.caret_initialized {
+    ws.motion.caret_y.set_target(caret_target_y);
+    if is_game_mode || was_hidden || !ws.motion.caret_initialized || line_changed {
         ws.motion.caret_x.snap();
+        ws.motion.caret_y.snap();
         ws.motion.caret_initialized = true;
     }
     if comp.preedit != ws.motion.last_preedit {
@@ -1357,11 +1634,8 @@ fn measure_and_position(hwnd: HWND, ws: &mut WindowState) {
         ws.motion.aux_anim_from = 0.0;
     }
 
-    let dip_h = compute_window_dip_height_for_layout(
-        comp.candidates.len(),
-        snap.layout,
-        ws.motion.aux_progress,
-    );
+    let aux_extra = (AUX_DIVIDER_GAP + AUX_ROW_HEIGHT) * ws.motion.aux_progress.clamp(0.0, 1.0);
+    let dip_h = base_dip_h + aux_extra;
     let win_w = (dip_w * scale).ceil() as i32;
     let win_h = (dip_h * scale).ceil() as i32;
     ws.last_width_px = win_w.max(1) as u32;
@@ -1445,8 +1719,11 @@ fn tick_animation(hwnd: HWND, ws: &mut WindowState) {
     ws.motion.last_tick_at = Some(now);
 
     ws.motion.pill_x.step(dt);
+    ws.motion.pill_y.step(dt);
     ws.motion.pill_w.step(dt);
+    ws.motion.pill_h.step(dt);
     ws.motion.caret_x.step(dt);
+    ws.motion.caret_y.step(dt);
     ws.motion.win_x.step(dt);
     ws.motion.win_y.step(dt);
     ws.motion.snap_if_settled();
@@ -1474,11 +1751,8 @@ fn tick_animation(hwnd: HWND, ws: &mut WindowState) {
 
     let scale = (ws.resources.dpi / 96.0).max(0.5);
     let dip_w = ws.last_dip_w.max(MIN_WIDTH);
-    let dip_h = compute_window_dip_height_for_layout(
-        comp.candidates.len(),
-        snap.layout,
-        ws.motion.aux_progress,
-    );
+    let aux_extra = (AUX_DIVIDER_GAP + AUX_ROW_HEIGHT) * ws.motion.aux_progress.clamp(0.0, 1.0);
+    let dip_h = ws.last_layout.base_dip_h + aux_extra;
     let win_w = ws.last_width_px.max(1) as i32;
     let win_h = (dip_h * scale).ceil().max(1.0) as i32;
     let cur_x = ws.motion.win_x.value.round() as i32;
@@ -1788,17 +2062,14 @@ fn paint_window(
         }
         rt.DrawRoundedRectangle(&outer, &border_brush, border_stroke, None);
 
-        // Preedit line + always-on dual-layer smooth glowing blade caret.
-        let badge_reserve = if comp.total_candidates as usize > comp.candidates.len() {
-            94.0
-        } else {
-            54.0
-        };
-        let max_preedit_w = (dip_w - PAD_X * 2.0 - badge_reserve).max(12.0);
-        if let Some((layout, _)) =
-            ws.resources
-                .create_layout(&comp.preedit, &ws.resources.preedit_format, max_preedit_w)
-        {
+        // Preedit line + always-on dual-layer smooth glowing blade caret (supports wrapped lines).
+        let max_preedit_w = ws.last_layout.preedit_max_w.max(40.0);
+        if let Some((layout, _)) = ws.resources.create_layout_sized(
+            &comp.preedit,
+            &ws.resources.preedit_format,
+            max_preedit_w,
+            ws.last_layout.preedit_h + 12.0,
+        ) {
             rt.DrawTextLayout(
                 D2D_POINT_2F {
                     x: PAD_X,
@@ -1815,8 +2086,14 @@ fn paint_window(
                 .motion
                 .caret_x
                 .value
-                .clamp(PAD_X, dip_w - PAD_X - badge_reserve + 8.0);
-            let cy_top = PAD_Y + float_y + 2.5;
+                .clamp(PAD_X, PAD_X + max_preedit_w + 4.0);
+            let cy_top = ws
+                .motion
+                .caret_y
+                .value
+                .clamp(PAD_Y, PAD_Y + ws.last_layout.preedit_h - CARET_BAR_HEIGHT)
+                + float_y
+                + 2.0;
             // Outer halo
             let halo_rect = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
@@ -1930,9 +2207,9 @@ fn paint_window(
             }
         }
 
-        // Center-bright star divider + candidates (top 1..7 row coordinates stay locked).
-        if !comp.candidates.is_empty() {
-            let div_y = PAD_Y + PREEDIT_HEIGHT + 2.0;
+        // Center-bright star divider + dynamically wrapped / auto-sized candidates.
+        if !ws.last_layout.placed.is_empty() {
+            let div_y = ws.last_layout.div_y;
             if !is_game_mode {
                 if let Some(div_grad) = make_linear_grad_h3(
                     &rt,
@@ -1972,27 +2249,15 @@ fn paint_window(
                 );
             }
 
-            let row_top = PAD_Y + PREEDIT_HEIGHT + DIVIDER_GAP + float_y * 0.5;
             let selected = comp.selected as usize;
             let is_vertical = snap.layout == CandidateLayout::Vertical;
 
-            // Sacred Relic Pill Spring: glides horizontally (X/W) or vertically (Y) cleanly.
+            // Sacred Relic Pill Spring: tracks 2D X/Y/W/H smoothly across rows and wrapped lines.
             if ws.motion.pill_initialized && ws.motion.pill_w.value > 1.0 {
-                let (pill_left, pill_top, pill_right, pill_bottom) = if is_vertical {
-                    (
-                        PAD_X,
-                        ws.motion.pill_x.value + float_y * 0.5,
-                        dip_w - PAD_X,
-                        ws.motion.pill_x.value + float_y * 0.5 + VERTICAL_ROW_HEIGHT,
-                    )
-                } else {
-                    (
-                        ws.motion.pill_x.value,
-                        row_top + ITEM_PAD_Y - 1.0,
-                        ws.motion.pill_x.value + ws.motion.pill_w.value,
-                        row_top + CANDIDATE_ROW_HEIGHT - ITEM_PAD_Y + 1.0,
-                    )
-                };
+                let pill_left = ws.motion.pill_x.value;
+                let pill_top = ws.motion.pill_y.value + float_y * 0.5 + 1.0;
+                let pill_right = pill_left + ws.motion.pill_w.value;
+                let pill_bottom = ws.motion.pill_y.value + float_y * 0.5 + ws.motion.pill_h.value - 1.0;
                 let pill = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: pill_left,
@@ -2054,49 +2319,27 @@ fn paint_window(
                 }
             }
 
-            let mut cursor_x = PAD_X;
-            for (i, item) in comp.candidates.iter().enumerate() {
+            for (i, (item, placed)) in comp
+                .candidates
+                .iter()
+                .zip(ws.last_layout.placed.iter())
+                .enumerate()
+            {
                 let is_sel = i == selected;
                 let idx_str = format!("{}.", i + 1);
                 let idx_layout = ws
                     .resources
-                    .create_layout(&idx_str, &ws.resources.index_format, 32.0);
-                let cand_layout = ws
-                    .resources
-                    .create_layout(&item.text, &ws.resources.cand_format, 260.0);
+                    .create_layout(&idx_str, &ws.resources.index_format, 40.0);
+                let cand_layout = ws.resources.create_layout_sized(
+                    &item.text,
+                    &ws.resources.cand_format,
+                    placed.text_max_w,
+                    placed.h + 16.0,
+                );
 
-                let idx_w = idx_layout
-                    .as_ref()
-                    .map(|(_, m)| m.widthIncludingTrailingWhitespace)
-                    .unwrap_or(14.0);
-                let cand_w = cand_layout
-                    .as_ref()
-                    .map(|(_, m)| m.widthIncludingTrailingWhitespace)
-                    .unwrap_or(28.0);
-                let tag_kind = match item.comment.as_deref() {
-                    Some("荐") => Some((0u8, "")),
-                    Some("EN") => Some((1u8, "EN")),
-                    Some(lbl) if !lbl.is_empty() => Some((2u8, lbl)),
-                    _ => None,
-                };
-                let tag_w = match tag_kind {
-                    Some((0, _)) => 16.0,
-                    Some((1, _)) => 18.0,
-                    Some((2, lbl)) => ws
-                        .resources
-                        .create_layout(lbl, &ws.resources.mode_format, 64.0)
-                        .map(|(_, m)| m.widthIncludingTrailingWhitespace + 2.0)
-                        .unwrap_or(24.0),
-                    _ => 0.0,
-                };
-                let item_w = ITEM_PAD_X * 2.0 + idx_w + 3.0 + cand_w + if tag_kind.is_some() { tag_w + 4.0 } else { 0.0 };
-
-                let (ix, iy, ty) = if is_vertical {
-                    let ry = row_top + i as f32 * (VERTICAL_ROW_HEIGHT + VERTICAL_ROW_GAP);
-                    (PAD_X + ITEM_PAD_X, ry + 5.5, ry + 4.0)
-                } else {
-                    (cursor_x + ITEM_PAD_X, row_top + 7.0, row_top + 5.0)
-                };
+                let ix = placed.x + ITEM_PAD_X;
+                let iy = placed.y + float_y * 0.5 + ITEM_PAD_Y + 3.5;
+                let ty = placed.y + float_y * 0.5 + ITEM_PAD_Y + 1.5;
 
                 if let Some((l, _)) = idx_layout {
                     rt.DrawTextLayout(
@@ -2110,23 +2353,23 @@ fn paint_window(
                 if let Some((l, _)) = cand_layout {
                     rt.DrawTextLayout(
                         D2D_POINT_2F {
-                            x: ix + idx_w + 3.0,
+                            x: ix + placed.idx_w + 3.0,
                             y: ty,
                         },
                         &l,
                         if is_sel { &txt_sel_brush } else { &txt_brush },
-                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
                 }
 
-                if let Some((kind, tag_lbl)) = tag_kind {
+                if let Some(kind) = placed.tag_kind {
+                    let tag_w = placed.tag_w;
                     let bx = if is_vertical {
                         dip_w - PAD_X - ITEM_PAD_X - tag_w
                     } else {
-                        ix + idx_w + 3.0 + cand_w + 4.0
+                        ix + placed.idx_w + 3.0 + placed.cand_w + 4.0
                     };
                     if kind == 0 {
-                        // Crisp vector 4-point sparkle stars (strictly content_alpha, zero tofu squares).
                         let scx = bx + 6.5;
                         let scy = ty + 10.6;
                         fill_sparkle_star4(
@@ -2159,7 +2402,6 @@ fn paint_window(
                             &badge_accent_brush,
                         );
                     } else if kind == 1 {
-                        // Crisp borderless EN micro-label (strictly content_alpha, never an empty box).
                         let by = ty + 3.0;
                         let bh = 15.0;
                         if let Some((tl, tm)) = ws.resources.create_layout("EN", &ws.resources.mode_format, tag_w) {
@@ -2174,10 +2416,9 @@ fn paint_window(
                             );
                         }
                     } else {
-                        // Crisp borderless category / font-style micro-label (strictly content_alpha).
                         let by = ty + 3.0;
                         let bh = 15.0;
-                        if let Some((tl, tm)) = ws.resources.create_layout(tag_lbl, &ws.resources.mode_format, tag_w + 4.0) {
+                        if let Some((tl, tm)) = ws.resources.create_layout(&placed.tag_label, &ws.resources.mode_format, tag_w + 4.0) {
                             rt.DrawTextLayout(
                                 D2D_POINT_2F {
                                     x: bx + (tag_w - tm.widthIncludingTrailingWhitespace) * 0.5,
@@ -2190,21 +2431,13 @@ fn paint_window(
                         }
                     }
                 }
-
-                if !is_vertical {
-                    cursor_x += item_w + CANDIDATE_GAP;
-                }
             }
         }
 
         // Dedicated bottom AuxSlot row (strictly vertical downward breath reveal).
         if let Some(ref aux) = snap.aux_slot {
             if aux_alpha > 0.01 {
-                let base_bottom = compute_window_dip_height_for_layout(
-                    comp.candidates.len(),
-                    snap.layout,
-                    0.0,
-                ) - PAD_Y;
+                let base_bottom = ws.last_layout.base_dip_h - PAD_Y;
                 let clip_rect = D2D_RECT_F {
                     left: 0.0,
                     top: base_bottom,
@@ -2649,6 +2882,7 @@ fn run_ui_thread(snapshot: Arc<Mutex<UiSnapshot>>, ready_tx: mpsc::SyncSender<Re
         last_height_px: 64,
         last_dip_w: 240.0,
         last_dip_h: 64.0,
+        last_layout: ComputedCandidateLayout::default(),
         last_visible: false,
         last_rendered: None,
     });
@@ -2836,5 +3070,40 @@ mod tests {
         let aux_alpha = (aux_progress * content_alpha).clamp(0.0, 1.0);
         assert_eq!(aux_alpha, 0.0);
         assert!((badge_alpha - content_alpha).abs() < 1e-6);
+    }
+
+    #[test]
+    fn horizontal_wrap_layout_stays_compact_and_expands_for_long_input() {
+        // Short input stays compact single row.
+        let (w_s, h_s, div_s, p_s) = compute_horizontal_wrap_layout(
+            64.0,
+            22.0,
+            54.0,
+            &[(60.0, 32.0), (62.0, 32.0), (60.0, 32.0)],
+            1100.0,
+        );
+        assert!(w_s < 400.0);
+        assert_eq!(p_s.len(), 3);
+        assert_eq!(p_s[0].1, p_s[2].1);
+        assert!(p_s[0].1 >= div_s);
+        assert!(h_s >= p_s[2].1 + p_s[2].3 + PAD_Y);
+
+        // Long input expands past old 820px cap and wraps cleanly without overlap or cutoff.
+        let (w_l, h_l, div_l, p_l) = compute_horizontal_wrap_layout(
+            1020.0,
+            46.0,
+            94.0,
+            &[(420.0, 52.0), (420.0, 52.0), (420.0, 52.0)],
+            1280.0,
+        );
+        assert!(w_l > 820.0 && w_l <= 1280.0);
+        assert!(div_l >= PAD_Y + 46.0);
+        assert!(p_l[0].1 >= div_l);
+        // Item 3 must wrap to a second row cleanly below row 1.
+        assert!(p_l[2].1 >= p_l[0].1 + p_l[0].3 + CAND_ROW_GAP);
+        for &(px, py, pw, ph) in &p_l {
+            assert!(px + pw <= w_l - PAD_X + 0.5);
+            assert!(py + ph <= h_l - PAD_Y + 0.5);
+        }
     }
 }

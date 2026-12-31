@@ -21,18 +21,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
-use windows::core::{s, w, HSTRING, PCWSTR, PWSTR};
+use windows::core::{s, w, HSTRING, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
-    D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1LinearGradientBrush,
-    ID2D1RadialGradientBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1CreateFactory, ID2D1Factory, ID2D1Geometry, ID2D1HwndRenderTarget,
+    ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
@@ -275,7 +275,7 @@ fn menu_palette(theme: &str, opacity: u8) -> MenuPalette {
             win10_tint_abgr: 0xAA_1A_0D_16,
             tint_top: rgba(0x16, 0x0E, 0x26, dark_top_a),
             tint_bot: rgba(0x07, 0x04, 0x10, dark_bot_a),
-            sheen: rgba(0xE8, 0xDA, 0xFF, 0.08),
+            sheen: rgba(0xE8, 0xDA, 0xFF, 0.065),
             rim_outer: rgba(0xCE, 0xB4, 0xFF, 0.34),
             rim_inner: rgba(0xFF, 0xFF, 0xFF, 0.14),
             crown_spec: rgba(0xF6, 0xF0, 0xFF, 0.56),
@@ -308,7 +308,7 @@ fn menu_palette(theme: &str, opacity: u8) -> MenuPalette {
             win10_tint_abgr: 0xBC_EC_F4_FA,
             tint_top: rgba(0xFF, 0xFC, 0xF5, light_top_a),
             tint_bot: rgba(0xF1, 0xE8, 0xD8, light_bot_a),
-            sheen: rgba(0xFF, 0xFF, 0xFF, 0.34),
+            sheen: rgba(0xFF, 0xFF, 0xFF, 0.26),
             rim_outer: rgba(0x7C, 0x5A, 0x2E, 0.36),
             rim_inner: rgba(0xFF, 0xFF, 0xFF, 0.72),
             crown_spec: rgba(0xFF, 0xFF, 0xFF, 0.90),
@@ -342,7 +342,7 @@ fn menu_palette(theme: &str, opacity: u8) -> MenuPalette {
             win10_tint_abgr: 0xB2_09_05_0B,
             tint_top: rgba(0x0C, 0x06, 0x0A, dark_top_a),
             tint_bot: rgba(0x04, 0x02, 0x05, dark_bot_a),
-            sheen: rgba(0xFF, 0xE2, 0xE6, 0.065),
+            sheen: rgba(0xFF, 0xE2, 0xE6, 0.055),
             rim_outer: rgba(0xD2, 0x22, 0x38, 0.36),
             rim_inner: rgba(0xFF, 0xE4, 0xE8, 0.14),
             crown_spec: rgba(0xFF, 0xEC, 0xEE, 0.50),
@@ -856,20 +856,51 @@ impl TrayMenuState {
                 }
             }
 
-            // Subtle diagonal crystal sheen
-            if let (Ok(geom), Ok(sbr)) = (
-                self.d2d.CreatePathGeometry(),
-                rt.CreateSolidColorBrush(&fade(pal.sheen, a), None),
+            // Soft feathered liquid-glass top crown mist (zero hard diagonal cut edges)
+            let sheen_h = 52.0_f32.min(h * 0.22);
+            let top_a = if pal.is_light { 0.42 } else { 0.55 };
+            if let Some(mist) = Self::make_vgrad(
+                &rt,
+                0.0,
+                sheen_h,
+                fade(pal.sheen, a * top_a),
+                D2D1_COLOR_F {
+                    r: pal.sheen.r,
+                    g: pal.sheen.g,
+                    b: pal.sheen.b,
+                    a: 0.0,
+                },
             ) {
-                if let Ok(sink) = geom.Open() {
-                    sink.BeginFigure(D2D_POINT_2F { x: w * 0.05, y: 0.0 }, D2D1_FIGURE_BEGIN_FILLED);
-                    sink.AddLine(D2D_POINT_2F { x: w * 0.46, y: 0.0 });
-                    sink.AddLine(D2D_POINT_2F { x: w * 0.14, y: h * 0.56 });
-                    sink.AddLine(D2D_POINT_2F { x: 0.0, y: h * 0.36 });
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                    if sink.Close().is_ok() {
-                        rt.FillGeometry(&geom, &sbr, None);
+                if let Ok(clip) = self.d2d.CreateRoundedRectangleGeometry(&full.rr(MENU_RADIUS_DIP)) {
+                    let params = D2D1_LAYER_PARAMETERS {
+                        contentBounds: D2D_RECT_F {
+                            left: 0.0,
+                            top: 0.0,
+                            right: w,
+                            bottom: sheen_h,
+                        },
+                        geometricMask: std::mem::ManuallyDrop::new(clip.cast::<ID2D1Geometry>().ok()),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: windows::Foundation::Numerics::Matrix3x2::identity(),
+                        opacity: 1.0,
+                        opacityBrush: std::mem::ManuallyDrop::new(None),
+                        layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                    };
+                    if let Ok(layer) = rt.CreateLayer(None) {
+                        rt.PushLayer(&params, &layer);
+                        rt.FillRectangle(
+                            &D2D_RECT_F {
+                                left: 0.0,
+                                top: 0.0,
+                                right: w,
+                                bottom: sheen_h,
+                            },
+                            &mist,
+                        );
+                        rt.PopLayer();
                     }
+                    let _ = std::mem::ManuallyDrop::into_inner(params.geometricMask);
+                    let _ = std::mem::ManuallyDrop::into_inner(params.opacityBrush);
                 }
             }
 
