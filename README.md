@@ -6,6 +6,8 @@
 
 **纯 Rust 打造 · 超低占用 · 液态玻璃质感 · 游戏兼容的 Windows 输入法**
 
+**简体中文** · [English](README.en.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
+
 [![Release](https://img.shields.io/github/v/release/coolorfulpork/Daimon?label=Release&color=c92a3e&style=flat-square)](https://github.com/coolorfulpork/Daimon/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/coolorfulpork/Daimon/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/coolorfulpork/Daimon/actions)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square)](LICENSE)
@@ -14,12 +16,13 @@
 [![CPU](https://img.shields.io/badge/空闲%20CPU-0%25-2ea44f?style=flat-square)](#架构与零膨胀进程清单)
 
 <p>
-  <a href="#视觉与细节动效展示">动效展示</a> ·
+  <a href="#动效与功能展示">动效展示</a> ·
   <a href="#下载与安装-v121">下载安装</a> ·
   <a href="#核心特性">核心特性</a> ·
   <a href="#常用快捷键速查">快捷键</a> ·
   <a href="#架构与零膨胀进程清单">架构清单</a> ·
   <a href="#从源码构建与打包">源码构建</a> ·
+  <a href="#参考资料与致谢">参考致谢</a> ·
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 
@@ -29,9 +32,9 @@
 
 > **Daimon IME** 基于纯 Rust（`windows-rs` 0.58）与原生 Windows 技术栈（TSF / Direct2D / DirectWrite / D3D11 / DirectComposition / DWM）从零构建。静态链接 CRT（`+crt-static`），**零 WebView2、零 Electron、零 VC++ 运行库依赖**，后台常驻仅约 **`10.5 MB` 内存**、空闲 **`0%` CPU**。
 
-## 视觉与细节动效展示
+## 动效与功能展示
 
-> 以下全部为 Windows 实机录制画面与截图，非概念渲染图。
+> 以下全部为 Windows 实机录制画面，非概念渲染图。
 
 <table>
   <tr>
@@ -46,33 +49,22 @@
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/media/themes-showcase.gif" alt="三套液态玻璃皮肤切换" /><br />
+      <img src="docs/media/themes-showcase.gif" alt="三套精调液态玻璃主题" /><br />
       <sub><b>三套精调液态玻璃主题</b> — 绯黑血月（默认）/ 幽紫暗夜 / 象牙圣月</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/media/candidate-motion.gif" alt="候选栏弹簧与 AI 翻译展槽" /><br />
-      <sub><b>候选栏物理弹簧 & AI 翻译展槽</b> — 胶囊顺滑滑动 + 流光渐展译文栏</sub>
-    </td>
-  </tr>
-</table>
-
-<p align="center"><b>细节工艺展示</b></p>
-
-<table>
-  <tr>
-    <td align="center" width="46%">
-      <img src="docs/media/tray-glass.png" alt="Windows 11 亚克力右键菜单" /><br />
-      <sub><b>Windows 11 亚克力托盘菜单</b> — 羽化顶部雾光，暗色 / 浅色皮肤即时切换</sub>
-    </td>
-    <td align="center" width="54%">
-      <img src="docs/media/upgrade-mirror.png" alt="多源镜像升级弹窗" /><br />
-      <sub><b>多渠道镜像升级弹窗</b> — 自动显示来源徽章与国内镜像加速下载入口</sub>
+      <img src="docs/media/tilt-3d.gif" alt="3D 鼠标跟随倾斜感应" /><br />
+      <sub><b>3D 鼠标跟随倾斜感应</b> — 实时透视投影与边缘高光折射，平滑回正</sub>
     </td>
   </tr>
   <tr>
-    <td align="center" colspan="2">
-      <img src="docs/media/candidate-long.png" alt="超长输入候选栏自适应扩容" /><br />
-      <sub><b>超长输入自适应扩容排版</b> — 依据当前屏幕工作区动态扩宽（最高 84% 屏宽），多行折排零重叠零截断</sub>
+    <td align="center" width="50%">
+      <img src="docs/media/ai-translate.gif" alt="AI 实时翻译展槽" /><br />
+      <sub><b>AI 实时翻译展槽</b> — <code>Tab</code> 触发流光加载与译文独立展示，再按直接上屏</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/media/candidate-motion.gif" alt="候选栏物理弹簧与丝滑光标" /><br />
+      <sub><b>候选栏物理弹簧 & 丝滑光标</b> — 胶囊阻尼滑动 + 2px 常亮渐变光标</sub>
     </td>
   </tr>
 </table>
@@ -101,7 +93,7 @@
 - **极致轻量与安全隔离**：纯原生 Win32 / Direct2D 实现，静态 CRT 零外置运行库；所有网络请求与 `winhttp.dll` / `crypt32.dll` 严格隔离在一次性进程 `daimon-sync.exe` 中，常驻进程 `daimon-daemon.exe`、控制中心 `daimon-settings.exe` 与双架构 TSF DLL 均保持 **0 网络 DLL**。
 - **7 种输入方案 + 中英混输**：统一解码器支持 **全拼、小鹤双拼、自然码、微软双拼、五笔 86、日语罗马音、韩语二套**，内置轻量拼写纠错与中英混输。
 - **快捷标点面板 & 10 种特殊字体**：键入 `/` 呼出分类符号面板（`/bd`、`/fh`、`/jt`、`/sx`、`/xh`、`/xl`、`/dw`、`/bq`）；键入 `/f<文本>` 即时输出哥特体、花体、双线体、等宽体、圆圈字等 10 种 Unicode 特殊字体；`Ctrl + .` 一键切换中英文标点。
-- **液态玻璃控制中心 & 蚀月遥测仪**：支持「绯黑血月」「幽紫暗夜」「象牙圣月」三套皮肤与中英双语界面、DWM 真实毛玻璃模糊、折射透镜滑块与高帧率 270° 蚀月常驻内存仪表盘（切页或最小化立即休眠归零占用）。
+- **液态玻璃控制中心 & 蚀月遥测仪**：支持「绯黑血月」「幽紫暗夜」「象牙圣月」三套皮肤与中英双语界面、DWM 真实毛玻璃模糊、3D 鼠标跟随倾斜感应、折射透镜滑块与高帧率 270° 蚀月常驻内存仪表盘（切页或最小化立即休眠归零占用）。
 - **超长候选栏自适应扩容**：依据当前显示器工作区动态调整候选窗宽度（最高 `84%` 屏宽，上限 `1480 DIP`），配合超长拼音强制折行、2D 丝滑光标/胶囊弹簧与横向候选自动换行，输入长句清晰不裁切。
 - **Windows 11 亚克力右键菜单**：无边框 `DWMSBT_TRANSIENTWINDOW` 毛玻璃弹窗（Win10 自动降级 Acrylic），支持右键快速切换皮肤、横竖排布、输入方案、中英标点、特殊字体、离线模式与词库同步。
 - **本地输入习惯学习**：指数半衰期词频衰减、二元搭配提权、自动造词、`Ctrl + Del` 误词抑制及退格回撤降权，数据完全保存在本地。
@@ -164,6 +156,28 @@ powershell -ExecutionPolicy Bypass -File scripts/uninstall.ps1
 
 ---
 
+## 参考资料与致谢
+
+本项目在架构、液态玻璃渲染、动效物理与词库设计过程中参考了以下优秀开源项目、技术实现与创作者分享，特此致谢（完整开源声明见 [NOTICE](NOTICE)）：
+
+### 开源项目与工程参考
+| 项目 / 资源 | 作者 / 维护者 | 参考内容 |
+| :--- | :--- | :--- |
+| **Panel UI**（MIT License） | 原 UI 设计：**万宸舟** · C++ 优化参考：**LNate**（`LNate.cn`） | 控制中心玻璃架构、HLSL 3D 倾斜/揭幕/毛玻璃着色器、矢量图标路径与弹簧物理数学（纯 Rust 重写，详见 [NOTICE](NOTICE)） |
+| [MetasequoiaIME / 水杉输入法](https://github.com/metasequoiaime/msime-windows) | **苏小凡Channel**（[BV1jbpA6hEHo](https://www.bilibili.com/video/BV1jbpA6hEHo/)） | Windows TSF 输入法架构设计与实际用户痛点避坑参考 |
+| [qyin-liquid-glass](https://github.com/Qyin24/qyin-liquid-glass) | **Qyin24** | 液态玻璃折射层次与磨砂视觉质感参考 |
+| [LeiBox](https://leibox.pantoria.cn/) | **LeiBox** | 微交互动效曲线参考（`liquid-glass-button`、`liquid-glass-slider`、`glass-badge-upgrade`） |
+| [Rime Ice / 雾凇拼音](https://github.com/iDvel/rime-ice) | **iDvel** | 运行时按需同步的开源中文词库源（由 `daimon-sync` 远端拉取，仓库与安装包不内置 GPL 词库） |
+
+### 视觉与动效灵感来源（Bilibili）
+- **吴哲轩chris** — [一个页面布局 skill，让 AI 做出高级感后台](https://www.bilibili.com/video/BV1xn2jzdEgV/)
+- **元神别宋了** — [我把 300 种 UI 效果做成了能交互的提示词百科｜UI Atlas](https://www.bilibili.com/video/BV1CL1fzKE16/)
+- **长耳朵的猫君** — [本地大模型让整句盲打，首选一次打对，不卡顿｜Nova 星语输入法](https://www.bilibili.com/video/BV1A61tzUEzs/)
+- **夕风寒** — [Gemini！猫神降临！氖猫设计的 UI 审美实在是太强大了](https://www.bilibili.com/video/BV14qyGzrEmP/)
+- **学会ae就改名-Arvin** — [“我梦见一片焦土，一株破土而生的新蕊”](https://www.bilibili.com/video/BV126bS6FEDe/)
+
+---
+
 ## 更新记录
 
 完整版本演进详见 [CHANGELOG.md](CHANGELOG.md)。
@@ -172,7 +186,7 @@ powershell -ExecutionPolicy Bypass -File scripts/uninstall.ps1
 - 修复 5E 对战平台等桌面大厅无法打字的问题，移除误拦截的桌面启动器条目。
 - 修正游戏护盾回退策略，优先切回已启用的系统中文输入法（`LANGID_ZH_CN`）。
 - 修复 GitHub Actions CI 集成测试构建顺序，并实现打标签发布时自动同步 `CHANGELOG.md` 到 GitHub Release。
-- 全新中文 README 与实机细节动效上线。
+- 全新多语言 README、实机动效与参考致谢上线。
 
 ---
 
