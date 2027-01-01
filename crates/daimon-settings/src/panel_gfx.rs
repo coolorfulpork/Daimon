@@ -172,7 +172,7 @@ float4 PS(float4 position : SV_POSITION) : SV_TARGET {
             float2 normal = arc > 0.001f ? corner / max(arc, 0.001f) :
                             (q.x > q.y ? float2(1,0) : float2(0,1));
             float light = dot(normal * sign(local), lighting) * rim;
-            color.rgb = lerp(color.rgb, color.a * float3(0.92,0.96,1), saturate(light) * 0.36f);
+            color.rgb = lerp(color.rgb, color.a * float3(0.95f, 0.97f, 1.00f), saturate(light) * 0.34f);
             color.rgb *= 1 - saturate(-light) * 0.24f;
         }
     }
@@ -189,9 +189,15 @@ float4 VS(uint vertex : SV_VertexID) : SV_POSITION {
     return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 float4 PS(float4 p : SV_POSITION) : SV_TARGET {
-    float inside = 1 - smoothstep(radius - feather, radius + feather, distance(p.xy, origin));
+    float dist = distance(p.xy, origin);
+    float fw = max(feather, 1.0f);
+    float u = (dist - radius) / fw;
+    float band = exp(-(u * u));
     int3 pixel = int3(p.xy, 0);
-    return lerp(oldFrame.Load(pixel), newFrame.Load(pixel), inside);
+    float inside = 1.0f - smoothstep(radius - fw, radius + fw, dist);
+    float4 outC = lerp(oldFrame.Load(pixel), newFrame.Load(pixel), inside);
+    outC.rgb = saturate(outC.rgb + band * outC.a * 0.12f);
+    return outC;
 }
 "#;
 
@@ -1494,4 +1500,23 @@ pub fn apply_window_shape(hwnd: HWND, shape: &WindowShape) -> bool {
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hlsl_shaders_compile_cleanly() {
+        assert!(compile_shader(BACKDROP_HLSL, s!("VSMain"), s!("vs_4_0")).is_ok());
+        assert!(compile_shader(BACKDROP_HLSL, s!("PSWallpaper"), s!("ps_4_0")).is_ok());
+        assert!(compile_shader(BACKDROP_HLSL, s!("PSDown"), s!("ps_4_0")).is_ok());
+        assert!(compile_shader(BACKDROP_HLSL, s!("PSBlur"), s!("ps_4_0")).is_ok());
+
+        assert!(compile_shader(TILT_HLSL, s!("VS"), s!("vs_4_0")).is_ok());
+        assert!(compile_shader(TILT_HLSL, s!("PS"), s!("ps_4_0")).is_ok());
+
+        assert!(compile_shader(REVEAL_HLSL, s!("VS"), s!("vs_4_0")).is_ok());
+        assert!(compile_shader(REVEAL_HLSL, s!("PS"), s!("ps_4_0")).is_ok());
+    }
 }

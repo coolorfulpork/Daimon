@@ -29,6 +29,8 @@ const RETRACTION_WINDOW_SECS: u64 = 4;
 const AUTO_WORD_THRESHOLD: u32 = 2;
 /// Maximum learned words retained to prevent unbounded growth & O(L) bloat.
 const MAX_LEARNED_WORDS: usize = 2_000;
+/// Maximum combined phrase length for auto word formation and segmented slang learning.
+const MAX_PHRASE_CHARS: usize = 8;
 
 static HABIT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -341,6 +343,126 @@ impl HabitStore {
         });
     }
 
+    /// Returns learned English or mixed ASCII+CJK custom completions matching `prefix`
+    /// (case-insensitive, min length 2). Even a single commit recalls immediately.
+    pub fn lookup_english_prefix(
+        &self,
+        prefix: &str,
+        now_secs: u64,
+        limit: usize,
+    ) -> Vec<(String, i32)> {
+        let prefix_lower = prefix.trim().to_ascii_lowercase();
+        if prefix_lower.len() < 2 || limit == 0 || !prefix_lower.is_ascii() {
+            return Vec::new();
+        }
+        let mut matches: Vec<(bool, i32, usize, String)> = Vec::new();
+        for ((key, word), rec) in &self.unigrams {
+            if !key.is_ascii() || !key.starts_with(&prefix_lower) {
+                continue;
+            }
+            // Match pure ASCII English tokens or mixed CJK+ASCII tokens stored under ASCII keys.
+            if contains_cjk(word) && word.chars().all(|c| !c.is_ascii_alphanumeric()) {
+                continue;
+            }
+            if self.is_suppressed_compact(key, word) {
+                continue;
+            }
+            let factor = decay_factor(rec.last_ts, now_secs, self.half_life_secs);
+            let eff_count = rec.count * factor;
+            let eff_penalty = rec.penalty * factor;
+            if eff_count <= 0.05 {
+                continue;
+            }
+            let exact = key == &prefix_lower;
+            let recency_bonus = if now_secs.saturating_sub(rec.last_ts) <= 86_400 {
+                220
+            } else if now_secs.saturating_sub(rec.last_ts) <= 7 * 86_400 {
+                110
+            } else {
+                0
+            };
+            let score = ((eff_count.ln_1p() * 720.0).round() as i32)
+                - ((eff_penalty * 200.0).round() as i32)
+                + recency_bonus;
+            matches.push((exact, score, key.len(), word.clone()));
+        }
+        matches.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (_, score, _, word) in matches {
+            if seen.insert(word.to_ascii_lowercase()) {
+                out.push((word, score));
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Promotes a phrase stitched deliberately across multiple segments in a single
+    /// composition (e.g. niche slang or mixed `v我50` / `打cs`) so it recalls on the very
+    /// next attempt while remaining fully suppressible via `Ctrl+Del`.
+    pub fn record_segmented_phrase(
+        &mut self,
+        pinyin: &str,
+        syllables: &str,
+        text: &str,
+        now_secs: u64,
+    ) -> bool {
+        let text = text.trim();
+        let char_len = text.chars().count();
+        if !(2..=MAX_PHRASE_CHARS).contains(&char_len)
+            || text.chars().any(|c| c.is_control() || c == '\t')
+        {
+            return false;
+        }
+        let compact_raw = pinyin.trim().to_ascii_lowercase();
+        let (compact_key, norm_syllables) = if !syllables.is_empty() {
+            normalize_pinyin(syllables).unwrap_or_else(|| (compact_raw.clone(), syllables.trim().to_owned()))
+        } else {
+            normalize_pinyin(&compact_raw).unwrap_or_else(|| (compact_raw.clone(), compact_raw.clone()))
+        };
+        if compact_key.len() < 2 || self.is_suppressed_compact(&compact_key, text) {
+            return false;
+        }
+
+        let uni = self
+            .unigrams
+            .entry((compact_key.clone(), text.to_owned()))
+            .or_insert(UnigramRecord {
+                count: 0.0,
+                last_ts: now_secs,
+                penalty: 0.0,
+            });
+        let factor = decay_factor(uni.last_ts, now_secs, self.half_life_secs);
+        uni.count = uni.count * factor + 1.0;
+        uni.penalty *= 0.35 * factor;
+        uni.last_ts = now_secs;
+
+        self.promote_learned_word_with_base(
+            &compact_key,
+            &norm_syllables,
+            text,
+            55_000,
+            now_secs,
+        );
+        self.last_commit = Some(LastCommit {
+            pinyin: compact_key,
+            syllables: norm_syllables,
+            text: text.to_owned(),
+            prev_word: None,
+            timestamp: now_secs,
+            retracted: false,
+        });
+        true
+    }
+
     /// Returns time-decayed habit boost for an English / mixed token.
     pub fn english_boost(&self, raw_lower: &str, text: &str, now_secs: u64) -> i32 {
         let key = raw_lower.trim().to_ascii_lowercase();
@@ -360,7 +482,7 @@ impl HabitStore {
     pub fn record_custom_phrase(&mut self, pinyin: &str, text: &str, now_secs: u64) -> bool {
         let text = text.trim();
         let char_count = text.chars().count();
-        if char_count < 2 || char_count > 6 || !contains_cjk(text) {
+        if !(2..=MAX_PHRASE_CHARS).contains(&char_count) || !contains_cjk(text) {
             return false;
         }
         let Some((compact, syllables)) = normalize_pinyin(pinyin) else {
@@ -679,17 +801,17 @@ impl HabitStore {
             text: text.to_owned(),
             timestamp: now_secs,
         });
-        if self.recent_commits.len() > 4 {
+        if self.recent_commits.len() > 6 {
             self.recent_commits.remove(0);
         }
 
-        // Combine suffix windows of 2..=4 recent commits into candidate phrases (2..=4 CJK chars).
+        // Combine suffix windows of 2..=6 recent commits into candidate phrases (2..=8 CJK chars).
         let len = self.recent_commits.len();
         for start in 0..len.saturating_sub(1) {
             let slice = &self.recent_commits[start..len];
             let combined_text: String = slice.iter().map(|c| c.text.as_str()).collect();
             let char_count = combined_text.chars().count();
-            if !(2..=4).contains(&char_count) {
+            if !(2..=MAX_PHRASE_CHARS).contains(&char_count) {
                 continue;
             }
             let combined_syllables = slice
@@ -972,7 +1094,7 @@ impl HabitStore {
                 .iter()
                 .map(|(k, lw)| (k.clone(), lw.freq))
                 .collect();
-            entries.sort_by(|a, b| b.1.cmp(&a.1));
+            entries.sort_by_key(|a| std::cmp::Reverse(a.1));
             for (k, _) in entries.into_iter().skip(MAX_LEARNED_WORDS) {
                 self.learned_words.remove(&k);
             }
@@ -1092,6 +1214,32 @@ mod tests {
         store.record_commit_at("github", "", "GitHub", None, 5_000);
         assert!(store.english_boost("github", "GitHub", 5_005) > 0);
         assert_eq!(store.english_boost("github", "gitlab", 5_005), 0);
+    }
+
+    #[test]
+    fn english_prefix_autocomplete_recalls_after_single_commit() {
+        let mut store = HabitStore::in_memory();
+        store.record_english_commit("antigravity", "Antigravity", 1_000);
+        let hits = store.lookup_english_prefix("antigr", 1_010, 5);
+        assert_eq!(hits.first().map(|(w, _)| w.as_str()), Some("Antigravity"));
+        assert!(store.lookup_english_prefix("a", 1_010, 5).is_empty());
+        store.demote_or_delete("antigravity", "Antigravity");
+        assert!(store.lookup_english_prefix("antigr", 1_010, 5).is_empty());
+    }
+
+    #[test]
+    fn segmented_slang_phrase_promoted_immediately_and_suppressible() {
+        let mut store = HabitStore::in_memory();
+        let promoted = store.record_segmented_phrase(
+            "zundujiadu",
+            "zun du jia du",
+            "尊嘟假嘟",
+            2_000,
+        );
+        assert!(promoted);
+        assert_eq!(store.lookup_learned_exact("zundujiadu").len(), 1);
+        store.demote_or_delete("zundujiadu", "尊嘟假嘟");
+        assert!(store.lookup_learned_exact("zundujiadu").is_empty());
     }
 
     #[test]

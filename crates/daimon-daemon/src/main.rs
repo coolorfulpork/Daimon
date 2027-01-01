@@ -22,7 +22,7 @@ use game_shield::{diagnose_foreground, GameShieldMonitor, HandshakeRegistry};
 use pipe_server::{run_pipe_server, DaemonMetrics};
 use security::default_pipe_name;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::System::Console::{
@@ -40,6 +40,7 @@ struct CliOptions {
     demo_ui: bool,
     demo_long_candidate: bool,
     demo_tray_menu: bool,
+    demo_float_bar: bool,
     offline_only: bool,
     no_game_shield: bool,
     data_dir: Option<PathBuf>,
@@ -56,6 +57,7 @@ fn parse_args() -> CliOptions {
         demo_ui: false,
         demo_long_candidate: false,
         demo_tray_menu: false,
+        demo_float_bar: false,
         offline_only: false,
         no_game_shield: false,
         data_dir: None,
@@ -72,6 +74,7 @@ fn parse_args() -> CliOptions {
             "--demo-ui" => opts.demo_ui = true,
             "--demo-long-candidate" => opts.demo_long_candidate = true,
             "--demo-tray-menu" => opts.demo_tray_menu = true,
+            "--demo-float-bar" => opts.demo_float_bar = true,
             "--offline-only" => opts.offline_only = true,
             "--no-game-shield" => opts.no_game_shield = true,
             "--pipe-name" => {
@@ -126,6 +129,10 @@ fn main() {
     let data_dir = resolve_data_dir(opts.data_dir.as_deref());
     if opts.demo_tray_menu {
         tray::run_demo_tray_menu(data_dir);
+        return;
+    }
+    if opts.demo_float_bar {
+        tray::run_demo_float_bar(data_dir);
         return;
     }
     let mut daemon_cfg = DaemonConfig::load_or_default(&data_dir);
@@ -323,6 +330,7 @@ fn main() {
             page_size: 7,
         };
         let handle = ui.handle();
+        handle.update_appearance(candidate_ui::CandidateAppearance::from_config(&daemon_cfg));
         handle.update(
             Some(demo_comp.clone()),
             CaretRect::default(),
@@ -414,27 +422,12 @@ fn main() {
         daemon_cfg.game_shield,
         custom_snapshot_loaded,
     ));
-    let mut shield_monitor = if !opts.headless {
-        match GameShieldMonitor::start(
-            Arc::clone(&handshake_registry),
-            Arc::clone(&game_profiles),
-            ui_handle.clone(),
-            metrics.game_shield_flag(),
-        ) {
-            Ok(monitor) => Some(monitor),
-            Err(e) => {
-                log_diag("shield.start_failed", None, Some(-1));
-                attach_parent_console_if_needed();
-                eprintln!("warning: game shield monitor disabled: {e}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
     let stop_flag = Arc::new(AtomicBool::new(false));
     let config_generation = Arc::new(AtomicU64::new(1));
+    let mode_override_gen = Arc::new(AtomicU64::new(0));
+    let mode_override_val = Arc::new(AtomicU8::new(u8::from(
+        daemon_cfg.default_mode == InputMode::English,
+    )));
     let mut tray_icon = if !opts.headless && !opts.demo_ui {
         match tray::TrayIcon::start(
             data_dir.clone(),
@@ -444,6 +437,8 @@ fn main() {
             Arc::clone(&metrics),
             ui_handle.clone(),
             Arc::clone(&config_generation),
+            Arc::clone(&mode_override_gen),
+            Arc::clone(&mode_override_val),
             Arc::clone(&stop_flag),
         ) {
             Ok(t) => Some(t),
@@ -451,6 +446,27 @@ fn main() {
                 log_diag("tray.start_failed", None, Some(-1));
                 attach_parent_console_if_needed();
                 eprintln!("warning: system tray disabled: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let tray_handle = tray_icon.as_ref().map(|t| t.handle());
+
+    let mut shield_monitor = if !opts.headless {
+        match GameShieldMonitor::start(
+            Arc::clone(&handshake_registry),
+            Arc::clone(&game_profiles),
+            ui_handle.clone(),
+            tray_handle.clone(),
+            metrics.game_shield_flag(),
+        ) {
+            Ok(monitor) => Some(monitor),
+            Err(e) => {
+                log_diag("shield.start_failed", None, Some(-1));
+                attach_parent_console_if_needed();
+                eprintln!("warning: game shield monitor disabled: {e}");
                 None
             }
         }
@@ -468,7 +484,10 @@ fn main() {
         Arc::clone(&aux_provider),
         metrics,
         ui_handle,
+        tray_handle,
         config_generation,
+        mode_override_gen,
+        mode_override_val,
         stop_flag,
     );
 

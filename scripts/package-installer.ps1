@@ -56,11 +56,14 @@ if (-not $Iscc) {
 $ReleaseDir = Join-Path $Root "release"
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 
-$IsccArgs = @("/DMyAppVersion=$Version")
-$ZhIsl = Join-Path (Split-Path -Parent $Iscc) "Languages\ChineseSimplified.isl"
-if (Test-Path -LiteralPath $ZhIsl) {
-    $IsccArgs += "/DZhIsl=$ZhIsl"
-}
+$Tsf64Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $DistDir "daimon_tsf_x64.dll")).Hash.ToLowerInvariant()
+$Tsf86Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $DistDir "daimon_tsf_x86.dll")).Hash.ToLowerInvariant()
+
+$IsccArgs = @(
+    "/DMyAppVersion=$Version",
+    "/DMyTsf64Sha256=$Tsf64Hash",
+    "/DMyTsf86Sha256=$Tsf86Hash"
+)
 $IssFile = Join-Path $Root "installer\DaimonIME.iss"
 $IsccArgs += $IssFile
 

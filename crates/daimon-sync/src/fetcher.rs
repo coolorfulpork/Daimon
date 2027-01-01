@@ -577,7 +577,7 @@ pub fn load_cached_enabled_sources(data_dir: &Path) -> Vec<String> {
 }
 
 /// Loads all user-imported dictionary files from `<data_dir>/custom_dicts/`
-/// (`.txt`, `.dict.yaml`, `.yaml`, `.csv`), skipping files larger than 32 MiB.
+/// (`.txt`, `.dict.yaml`, `.yaml`, `.csv`, `.scel`), skipping files larger than 32 MiB.
 pub fn load_custom_dicts(data_dir: &Path) -> Vec<String> {
     let dir = data_dir.join(CUSTOM_DICTS_DIR_NAME);
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -599,6 +599,7 @@ pub fn load_custom_dicts(data_dir: &Path) -> Vec<String> {
                 || lower.ends_with(".dict.yaml")
                 || lower.ends_with(".yaml")
                 || lower.ends_with(".csv")
+                || lower.ends_with(".scel")
         })
         .collect();
     paths.sort();
@@ -611,8 +612,30 @@ pub fn load_custom_dicts(data_dir: &Path) -> Vec<String> {
         if meta.len() == 0 || meta.len() > MAX_CUSTOM_DICT_BYTES {
             continue;
         }
+        let lower = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         if let Ok(raw) = fs::read(&p) {
-            texts.push(String::from_utf8_lossy(&raw).into_owned());
+            if lower.ends_with(".scel") || crate::scel::is_scel_magic(&raw) {
+                if let Ok(recs) = crate::scel::parse_scel_bytes(&raw) {
+                    let mut buf = String::with_capacity(recs.len() * 24);
+                    for r in recs {
+                        buf.push_str(&r.word);
+                        buf.push('\t');
+                        buf.push_str(&r.pinyin);
+                        buf.push('\t');
+                        buf.push_str(&r.freq.to_string());
+                        buf.push('\n');
+                    }
+                    if !buf.is_empty() {
+                        texts.push(buf);
+                    }
+                }
+            } else {
+                texts.push(String::from_utf8_lossy(&raw).into_owned());
+            }
         }
     }
     texts

@@ -819,3 +819,131 @@ fn tab_fetches_caches_and_commits_translation_on_second_tab() {
     // Zero additional HTTP requests were made on cache hit.
     assert_eq!(hit_count.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn tsf_protocol_shift_toggle_works_idle_composing_and_with_shift_a() {
+    use daimon_ipc::protocol::{modifiers, KeyAction};
+
+    let tsf_send = |client: &PipeClient, ev: KeyEvent| -> (bool, Option<IpcResponse>) {
+        match client.send(&IpcRequest::TestKey(ev)) {
+            IpcResponse::Action(KeyAction::Consumed { .. }) => {
+                (true, Some(client.send(&IpcRequest::Key(ev))))
+            }
+            IpcResponse::Action(KeyAction::PassThrough) => (false, None),
+            other => panic!("unexpected TestKey response: {other:?}"),
+        }
+    };
+
+    let (pipe_name, _guard) = spawn_test_daemon();
+    let client = PipeClient::connect_with_retry(&pipe_name, Duration::from_secs(3));
+    let _ = client.send(&IpcRequest::Hello(ClientHello::new(
+        std::process::id(),
+        false,
+        false,
+    )));
+
+    // 1. Initial mode is Chinese (`TestKey('n')` -> Consumed).
+    let ev_n = KeyEvent {
+        virtual_key: b'N' as u16,
+        scan_code: 0x31,
+        modifiers: 0,
+        is_key_up: false,
+    };
+    assert!(matches!(
+        client.send(&IpcRequest::TestKey(ev_n)),
+        IpcResponse::Action(KeyAction::Consumed { .. })
+    ));
+
+    // 2. Single Shift tap (strict TSF: PassThrough on down & up) toggles to English.
+    let shift_down = KeyEvent {
+        virtual_key: 0x10,
+        scan_code: 0x2A,
+        modifiers: modifiers::SHIFT,
+        is_key_up: false,
+    };
+    let shift_up = KeyEvent {
+        virtual_key: 0x10,
+        scan_code: 0x2A,
+        modifiers: 0,
+        is_key_up: true,
+    };
+    let (c_down, _) = tsf_send(&client, shift_down);
+    let (c_up, _) = tsf_send(&client, shift_up);
+    assert!(!c_down);
+    assert!(!c_up);
+
+    let ev_a = KeyEvent {
+        virtual_key: b'A' as u16,
+        scan_code: 0x1E,
+        modifiers: 0,
+        is_key_up: false,
+    };
+    assert!(matches!(
+        client.send(&IpcRequest::TestKey(ev_a)),
+        IpcResponse::Action(KeyAction::PassThrough)
+    ));
+
+    // 3. Shift+A in English stays in English.
+    let _ = tsf_send(&client, shift_down);
+    let _ = tsf_send(
+        &client,
+        KeyEvent {
+            virtual_key: b'A' as u16,
+            scan_code: 0x1E,
+            modifiers: modifiers::SHIFT,
+            is_key_up: false,
+        },
+    );
+    let _ = tsf_send(&client, shift_up);
+    let ev_b = KeyEvent {
+        virtual_key: b'B' as u16,
+        scan_code: 0x30,
+        modifiers: 0,
+        is_key_up: false,
+    };
+    assert!(matches!(
+        client.send(&IpcRequest::TestKey(ev_b)),
+        IpcResponse::Action(KeyAction::PassThrough)
+    ));
+
+    // 4. Second clean Shift tap switches back to Chinese.
+    let _ = tsf_send(&client, shift_down);
+    let _ = tsf_send(&client, shift_up);
+    assert!(matches!(
+        client.send(&IpcRequest::TestKey(ev_n)),
+        IpcResponse::Action(KeyAction::Consumed { .. })
+    ));
+
+    // 5. Typing "nihao" via strict TSF semantics then Shift tap commits "nihao" and enters English.
+    for (vk, sc) in [
+        (b'N' as u16, 0x31),
+        (b'I' as u16, 0x17),
+        (b'H' as u16, 0x23),
+        (b'A' as u16, 0x1E),
+        (b'O' as u16, 0x18),
+    ] {
+        let (consumed, _) = tsf_send(
+            &client,
+            KeyEvent {
+                virtual_key: vk,
+                scan_code: sc,
+                modifiers: 0,
+                is_key_up: false,
+            },
+        );
+        assert!(consumed);
+    }
+    let (cd, _) = tsf_send(&client, shift_down);
+    assert!(!cd);
+    let (cu, resp) = tsf_send(&client, shift_up);
+    assert!(cu);
+    assert_eq!(
+        resp,
+        Some(IpcResponse::StateUpdate {
+            consume: true,
+            commit_text: Some("nihao".to_owned()),
+            composition: None,
+            mode: InputMode::English,
+        })
+    );
+}

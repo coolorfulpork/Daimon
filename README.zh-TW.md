@@ -11,13 +11,13 @@
 [![Release](https://img.shields.io/github/v/release/coolorfulpork/Daimon?label=Release&color=c92a3e&style=flat-square)](https://github.com/coolorfulpork/Daimon/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/coolorfulpork/Daimon/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/coolorfulpork/Daimon/actions)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20(x64%20%2B%20x86)-0078D4?style=flat-square)](#下載與安裝-v121)
-[![RAM](https://img.shields.io/badge/常駐記憶體-~10.5%20MB-2ea44f?style=flat-square)](#架構與零膨脹程序清單)
+[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20(x64%20%2B%20x86)-0078D4?style=flat-square)](#下載與安裝-v130)
+[![RAM](https://img.shields.io/badge/常駐記憶體-~9.9%20MB-2ea44f?style=flat-square)](#架構與零膨脹程序清單)
 [![CPU](https://img.shields.io/badge/閒置%20CPU-0%25-2ea44f?style=flat-square)](#架構與零膨脹程序清單)
 
 <p>
   <a href="#動效與功能展示">動效展示</a> ·
-  <a href="#下載與安裝-v121">下載安裝</a> ·
+  <a href="#下載與安裝-v130">下載安裝</a> ·
   <a href="#核心特色">核心特色</a> ·
   <a href="#常用快捷鍵">快捷鍵</a> ·
   <a href="#架構與零膨脹程序清單">架構清單</a> ·
@@ -30,7 +30,7 @@
 
 ---
 
-> **Daimon IME** 基於純 Rust（`windows-rs` 0.58）與原生 Windows 技術（TSF / Direct2D / DirectWrite / D3D11 / DirectComposition / DWM）從零打造。靜態連結 CRT（`+crt-static`），**零 WebView2、零 Electron、零 VC++ 執行階段相依**，背景常駐僅約 **`10.5 MB` 記憶體**、閒置 **`0%` CPU**。
+> **Daimon IME** 基於純 Rust（`windows-rs` 0.58）與原生 Windows 技術（TSF / Direct2D / DirectWrite / D3D11 / DirectComposition / DWM）從零打造。靜態連結 CRT（`+crt-static`），**零 WebView2、零 Electron、零 VC++ 執行階段相依**，背景常駐僅約 **`9.9 MB` 記憶體**、閒置 **`0%` CPU**。
 
 ## 動效與功能展示
 
@@ -71,13 +71,13 @@
 
 ---
 
-## 下載與安裝（v1.2.1）
+## 下載與安裝（v1.3.0）
 
 前往 [GitHub Releases](https://github.com/coolorfulpork/Daimon/releases/latest) 取得最新版本：
 
 | 下載檔案 | 說明 |
 | :--- | :--- |
-| **`DaimonIME-Setup-v1.2.1-x64.exe`** | **推薦的一鍵安裝程式**：雙擊即可安裝或覆蓋升級，自動註冊 x64 + x86 雙架構 TSF DLL、設定開機自啟並開啟控制中心 |
+| **`DaimonIME-Setup-v1.3.0-x64.exe`** | **推薦的一鍵安裝程式**：雙擊即可安裝或零重啟熱升級（不跳出強關應用程式視窗），自動註冊 x64 + x86 雙架構 TSF DLL、設定 `HKCU` 開機自啟並開啟控制中心 |
 | `daimon-ime-windows-x64.zip` | 可攜式封存檔：解壓後於系統管理員 PowerShell 執行 `scripts/install.ps1` |
 | `SHA256SUMS.txt` | 各發行產物的 SHA-256 校驗值 |
 
@@ -94,7 +94,9 @@
 - **極致輕量與網路隔離**：純原生 Win32 / Direct2D 實作，靜態 CRT 零外部執行庫；所有網路請求與 `winhttp.dll` / `crypt32.dll` 嚴格隔離於一次性程序 `daimon-sync.exe`，其餘常駐與介面執行檔皆保持 **0 網路 DLL**。
 - **7 種輸入方案 + 中英混輸**：支援全拼、小鶴雙拼、自然碼、微軟雙拼、五筆 86、日語羅馬音、韓語二套，內建輕量拼寫糾錯與中英混輸。
 - **快捷標點面板 & 10 種特殊字體**：鍵入 `/` 呼出符號面板（`/bd`、`/fh`、`/jt`、`/sx`、`/xh`、`/xl`、`/dw`、`/bq`）；`/f<文字>` 即時轉換 10 種 Unicode 特殊字體；`Ctrl + .` 切換中英文標點。
-- **液態玻璃控制中心 & 蝕月遙測儀**：三套主題、中英雙語介面、DWM 毛玻璃模糊、3D 滑鼠傾斜感應、折射透鏡滑桿與高幀率 270° 記憶體儀表盤。
+- **液態玻璃控制中心 & 3D 渾天星軌儀**：三套主題與跟隨系統深淺色切換、中英雙語介面、DWM 毛玻璃模糊、3D 滑鼠傾斜感應與控制台專屬 **3D 投影渾天星軌儀**（前/後半球遮擋穿插、48 刻反向游標錶圈、動態星座連線、點擊共振脈衝，關閉後零背景佔用、零折射）。
+- **極簡懸浮微標 & 零卡頓輸入**：`34×34 DIP` 非啟動懸浮微標（與系統匣圖示互斥，修復單擊 `Shift` 切換與焦點同步，含 `550ms` 長按防誤觸）；背景非同步寫入習慣庫與 `D2D1_PRESENT_OPTIONS_IMMEDIATELY` 消除微卡頓。
+- **效率工具 & 搜狗 `.scel` 匯入**：英文單次上字前綴記憶、2–8 字新詞即時提權、`=` 四則計算機、`rq`/`sj` 日期時間、可選中英自動空格與純 Rust `.scel` 細胞詞庫匯入。
 - **超長候選列自適應擴容**：依螢幕工作區動態擴寬（最高 `84%`，上限 `1480 DIP`），支援超長拼音自動折行與橫向候選多列換行。
 - **Windows 11 壓克力右鍵選單**：無邊框毛玻璃選單，快速切換皮膚、排布、輸入方案、標點、字體、離線模式與詞庫同步。
 - **本地輸入習慣學習**：指數半衰期詞頻衰減、二元搭配加權、自動造詞、`Ctrl + Del` 誤詞抑制與退格降權，資料全數留存本機。
@@ -115,6 +117,8 @@
 | `/` + 縮寫 | 開啟快捷標點符號面板 |
 | `/f` + 文字 | 轉換為 10 種特殊 Unicode 字體 |
 | `Tab` / `Shift + Tab` | 觸發 AI 翻譯 / 續寫展槽（再按一次直接上字） |
+| `=` + 算式 | 即時四則計算並上字 |
+| `rq` / `sj` | 首屏快捷輸入日期 / 時間 |
 | `Ctrl + Del` | 抑制/刪除目前選取的誤記候選詞 |
 
 ---
@@ -124,7 +128,7 @@
 | 產物 | 架構 | 職責 | 穩態佔用 |
 | :--- | :---: | :--- | :--- |
 | `daimon_tsf_x64.dll` / `daimon_tsf_x86.dll` | `x64` / `x86` | 無狀態 TSF COM 外殼（UILess、fail-open IPC、4 個標準匯出、0 網路 DLL） | 二進位 `< 330 KB` |
-| `daimon-daemon.exe` | `x64` | 唯一常駐引擎、Direct2D UI、壓克力匣選單、遊戲護盾與 IPC 伺服器 | 約 `10.5 MB` RAM，閒置 `0%` CPU |
+| `daimon-daemon.exe` | `x64` | 唯一常駐引擎、Direct2D UI、壓克力匣選單、遊戲護盾與 IPC 伺服器 | 約 `9.9 MB` RAM，閒置 `0%` CPU |
 | `daimon-sync.exe` | `x64` | 網路隔離執行器：詞庫同步、多渠道更新檢查與 AI 橋接（`--aux-stdin`） | `0 MB`（執行後退出） |
 | `daimon-settings.exe` | `x64` | 原生 Win32 液態玻璃控制中心與蝕月遙測儀表盤（0 網路 DLL） | `0 MB`（關閉即退出） |
 
@@ -164,6 +168,8 @@ powershell -ExecutionPolicy Bypass -File scripts/package-installer.ps1
 ## 更新日誌
 
 完整版本演進請見 [CHANGELOG.md](CHANGELOG.md)。
+
+**最新 `v1.3.0`（2027-01-01）**：3D 投影渾天星軌儀、零重啟熱升級安裝包、`34×34` 懸浮微標與 `Shift` 修復、英文單次前綴記憶、非同步習慣落盤、`=` 計算機、`rq`/`sj` 日期時間、搜狗 `.scel` 匯入與跟隨系統深淺色。
 
 ---
 

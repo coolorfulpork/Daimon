@@ -405,12 +405,15 @@ impl GameShieldMonitor {
         handshakes: Arc<HandshakeRegistry>,
         game_profiles: Arc<GameProfileRegistry>,
         ui: Option<CandidateUiHandle>,
+        tray_handle: Option<crate::tray::TrayHandle>,
         enabled: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel::<Result<isize, String>>(1);
         let thread = thread::Builder::new()
             .name("daimon-game-shield".to_owned())
-            .spawn(move || run_monitor_thread(handshakes, game_profiles, ui, enabled, tx))
+            .spawn(move || {
+                run_monitor_thread(handshakes, game_profiles, ui, tray_handle, enabled, tx)
+            })
             .map_err(|e| format!("failed to spawn game shield thread: {e}"))?;
 
         let hwnd_raw = rx
@@ -472,6 +475,7 @@ struct MonitorState {
     handshakes: Arc<HandshakeRegistry>,
     game_profiles: Arc<GameProfileRegistry>,
     ui: Option<CandidateUiHandle>,
+    tray_handle: Option<crate::tray::TrayHandle>,
     enabled: Arc<std::sync::atomic::AtomicBool>,
     evaluator: GameShieldEvaluator,
     pending_fg_hwnd: HWND,
@@ -518,6 +522,9 @@ impl MonitorState {
                 if let Some(ref ui) = self.ui {
                     ui.hide();
                 }
+                if let Some(ref tray) = self.tray_handle {
+                    tray.set_game_suppressed(true);
+                }
                 let switched = switch_to_system_ime(fg_hwnd);
                 log_diag(
                     "shield.fallback",
@@ -532,6 +539,9 @@ impl MonitorState {
             ShieldDecision::RestoreDaimon => {
                 self.pending_pid = 0;
                 self.pending_fg_hwnd = HWND::default();
+                if let Some(ref tray) = self.tray_handle {
+                    tray.set_game_suppressed(false);
+                }
                 let restored = restore_daimon_profile();
                 log_diag("shield.restore", None, Some(i32::from(restored)));
             }
@@ -640,6 +650,7 @@ fn run_monitor_thread(
     handshakes: Arc<HandshakeRegistry>,
     game_profiles: Arc<GameProfileRegistry>,
     ui: Option<CandidateUiHandle>,
+    tray_handle: Option<crate::tray::TrayHandle>,
     enabled: Arc<std::sync::atomic::AtomicBool>,
     ready_tx: mpsc::SyncSender<Result<isize, String>>,
 ) {
@@ -675,6 +686,7 @@ fn run_monitor_thread(
         handshakes,
         game_profiles,
         ui,
+        tray_handle,
         enabled,
         evaluator: GameShieldEvaluator::new(),
         pending_fg_hwnd: HWND::default(),

@@ -19,16 +19,17 @@ use crate::panel_gfx::{apply_window_shape, PanelGfx};
 use crate::panel_icons::{draw_icon, IconId};
 use crate::panel_math::{
     approach, ease_rise, ease_spring, pixel_bounds, rubber_band, saturate, step_spring,
-    PanelProjection, RectF, RoundedBounds, SliderTransition, Spring1D, WindowShape,
-    DEFAULT_BLUR_RADIUS, DESIGN_HEIGHT, DESIGN_WIDTH, SECTION_COUNT,
+    AmbientMoteField, AstrolabeRig, LiquidTabSpring, PanelProjection, PreviewShowcase, RectF,
+    RoundedBounds, SectionParallax, SliderTransition, Spring1D, WindowShape, DEFAULT_BLUR_RADIUS,
+    DESIGN_HEIGHT, DESIGN_WIDTH, SECTION_COUNT,
 };
 use crate::panel_theme::{fade, with_alpha, PanelTheme, UiSkin};
 use crate::panel_widgets::{
-    draw_candidate_preview, draw_crystal_border, draw_glass_button, draw_glass_sheen,
-    draw_glass_slider, draw_kbd, draw_liquid_glass_button, draw_memory_telemetry_panel,
-    draw_pill_button, draw_ripple, draw_spring_switch, draw_text, draw_text_centered,
-    draw_text_spaced, fill_round_rect, fill_round_rect_vgrad, kbd_size, stroke_round_rect,
-    top_inner_highlight, D2dField,
+    draw_ambient_motes, draw_candidate_preview, draw_crystal_border, draw_glass_button,
+    draw_glass_sheen, draw_glass_slider, draw_kbd, draw_liquid_glass_button,
+    draw_memory_telemetry_panel, draw_pill_button, draw_ripple, draw_spring_switch, draw_text,
+    draw_text_centered, fill_round_rect, fill_round_rect_vgrad, kbd_size,
+    stroke_round_rect, top_inner_highlight, D2dField,
 };
 use crate::settings_store::{atomic_write, zeroize_string, SettingsConfig};
 use crate::upgrade_modal::{open_https_release_url, UpdateNotice, UpgradeModalState};
@@ -223,7 +224,6 @@ struct PanelPrefs {
     tilt_enabled: bool,
     tilt_strength: f32,
     top_highlight: bool,
-    color_refract: bool,
     film_grain: bool,
     panel_radius: f32,
     ui_scale: f32,
@@ -244,7 +244,6 @@ impl Default for PanelPrefs {
             tilt_enabled: true,
             tilt_strength: 45.0,
             top_highlight: true,
-            color_refract: true,
             film_grain: false,
             panel_radius: 22.0,
             ui_scale: 100.0,
@@ -277,7 +276,7 @@ impl PanelPrefs {
                 "tilt_enabled" => p.tilt_enabled = pb(v),
                 "tilt_strength" => if let Ok(f) = v.parse::<f32>() { p.tilt_strength = f.clamp(0.0, 100.0); },
                 "top_highlight" => p.top_highlight = pb(v),
-                "color_refract" => p.color_refract = pb(v),
+                "color_refract" => {}
                 "film_grain" => p.film_grain = pb(v),
                 "panel_radius" => if let Ok(f) = v.parse::<f32>() { p.panel_radius = f.clamp(0.0, 34.0); },
                 "ui_scale" => if let Ok(f) = v.parse::<f32>() { p.ui_scale = f.clamp(80.0, 130.0); },
@@ -297,7 +296,7 @@ impl PanelPrefs {
     fn save(&self, data_dir: &Path) {
         let content = format!(
             "blur_enabled={}\nblur_radius={:.1}\ntilt_enabled={}\ntilt_strength={:.1}\n\
-             top_highlight={}\ncolor_refract={}\nfilm_grain={}\npanel_radius={:.1}\n\
+             top_highlight={}\nfilm_grain={}\npanel_radius={:.1}\n\
              ui_scale={:.1}\ntransitions_on={}\nspring_on={}\nreduce_motion={}\n\
              transition_ms={:.0}\nremember_pos={}\ndev_mode={}\nui_lang={}\n",
             self.blur_enabled,
@@ -305,7 +304,6 @@ impl PanelPrefs {
             self.tilt_enabled,
             self.tilt_strength,
             self.top_highlight,
-            self.color_refract,
             self.film_grain,
             self.panel_radius,
             self.ui_scale,
@@ -411,12 +409,14 @@ enum ToggleKey {
     OfflineOnly,
     DefaultChinese,
     MixedEnglish,
+    AutoCnEnSpace,
     FuzzyPinyin,
     TypoCorrection,
     ChinesePunctuation,
+    FollowSystemTheme,
+    ShowFloatingBar,
     BlurEnabled,
     TopHighlight,
-    ColorRefract,
     FilmGrain,
     TiltEnabled,
     TransitionsOn,
@@ -443,16 +443,18 @@ enum SliderKey {
 }
 
 impl ToggleKey {
-    const ALL: [ToggleKey; 18] = [
+    const ALL: [ToggleKey; 20] = [
         ToggleKey::OfflineOnly,
         ToggleKey::DefaultChinese,
         ToggleKey::MixedEnglish,
+        ToggleKey::AutoCnEnSpace,
         ToggleKey::FuzzyPinyin,
         ToggleKey::TypoCorrection,
         ToggleKey::ChinesePunctuation,
+        ToggleKey::FollowSystemTheme,
+        ToggleKey::ShowFloatingBar,
         ToggleKey::BlurEnabled,
         ToggleKey::TopHighlight,
-        ToggleKey::ColorRefract,
         ToggleKey::FilmGrain,
         ToggleKey::TiltEnabled,
         ToggleKey::TransitionsOn,
@@ -517,6 +519,7 @@ enum HitAction {
     ClearApiKey,
     OpenUpgradeModal,
     CheckUpdate,
+    AstrolabePulse,
     LiquidBtn(u64, Box<HitAction>),
     ScrollThumb(f32, f32, f32), // (track_top, travel, limit)
 }
@@ -587,10 +590,13 @@ struct PanelApp {
     section_t: f64,
     displayed_scale: f32,
 
-    tab_pill_x: f32,
-    tab_pill_w: f32,
-    tab_pill_ready: bool,
-    tab_sweep_t: f64,
+    tab_spring: LiquidTabSpring,
+    motes: AmbientMoteField,
+    astrolabe: AstrolabeRig,
+    preview_showcase: PreviewShowcase,
+    section_parallax: SectionParallax,
+    prev_mouse: (f32, f32),
+    mouse_vel: (f32, f32),
 
     dev_confirm_open: bool,
     dev_confirm_anim: f32,
@@ -602,7 +608,7 @@ struct PanelApp {
     scroll: [f32; SECTION_COUNT],
     scroll_target: [f32; SECTION_COUNT],
 
-    toggle_anims: [ToggleAnim; 18],
+    toggle_anims: [ToggleAnim; 20],
     slider_anims: [SliderAnim; 10],
     btn_anims: HashMap<u64, ButtonAnim>,
     pressed_btn: Option<(u64, (f32, f32), HitAction, RectF)>,
@@ -677,12 +683,14 @@ impl PanelApp {
             ToggleKey::OfflineOnly => self.config.offline_only,
             ToggleKey::DefaultChinese => self.config.default_mode == InputMode::Chinese,
             ToggleKey::MixedEnglish => self.config.mixed_english,
+            ToggleKey::AutoCnEnSpace => self.config.auto_cn_en_space,
             ToggleKey::FuzzyPinyin => self.config.fuzzy_pinyin,
             ToggleKey::TypoCorrection => self.config.enable_typo_correction,
             ToggleKey::ChinesePunctuation => self.config.chinese_punctuation,
+            ToggleKey::FollowSystemTheme => self.config.follow_system_theme,
+            ToggleKey::ShowFloatingBar => self.config.show_floating_bar,
             ToggleKey::BlurEnabled => self.prefs.blur_enabled,
             ToggleKey::TopHighlight => self.prefs.top_highlight,
-            ToggleKey::ColorRefract => self.prefs.color_refract,
             ToggleKey::FilmGrain => self.prefs.film_grain,
             ToggleKey::TiltEnabled => self.prefs.tilt_enabled,
             ToggleKey::TransitionsOn => self.prefs.transitions_on,
@@ -705,12 +713,27 @@ impl PanelApp {
                 save_cfg = true;
             }
             ToggleKey::MixedEnglish => { self.config.mixed_english = val; save_cfg = true; }
+            ToggleKey::AutoCnEnSpace => { self.config.auto_cn_en_space = val; save_cfg = true; }
             ToggleKey::FuzzyPinyin => { self.config.fuzzy_pinyin = val; save_cfg = true; }
             ToggleKey::TypoCorrection => { self.config.enable_typo_correction = val; save_cfg = true; }
             ToggleKey::ChinesePunctuation => { self.config.chinese_punctuation = val; save_cfg = true; }
+            ToggleKey::FollowSystemTheme => {
+                self.config.follow_system_theme = val;
+                let target_id = resolve_effective_theme(&self.config.theme, val);
+                let target_skin = UiSkin::from_id(&target_id);
+                if target_skin != self.skin {
+                    self.skin = target_skin;
+                    self.theme = PanelTheme::for_skin(target_skin);
+                    self.mark_bmp = None;
+                }
+                save_cfg = true;
+            }
+            ToggleKey::ShowFloatingBar => {
+                self.config.show_floating_bar = val;
+                save_cfg = true;
+            }
             ToggleKey::BlurEnabled => { self.prefs.blur_enabled = val; save_prefs = true; }
             ToggleKey::TopHighlight => { self.prefs.top_highlight = val; save_prefs = true; }
-            ToggleKey::ColorRefract => { self.prefs.color_refract = val; save_prefs = true; }
             ToggleKey::FilmGrain => { self.prefs.film_grain = val; save_prefs = true; }
             ToggleKey::TiltEnabled => { self.prefs.tilt_enabled = val; save_prefs = true; }
             ToggleKey::TransitionsOn => { self.prefs.transitions_on = val; save_prefs = true; }
@@ -724,7 +747,6 @@ impl PanelApp {
                 if !val && self.section == 3 {
                     self.section = 0;
                     self.section_t = self.now_secs();
-                    self.tab_sweep_t = self.section_t;
                 }
                 save_prefs = true;
             }
@@ -845,6 +867,10 @@ impl PanelApp {
     }
 
     fn request_skin_switch(&mut self, target: UiSkin, origin: (f32, f32)) {
+        if self.config.follow_system_theme {
+            self.config.follow_system_theme = false;
+            self.config_dirty = true;
+        }
         if target == self.skin || self.gfx.reveal.is_active() || self.theme_switch_req {
             return;
         }
@@ -898,11 +924,15 @@ impl PanelApp {
         if idx >= SECTION_COUNT || idx == self.section {
             return;
         }
+        let dir = if idx > self.section { 1.0 } else { -1.0 };
+        self.section_parallax.trigger(dir);
+        if idx == 0 {
+            self.astrolabe.trigger_ignition();
+        }
         self.section = idx;
         self.row_hover = [0.0; 16];
         let now = self.now_secs();
         self.section_t = now;
-        self.tab_sweep_t = now;
         if idx != 5 {
             self.active_field = None;
         } else {
@@ -1400,7 +1430,7 @@ impl PanelApp {
                 if self.prefs.ui_lang != lang {
                     self.prefs.ui_lang = lang;
                     self.prefs_dirty = true;
-                    self.tab_pill_ready = false;
+                    self.tab_spring.ready = false;
                     self.spawn_ripple(pt, rect);
                 }
             }
@@ -1475,6 +1505,10 @@ impl PanelApp {
                 self.upgrade_modal.open_with(notice);
             }
             HitAction::CheckUpdate => self.trigger_update_check(),
+            HitAction::AstrolabePulse => {
+                self.astrolabe.trigger_pulse();
+                self.spawn_ripple(pt, rect);
+            }
             HitAction::LiquidBtn(_, inner) => {
                 self.execute_action(*inner, rect, pt);
             }
@@ -1699,18 +1733,17 @@ impl PanelApp {
             0.0
         };
 
-        // Fallback HLSL backdrop when native WindowBlur is unavailable or colored refraction requested
+        // Fallback HLSL backdrop only when native WindowBlur is unavailable (avoids redundant per-frame GPU blur)
         let has_host_blur = self.window_blur.is_some();
-        let fallback_blur_bmp = if blur_mix > 0.0 && (!has_host_blur || self.prefs.color_refract) {
-            let sat = if self.prefs.color_refract { 1.25 } else { 1.0 };
+        let fallback_blur_bmp = if blur_mix > 0.0 && !has_host_blur {
             self.gfx.backdrop.render(
                 &self.gfx.device,
                 &self.gfx.d3d_ctx,
                 &self.gfx.d2d_ctx,
                 w_px,
                 h_px,
-                if has_host_blur { 0.0 } else { blur_radius },
-                sat,
+                blur_radius,
+                1.0,
             )
         } else {
             None
@@ -1837,9 +1870,19 @@ impl PanelApp {
         }
         self.shape = shape.clone();
 
-        // Update hover light tracking
+        // Update hover light tracking and damped cursor velocity
         let p_rect = RectF::from_min_max(p_min, p_max);
         let over_ui = self.mouse_valid && p_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+        if dt > 0.0005 && self.mouse_valid && self.prev_mouse.0 > -500.0 {
+            let rvx = (self.mouse_pos.0 - self.prev_mouse.0) / dt.max(0.004);
+            let rvy = (self.mouse_pos.1 - self.prev_mouse.1) / dt.max(0.004);
+            self.mouse_vel.0 = approach(self.mouse_vel.0, rvx.clamp(-2400.0, 2400.0), 18.0, dt);
+            self.mouse_vel.1 = approach(self.mouse_vel.1, rvy.clamp(-2400.0, 2400.0), 18.0, dt);
+        } else {
+            self.mouse_vel.0 = approach(self.mouse_vel.0, 0.0, 12.0, dt);
+            self.mouse_vel.1 = approach(self.mouse_vel.1, 0.0, 12.0, dt);
+        }
+        self.prev_mouse = self.mouse_pos;
         if over_ui {
             if !animate || self.light_alpha < 0.01 {
                 self.light_pos = self.mouse_pos;
@@ -2201,38 +2244,28 @@ impl PanelApp {
             local_lp,
         );
 
-        // Glossy crystal glass sheen + diagonal tab switch light sweep
+        // Glossy crystal glass sheen
         draw_glass_sheen(&self.gfx.d2d_factory, &self.gfx.d2d_ctx, p_rect, radius, self.theme.night, ga);
-        let sweep_age = now - self.tab_sweep_t;
-        if self.animations_enabled() && (0.0..0.44).contains(&sweep_age) {
-            let p = (sweep_age / 0.44) as f32;
-            let e = ease_rise(p);
-            let band_w = p_rect.w * 0.24;
-            let bx = p_rect.x - band_w + (p_rect.w + band_w * 2.0) * e;
-            let alpha = (1.0 - p) * (if self.theme.night { 0.09 } else { 0.22 }) * ga;
-            let band_r = RectF::new(bx, p_rect.y, band_w, p_rect.h);
-            unsafe {
-                self.gfx.d2d_ctx.PushAxisAlignedClip(
-                    &p_rect.to_d2d(),
-                    windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                );
-                let rt: &ID2D1RenderTarget = &self.gfx.d2d_ctx;
-                let stops = [
-                    windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
-                    windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP { position: 0.5, color: D2D1_COLOR_F { r: 1.0, g: 0.98, b: 1.0, a: alpha } },
-                    windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
-                ];
-                if let Ok(col) = rt.CreateGradientStopCollection(&stops, windows::Win32::Graphics::Direct2D::D2D1_GAMMA_2_2, windows::Win32::Graphics::Direct2D::D2D1_EXTEND_MODE_CLAMP) {
-                    let props = windows::Win32::Graphics::Direct2D::D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: band_r.x, y: p_rect.y },
-                        endPoint: D2D_POINT_2F { x: band_r.x + band_w, y: p_rect.y + p_rect.h * 0.25 },
-                    };
-                    if let Ok(br) = self.gfx.d2d_ctx.CreateLinearGradientBrush(&props, None, &col) {
-                        self.gfx.d2d_ctx.FillRectangle(&band_r.to_d2d(), &br);
-                    }
-                }
-                self.gfx.d2d_ctx.PopAxisAlignedClip();
-            }
+
+        // Subtle ambient dual-tone radial bloom behind header & hero cards
+        {
+            let ctx = &self.gfx.d2d_ctx;
+            let bloom_a = if self.theme.night { 0.12 * ga } else { 0.08 * ga };
+            let bloom_b = if self.theme.night { 0.09 * ga } else { 0.06 * ga };
+            crate::panel_widgets::soft_blob(
+                ctx,
+                (p_rect.x + p_rect.w * 0.22, p_rect.y + head_h + 72.0 * s),
+                p_rect.w * 0.34,
+                fade(self.theme.accent_a, bloom_a),
+                10,
+            );
+            crate::panel_widgets::soft_blob(
+                ctx,
+                (p_rect.x + p_rect.w * 0.78, p_rect.y + head_h + 110.0 * s),
+                p_rect.w * 0.30,
+                fade(self.theme.gold, bloom_b),
+                10,
+            );
         }
 
         // Crisp dual-bevel crystal-cut outer border + optional top specular highlight arc
@@ -2242,7 +2275,7 @@ impl PanelApp {
             p_rect,
             radius,
             &self.theme,
-            self.prefs.color_refract,
+            self.prefs.top_highlight,
             mapped_mouse,
             ga,
         );
@@ -2443,14 +2476,8 @@ impl PanelApp {
         let target_x = bar.x + pad + active_idx as f32 * slot_w;
         let target_w = slot_w;
 
-        if !self.tab_pill_ready || !self.animations_enabled() {
-            self.tab_pill_x = target_x;
-            self.tab_pill_w = target_w;
-            self.tab_pill_ready = true;
-        } else {
-            self.tab_pill_x = approach(self.tab_pill_x, target_x, 18.0, dt);
-            self.tab_pill_w = approach(self.tab_pill_w, target_w, 18.0, dt);
-        }
+        let (pill_x, pill_w, trail_x, trail_alpha, _tab_moving) =
+            self.tab_spring.step(target_x, target_w, dt, self.animations_enabled());
 
         let ctx = &self.gfx.d2d_ctx;
 
@@ -2464,8 +2491,27 @@ impl PanelApp {
         );
         stroke_round_rect(ctx, bar, rad, fade(self.theme.glass_line, ga * 0.55), 1.0);
 
-        // Sliding liquid-glass active capsule indicator
-        let pill_r = RectF::new(self.tab_pill_x, bar.y + pad, self.tab_pill_w, bar.h - pad * 2.0);
+        // 2-layer soft feathered specular comet trail behind fast-moving liquid tab droplet
+        if trail_alpha > 0.02 {
+            let mid_x = (trail_x + pill_x) * 0.5;
+            let trail_outer = RectF::new(trail_x, bar.y + pad, target_w, bar.h - pad * 2.0);
+            let trail_inner = RectF::new(mid_x, bar.y + pad + 0.5 * s, target_w, (bar.h - pad * 2.0 - s).max(4.0));
+            fill_round_rect(
+                ctx,
+                trail_outer,
+                trail_outer.h * 0.5,
+                fade(self.theme.accent_a, 0.11 * trail_alpha * ga),
+            );
+            fill_round_rect(
+                ctx,
+                trail_inner,
+                trail_inner.h * 0.5,
+                fade(self.theme.accent_a, 0.18 * trail_alpha * ga),
+            );
+        }
+
+        // Velocity-stretched liquid-glass active capsule indicator
+        let pill_r = RectF::new(pill_x, bar.y + pad, pill_w, bar.h - pad * 2.0);
         let pr = pill_r.h * 0.5;
         crate::panel_widgets::soft_blob(
             ctx,
@@ -2633,7 +2679,6 @@ impl PanelApp {
         let en = self.prefs.ui_lang.is_en();
         let sec_title = if en { sec.title_en } else { sec.title };
         let sec_sub = if en { sec.sub_en } else { sec.sub };
-        let fmt_eyebrow = self.gfx.font(0, 9.5 * s, false, false).unwrap();
         let fmt_title = self.gfx.font(0, 21.0 * s, true, false).unwrap();
         let fmt_wordmark = self.gfx.font(1, 24.0 * s, true, true).unwrap();
         let fmt_sub = self.gfx.font(0, 11.2 * s, false, false).unwrap();
@@ -2665,31 +2710,18 @@ impl PanelApp {
         }
         left += med_sz + 14.0 * s;
 
-        let ty = p_rect.y + 10.0 * s;
-        if !sec_sub.is_empty() {
-            draw_text_spaced(
-                ctx,
-                &self.gfx.dwrite,
-                &fmt_eyebrow,
-                "DAIMON",
-                (left, ty),
-                fade(self.theme.ink3, ga),
-                3.2 * s,
-            );
-        }
-
         if self.section == 0 {
             if let Some((layout, _)) = self.gfx.make_layout(&fmt_wordmark, "D A I M O N", 300.0 * s, 34.0 * s) {
                 if let Some(wg) = crate::panel_widgets::make_vgrad(
                     ctx,
-                    ty + 11.0 * s,
-                    ty + 40.0 * s,
+                    p_rect.y + 13.0 * s,
+                    p_rect.y + 42.0 * s,
                     fade(self.theme.wordmark_top, ga),
                     fade(self.theme.wordmark_bot, ga),
                 ) {
                     unsafe {
                         ctx.DrawTextLayout(
-                            D2D_POINT_2F { x: left, y: ty + 11.0 * s },
+                            D2D_POINT_2F { x: left, y: p_rect.y + 13.0 * s },
                             &layout,
                             &wg,
                             D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -2701,7 +2733,7 @@ impl PanelApp {
             let title_y = if sec_sub.is_empty() {
                 p_rect.y + (head_h - 26.0 * s) * 0.5
             } else {
-                ty + 11.0 * s
+                p_rect.y + 14.0 * s
             };
             draw_text(
                 ctx,
@@ -2720,7 +2752,7 @@ impl PanelApp {
                 &self.gfx.dwrite,
                 &fmt_sub,
                 sec_sub,
-                (left, ty + 40.0 * s),
+                (left, p_rect.y + 44.0 * s),
                 470.0 * s,
                 18.0 * s,
                 fade(self.theme.ink2, ga),
@@ -2909,8 +2941,9 @@ impl PanelApp {
             );
         }
 
+        let (parallax_px, _para_moving) = self.section_parallax.step(dt, self.animations_enabled());
         let start_y = body.y + 8.0 * s - scroll_px;
-        let inner_x = body.x + pad_x;
+        let inner_x = body.x + pad_x + parallax_px * s;
         let inner_w = body.w - pad_x * 2.0 - if limit > 0.0 { 10.0 * s } else { 0.0 };
 
         match self.section {
@@ -2955,9 +2988,9 @@ impl PanelApp {
     fn measure_section_height(&self, s: f32) -> f32 {
         let row_h = 56.0 * s;
         match self.section {
-            0 => 206.0 * s + 5.0 * (46.0 * s) + 12.0 * s,
-            1 => 13.0 * row_h + 44.0 * s,
-            2 => 126.0 * s + 8.0 * row_h + 28.0 * s,
+            0 => 214.0 * s + 5.0 * (46.0 * s) + 12.0 * s,
+            1 => 14.0 * row_h + 44.0 * s,
+            2 => 126.0 * s + 9.0 * row_h + 28.0 * s,
             3 => 8.0 * row_h + 24.0 * s,
             4 => {
                 let src_h = self.dict_sources.len().max(1) as f32 * 56.0 * s;
@@ -3219,8 +3252,21 @@ impl PanelApp {
     ) {
         let en = self.prefs.ui_lang.is_en();
         let gap = 14.0 * s;
-        let hero_h = 194.0 * s;
-        let lw = ((w - gap) * 0.59).round();
+        let hero_h = 204.0 * s;
+        let hero_band = RectF::new(x, y, w, hero_h);
+        if !self.prefs.reduce_motion {
+            self.motes.step(dt, hero_band, mouse, self.mouse_vel);
+            draw_ambient_motes(
+                &self.gfx.d2d_factory,
+                &self.gfx.d2d_ctx,
+                &self.motes,
+                hero_band,
+                &self.theme,
+                ga,
+                s,
+            );
+        }
+        let lw = ((w - gap) * 0.61).round();
         let rw = w - gap - lw;
         let fmt_sec = self.gfx.font(0, 12.0 * s, true, false).unwrap();
         let fmt_hero = self.gfx.font(1, 32.0 * s, true, false).unwrap();
@@ -3228,14 +3274,31 @@ impl PanelApp {
         let fmt_xs = self.gfx.font(0, 10.2 * s, false, false).unwrap();
         let ctx = &self.gfx.d2d_ctx;
 
-        // Left: Large wide faceted crystal decanter showing live daemon memory
+        // Left: Celestial Armillary (3D astrolabe) & live daemon memory telemetry
         let hero_l = RectF::new(x, y, lw, hero_h);
         fill_round_rect_vgrad(ctx, hero_l, 16.0 * s, fade(self.theme.card_top, ga), fade(self.theme.card_bot, ga));
         draw_glass_sheen(&self.gfx.d2d_factory, ctx, hero_l, 16.0 * s, self.theme.night, ga * 0.90);
-        draw_crystal_border(&self.gfx.d2d_factory, ctx, hero_l, 16.0 * s, &self.theme, self.prefs.color_refract, mouse, ga);
+        draw_crystal_border(&self.gfx.d2d_factory, ctx, hero_l, 16.0 * s, &self.theme, self.prefs.top_highlight, mouse, ga);
         if self.prefs.top_highlight {
             top_inner_highlight(&self.gfx.d2d_factory, ctx, hero_l, 16.0 * s, fade(self.theme.glass_line, 0.95 * ga));
         }
+
+        let dial_w = 178.0 * s;
+        let dial_cx = hero_l.x + 14.0 * s + dial_w * 0.5;
+        let dial_cy = hero_l.y + hero_l.h * 0.5;
+        self.astrolabe.step(
+            dt,
+            (dial_cx, dial_cy),
+            66.0 * s,
+            mouse,
+            self.mouse_valid,
+            self.animations_enabled(),
+        );
+        self.hits.push(HitItem {
+            rect: RectF::new(hero_l.x + 6.0 * s, hero_l.y + 6.0 * s, dial_w + 16.0 * s, hero_l.h - 12.0 * s),
+            action: HitAction::AstrolabePulse,
+            hand: true,
+        });
 
         let online = self.stats.is_some();
         let lat_us = self.stats.as_ref().map(|st| st.avg_key_latency_us).unwrap_or(0);
@@ -3248,6 +3311,8 @@ impl PanelApp {
             &fmt_sm,
             &fmt_xs,
             hero_l,
+            16.0 * s,
+            &self.astrolabe,
             self.vial_display_mb,
             &self.mem_history,
             lat_us,
@@ -3263,7 +3328,7 @@ impl PanelApp {
         let hero_r = RectF::new(x + lw + gap, y, rw, hero_h);
         fill_round_rect_vgrad(ctx, hero_r, 16.0 * s, fade(self.theme.card_top, ga), fade(self.theme.card_bot, ga));
         draw_glass_sheen(&self.gfx.d2d_factory, ctx, hero_r, 16.0 * s, self.theme.night, ga * 0.90);
-        draw_crystal_border(&self.gfx.d2d_factory, ctx, hero_r, 16.0 * s, &self.theme, self.prefs.color_refract, mouse, ga);
+        draw_crystal_border(&self.gfx.d2d_factory, ctx, hero_r, 16.0 * s, &self.theme, self.prefs.top_highlight, mouse, ga);
         if self.prefs.top_highlight {
             top_inner_highlight(&self.gfx.d2d_factory, ctx, hero_r, 16.0 * s, fade(self.theme.glass_line, 0.95 * ga));
         }
@@ -3271,10 +3336,26 @@ impl PanelApp {
         let is_vert = self.config.candidate_layout == "vertical";
         let pv = RectF::new(
             hero_r.x + 18.0 * s,
-            hero_r.y + if is_vert { 40.0 } else { 52.0 } * s,
+            hero_r.y + if is_vert { 44.0 } else { 58.0 } * s,
             hero_r.w - 36.0 * s,
             if is_vert { 104.0 } else { 70.0 } * s,
         );
+        let hovered_cand = if pv.contains(mouse.0, mouse.1) {
+            if is_vert {
+                let rel_y = mouse.1 - (pv.y + 30.0 * s);
+                if rel_y >= 0.0 {
+                    Some(((rel_y / (24.0 * s)) as usize).min(2))
+                } else {
+                    None
+                }
+            } else {
+                let frac = ((mouse.0 - pv.x) / pv.w.max(1.0)).clamp(0.0, 0.999);
+                Some((frac * 4.0) as usize)
+            }
+        } else {
+            None
+        };
+        self.preview_showcase.step(dt, hovered_cand, self.animations_enabled());
         draw_candidate_preview(
             &self.gfx.d2d_factory,
             ctx,
@@ -3288,8 +3369,11 @@ impl PanelApp {
             is_vert,
             false,
             ga,
+            self.preview_showcase.active_pos.x,
+            self.preview_showcase.caret_phase,
+            self.preview_showcase.star_angle,
         );
-        let meta_y = hero_r.y + 158.0 * s;
+        let meta_y = hero_r.y + 168.0 * s;
         draw_text(
             ctx,
             &self.gfx.dwrite,
@@ -3578,16 +3662,18 @@ impl PanelApp {
         y += row_h;
         self.draw_toggle_row(x, y, w, row_h, 7, tr(en, "中英混输", "Mixed English"), tr(en, "防止 what / GitHub 被误拆", "Keep English words like what / GitHub intact"), ToggleKey::MixedEnglish, s, ga, dt, now, mouse);
         y += row_h;
-        self.draw_toggle_row(x, y, w, row_h, 8, tr(en, "模糊音", "Fuzzy Pinyin"), "z/zh · c/ch · s/sh · l/n", ToggleKey::FuzzyPinyin, s, ga, dt, now, mouse);
+        self.draw_toggle_row(x, y, w, row_h, 8, tr(en, "中英自动空格", "Auto CN/EN Space"), tr(en, "中文与英文连续上屏时自动插入空格", "Insert a space when switching between CN and EN commits"), ToggleKey::AutoCnEnSpace, s, ga, dt, now, mouse);
         y += row_h;
-        self.draw_toggle_row(x, y, w, row_h, 9, tr(en, "拼音纠错", "Typo Correction"), tr(en, "邻键容错 · 换位 · 漏 g", "Adjacent-key tolerance · swap · missing g"), ToggleKey::TypoCorrection, s, ga, dt, now, mouse);
+        self.draw_toggle_row(x, y, w, row_h, 9, tr(en, "模糊音", "Fuzzy Pinyin"), "z/zh · c/ch · s/sh · l/n", ToggleKey::FuzzyPinyin, s, ga, dt, now, mouse);
+        y += row_h;
+        self.draw_toggle_row(x, y, w, row_h, 10, tr(en, "拼音纠错", "Typo Correction"), tr(en, "邻键容错 · 换位 · 漏 g", "Adjacent-key tolerance · swap · missing g"), ToggleKey::TypoCorrection, s, ga, dt, now, mouse);
         y += row_h;
         self.draw_toggle_row(
             x,
             y,
             w,
             row_h,
-            10,
+            11,
             tr(en, "中文标点", "Chinese Punctuation"),
             tr(en, "中文模式下输出全角标点 · Ctrl+. 快捷切换 · /bd 符号", "Full-width CN punctuation · Ctrl+. toggle · /bd symbols"),
             ToggleKey::ChinesePunctuation,
@@ -3604,7 +3690,7 @@ impl PanelApp {
             y,
             w,
             row_h * 1.48,
-            11,
+            12,
             tr(en, "特殊字体", "Special Font Style"),
             tr(en, "切换英文输出字体风格 · /f+词 临时输入花体", "Transform ASCII output style · /f<text> inline picker"),
             s,
@@ -3685,7 +3771,7 @@ impl PanelApp {
                 14.0 * s,
                 if sel { fade(self.theme.accent_soft, ga) } else { fade(self.theme.chip_bg, ga) },
             );
-            draw_crystal_border(&self.gfx.d2d_factory, &self.gfx.d2d_ctx, tr_r, 14.0 * s, &self.theme, self.prefs.color_refract, mouse, ga);
+            draw_crystal_border(&self.gfx.d2d_factory, &self.gfx.d2d_ctx, tr_r, 14.0 * s, &self.theme, self.prefs.top_highlight, mouse, ga);
             if sel {
                 stroke_round_rect(&self.gfx.d2d_ctx, tr_r, 14.0 * s, fade(self.theme.accent_rim, ga), 1.5);
             }
@@ -3702,6 +3788,9 @@ impl PanelApp {
                 false,
                 true,
                 ga,
+                0.0,
+                0.0,
+                0.0,
             );
             draw_text_centered(
                 &self.gfx.d2d_ctx,
@@ -3729,16 +3818,18 @@ impl PanelApp {
 
         self.draw_toggle_row(x, y, w, row_h, 3, tr(en, "高光描边", "Specular Rim"), tr(en, "顶边及圆角一像素细腻高光", "Crisp inner crystal edge highlight along top"), ToggleKey::TopHighlight, s, ga, dt, now, mouse);
         y += row_h;
-        self.draw_toggle_row(x, y, w, row_h, 4, tr(en, "彩色折射", "Chromatic Refraction"), tr(en, "玻璃边缘随光标产生折射光泽", "Cursor-reactive prismatic glint on crystal edges"), ToggleKey::ColorRefract, s, ga, dt, now, mouse);
-        y += row_h;
-        self.draw_toggle_row(x, y, w, row_h, 5, tr(en, "细颗粒噪点", "Film Grain"), tr(en, "叠加 512px 胶片颗粒质感", "Subtle 512px frosted surface micro-grain"), ToggleKey::FilmGrain, s, ga, dt, now, mouse);
+        self.draw_toggle_row(x, y, w, row_h, 4, tr(en, "细颗粒噪点", "Film Grain"), tr(en, "叠加 512px 胶片颗粒质感", "Subtle 512px frosted surface micro-grain"), ToggleKey::FilmGrain, s, ga, dt, now, mouse);
         y += row_h;
 
         let rad_lbl = format!("{:.0} px", self.prefs.panel_radius);
-        self.draw_slider_row(x, y, w, row_h, 6, tr(en, "面板圆角", "Panel Radius"), tr(en, "同步更新窗口裁切与模糊蒙版", "Sync window clipping & blur mask roundness"), SliderKey::PanelRadius, 0.0, 34.0, 1.0, &rad_lbl, s, ga, dt, now, mouse);
+        self.draw_slider_row(x, y, w, row_h, 5, tr(en, "面板圆角", "Panel Radius"), tr(en, "同步更新窗口裁切与模糊蒙版", "Sync window clipping & blur mask roundness"), SliderKey::PanelRadius, 0.0, 34.0, 1.0, &rad_lbl, s, ga, dt, now, mouse);
+        y += row_h;
+        self.draw_toggle_row(x, y, w, row_h, 6, tr(en, "跟随系统深浅色", "Follow System Theme"), tr(en, "随 Windows 深色/浅色模式自动切换皮肤", "Automatically switch skin with Windows Light/Dark mode"), ToggleKey::FollowSystemTheme, s, ga, dt, now, mouse);
+        y += row_h;
+        self.draw_toggle_row(x, y, w, row_h, 7, tr(en, "桌面浮窗", "Floating Bar"), tr(en, "显示悬浮状态条并隐藏右下角托盘图标", "Show floating pill and hide system tray icon"), ToggleKey::ShowFloatingBar, s, ga, dt, now, mouse);
         y += row_h;
         // Developer Mode subtitle intentionally hidden; enabling opens confirmation modal.
-        self.draw_toggle_row(x, y, w, row_h, 7, tr(en, "开发者选项", "Developer Mode"), "", ToggleKey::DevMode, s, ga, dt, now, mouse);
+        self.draw_toggle_row(x, y, w, row_h, 8, tr(en, "开发者选项", "Developer Mode"), "", ToggleKey::DevMode, s, ga, dt, now, mouse);
     }
 
     // ------------------------------------------------------------------ 3 动效 / Motion
@@ -3786,7 +3877,7 @@ impl PanelApp {
         let bar = RectF::new(x, y, w, 92.0 * s);
         fill_round_rect_vgrad(&self.gfx.d2d_ctx, bar, 16.0 * s, fade(self.theme.card_top, ga), fade(self.theme.card_bot, ga));
         draw_glass_sheen(&self.gfx.d2d_factory, &self.gfx.d2d_ctx, bar, 16.0 * s, self.theme.night, ga * 0.85);
-        draw_crystal_border(&self.gfx.d2d_factory, &self.gfx.d2d_ctx, bar, 16.0 * s, &self.theme, self.prefs.color_refract, mouse, ga);
+        draw_crystal_border(&self.gfx.d2d_factory, &self.gfx.d2d_ctx, bar, 16.0 * s, &self.theme, self.prefs.top_highlight, mouse, ga);
         let Some(fmt_xs) = self.gfx.font(0, 10.2 * s, false, false) else { return; };
         let Some(fmt_kpi) = self.gfx.font(1, 20.0 * s, true, false) else { return; };
         let Some(fmt_sm) = self.gfx.font(0, 11.2 * s, false, false) else { return; };
@@ -4667,7 +4758,7 @@ fn scan_custom_dicts(data_dir: &Path) -> Vec<(String, u64)> {
             }
             let name = e.file_name().to_string_lossy().into_owned();
             let low = name.to_ascii_lowercase();
-            if low.ends_with(".txt") || low.ends_with(".dict.yaml") || low.ends_with(".yaml") || low.ends_with(".csv") {
+            if low.ends_with(".txt") || low.ends_with(".dict.yaml") || low.ends_with(".yaml") || low.ends_with(".csv") || low.ends_with(".scel") {
                 let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                 Some((name, len))
             } else {
@@ -4712,7 +4803,7 @@ extern "system" {
 }
 
 fn open_dict_file_dialog(hwnd: HWND) -> Option<PathBuf> {
-    let filter: Vec<u16> = "词库文件 (*.txt;*.yaml;*.csv)\0*.txt;*.yaml;*.csv\0所有文件 (*.*)\0*.*\0\0"
+    let filter: Vec<u16> = "词库文件 (*.txt;*.yaml;*.csv;*.scel)\0*.txt;*.yaml;*.csv;*.scel\0所有文件 (*.*)\0*.*\0\0"
         .encode_utf16()
         .collect();
     let title: Vec<u16> = "导入自定义词库".encode_utf16().chain(std::iter::once(0)).collect();
@@ -5004,7 +5095,56 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             PostQuitMessage(0);
             LRESULT(0)
         }
+        windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PanelApp;
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                if st.config.follow_system_theme {
+                    let target_id = resolve_effective_theme(&st.config.theme, true);
+                    let target_skin = UiSkin::from_id(&target_id);
+                    if target_skin != st.skin {
+                        st.skin = target_skin;
+                        st.theme = PanelTheme::for_skin(target_skin);
+                        st.mark_bmp = None;
+                        st.force_render = true;
+                        st.render_frame();
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn is_os_light_theme() -> bool {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut val: u32 = 0;
+    let mut size: u32 = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut c_void),
+            Some(&mut size),
+        )
+    };
+    status.is_ok() && val == 1
+}
+
+fn resolve_effective_theme(base_theme: &str, follow_system: bool) -> String {
+    if !follow_system {
+        return base_theme.to_owned();
+    }
+    if is_os_light_theme() {
+        "ivory_gold".to_owned()
+    } else if matches!(base_theme.trim(), "amethyst_night" | "lunar_frost") {
+        "amethyst_night".to_owned()
+    } else {
+        "crimson_obsidian".to_owned()
     }
 }
 
@@ -5121,7 +5261,8 @@ pub fn run_window(
     let window_blur = WindowBlur::init(hwnd);
 
     let config = SettingsConfig::load_or_default(&data_dir);
-    let skin = UiSkin::from_id(&config.theme);
+    let effective_theme_id = resolve_effective_theme(&config.theme, config.follow_system_theme);
+    let skin = UiSkin::from_id(&effective_theme_id);
     let theme = PanelTheme::for_skin(skin);
     let stats = fetch_daemon_stats(&pipe_name);
     let mem_history_seeded = stats.is_some();
@@ -5175,10 +5316,13 @@ pub fn run_window(
         section: 0,
         section_t: 0.0,
         displayed_scale: prefs.ui_scale,
-        tab_pill_x: 0.0,
-        tab_pill_w: 80.0,
-        tab_pill_ready: false,
-        tab_sweep_t: -10.0,
+        tab_spring: LiquidTabSpring::new(),
+        motes: AmbientMoteField::new(),
+        astrolabe: AstrolabeRig::new(),
+        preview_showcase: PreviewShowcase::new(),
+        section_parallax: SectionParallax::new(),
+        prev_mouse: (-1000.0, -1000.0),
+        mouse_vel: (0.0, 0.0),
         dev_confirm_open: false,
         dev_confirm_anim: 0.0,
         upgrade_modal,
@@ -5187,7 +5331,7 @@ pub fn run_window(
         tilt: (0.0, 0.0),
         scroll: [0.0; SECTION_COUNT],
         scroll_target: [0.0; SECTION_COUNT],
-        toggle_anims: [ToggleAnim::default(); 18],
+        toggle_anims: [ToggleAnim::default(); 20],
         slider_anims: [SliderAnim::default(); 10],
         btn_anims: HashMap::new(),
         pressed_btn: None,
@@ -5289,7 +5433,10 @@ pub fn run_window(
             || app.scroll_drag.is_some()
             || app.gfx.reveal.is_active()
             || (now_s - app.section_t) < 0.9
-            || (now_s - app.tab_sweep_t) < 0.8
+            || app.section_parallax.offset.x.abs() > 0.25
+            || app.section_parallax.offset.v.abs() > 0.5
+            || app.tab_spring.trail_alpha > 0.02
+            || app.tab_spring.x.v.abs() > 0.5
             || app.ripples.iter().any(|r| r.used && (now_s - r.start) < 0.7)
             || app.tilt.0.abs() > 0.005
             || app.tilt.1.abs() > 0.005

@@ -111,9 +111,14 @@ pub struct InputSession {
     selected_on_page: usize,
     shift_down: bool,
     shift_tap_armed: bool,
+    shift_down_at: Option<std::time::Instant>,
     ralt_down: bool,
     last_committed_digit: bool,
     last_committed_word: Option<String>,
+    last_commit_class: u8,
+    auto_cn_en_space: bool,
+    segmented_syllables: Vec<String>,
+    segmented_text: String,
     open_double_quote: bool,
     open_single_quote: bool,
     game_profile: Option<GameProfile>,
@@ -157,9 +162,14 @@ impl InputSession {
             selected_on_page: 0,
             shift_down: false,
             shift_tap_armed: false,
+            shift_down_at: None,
             ralt_down: false,
             last_committed_digit: false,
             last_committed_word: None,
+            last_commit_class: 0,
+            auto_cn_en_space: false,
+            segmented_syllables: Vec::new(),
+            segmented_text: String::new(),
             open_double_quote: true,
             open_single_quote: true,
             game_profile: None,
@@ -209,6 +219,9 @@ impl InputSession {
             self.shift_tap_armed = false;
             self.last_committed_digit = false;
             self.last_committed_word = None;
+            self.last_commit_class = 0;
+            self.segmented_syllables.clear();
+            self.segmented_text.clear();
             if let Ok(mut h) = self.habits.lock() {
                 h.break_composition_chain();
                 h.clear_retraction_window();
@@ -291,6 +304,44 @@ impl InputSession {
         self.selected_on_page = 0;
     }
 
+    pub fn set_auto_cn_en_space(&mut self, enabled: bool) {
+        self.auto_cn_en_space = enabled;
+        if !enabled {
+            self.last_commit_class = 0;
+        }
+    }
+
+    pub fn auto_cn_en_space(&self) -> bool {
+        self.auto_cn_en_space
+    }
+
+    fn apply_auto_spacing(&mut self, raw: String) -> String {
+        if !self.auto_cn_en_space || raw.is_empty() {
+            return raw;
+        }
+        let first_ch = match raw.chars().next() {
+            Some(c) => c,
+            None => return raw,
+        };
+        let last_ch = match raw.chars().last() {
+            Some(c) => c,
+            None => return raw,
+        };
+        let first_cls = char_spacing_class(first_ch);
+        let last_cls = char_spacing_class(last_ch);
+        let need_space = (self.last_commit_class == 1 && first_cls == 2)
+            || (self.last_commit_class == 2 && first_cls == 1);
+        self.last_commit_class = last_cls;
+        if need_space {
+            let mut spaced = String::with_capacity(raw.len() + 1);
+            spaced.push(' ');
+            spaced.push_str(&raw);
+            spaced
+        } else {
+            raw
+        }
+    }
+
     pub fn habits(&self) -> Arc<Mutex<HabitStore>> {
         Arc::clone(&self.habits)
     }
@@ -309,6 +360,9 @@ impl InputSession {
             self.ralt_down = false;
             self.last_committed_digit = false;
             self.last_committed_word = None;
+            self.last_commit_class = 0;
+            self.segmented_syllables.clear();
+            self.segmented_text.clear();
             if let Ok(mut h) = self.habits.lock() {
                 h.break_composition_chain();
                 h.clear_retraction_window();
@@ -348,6 +402,59 @@ impl InputSession {
     /// Processes a key event using the current system wall-clock timestamp.
     pub fn handle_key(&mut self, event: KeyEvent) -> IpcResponse {
         self.handle_key_at(event, HabitStore::now_secs())
+    }
+
+    /// Observes a `TestKey` event under Windows TSF semantics where `OnTestKeyDown` /
+    /// `OnTestKeyUp` returning `FALSE` (`PassThrough`) prevents Windows from calling
+    /// `OnKeyDown` / `OnKeyUp`. Tracks Shift transitions and toggles `Chinese <-> English`
+    /// on idle single-tap Shift release while staying idempotent for duplicate `TestKey`
+    /// probes and non-Shift keys.
+    pub fn observe_test_key(&mut self, event: KeyEvent) -> bool {
+        if self.is_password
+            || (self.game_profile.is_some() && !self.in_game_chat)
+            || self.mode == InputMode::GamePassThrough
+        {
+            self.shift_down = false;
+            self.shift_tap_armed = false;
+            return false;
+        }
+
+        if is_shift_vk(event.virtual_key) {
+            if self.should_block_left_shift_toggle(event) {
+                self.shift_down = false;
+                self.shift_tap_armed = false;
+                return false;
+            }
+            if !event.is_key_up {
+                if !self.shift_down {
+                    self.shift_down = true;
+                    self.shift_down_at = Some(std::time::Instant::now());
+                    self.shift_tap_armed =
+                        (event.modifiers & (modifiers::CTRL | modifiers::ALT)) == 0;
+                }
+                return false;
+            }
+            let held_too_long = self
+                .shift_down_at
+                .is_some_and(|t| t.elapsed() > std::time::Duration::from_millis(550));
+            if !held_too_long
+                && self.shift_tap_armed
+                && self.mode == InputMode::Chinese
+                && !self.preedit.is_empty()
+            {
+                // Keep `shift_tap_armed` set so the immediately following `OnKeyUp` -> `Key`
+                // commits raw preedit and toggles to English inside `handle_shift()`.
+                return true;
+            }
+            let _ = self.handle_shift(event);
+            return false;
+        }
+
+        if !event.is_key_up && (self.shift_down || self.shift_tap_armed) {
+            self.shift_tap_armed = false;
+        }
+
+        self.would_consume_key(event)
     }
 
     /// Pure read-only predicate predicting whether `handle_key_at(event)` would
@@ -439,7 +546,7 @@ impl InputSession {
             {
                 return true;
             }
-            if !shift_held && event.virtual_key == VK_OEM_2 {
+            if !shift_held && (event.virtual_key == VK_OEM_2 || event.virtual_key == VK_OEM_PLUS) {
                 return true;
             }
             if shift_held {
@@ -454,7 +561,25 @@ impl InputSession {
             return (0x41..=0x5A).contains(&event.virtual_key);
         }
 
-        // Active `/` symbol & special-font palette
+        // Active `=` expression calculator
+        if self.preedit.starts_with('=') {
+            let is_calc_char = match event.virtual_key {
+                0x30..=0x39 if !shift_held => true,
+                0x60..=0x6F => true,
+                0x35 | 0x36 | 0x38 | 0x39 | 0x30 if shift_held => true,
+                VK_OEM_PLUS if shift_held => true,
+                VK_OEM_MINUS | VK_OEM_2 | VK_OEM_PERIOD if !shift_held => true,
+                _ => false,
+            };
+            if is_calc_char {
+                return true;
+            }
+            return matches!(
+                event.virtual_key,
+                VK_BACK | VK_ESCAPE | VK_SPACE | VK_RETURN | VK_UP | VK_DOWN
+            );
+        }
+
         if self.preedit.starts_with('/') {
             if shift_held && event.virtual_key == VK_OEM_MINUS && self.is_slash_font_mode() {
                 return true;
@@ -698,6 +823,17 @@ impl InputSession {
             }
         }
 
+        // Unshifted `=` opens inline expression calculator (`=1+2*3`).
+        if !shift_held && event.virtual_key == VK_OEM_PLUS {
+            self.last_committed_digit = false;
+            if let Ok(mut h) = self.habits.lock() {
+                h.clear_retraction_window();
+            }
+            self.insert_preedit_char('=');
+            self.refresh_candidates(true, now_secs);
+            return self.consumed(None);
+        }
+
         // Unshifted `/` opens the inline symbols & special fonts palette.
         if !shift_held && event.virtual_key == VK_OEM_2 {
             self.last_committed_digit = false;
@@ -739,6 +875,66 @@ impl InputSession {
 
         self.last_committed_digit = false;
         self.passthrough()
+    }
+
+    fn handle_calculator_key(
+        &mut self,
+        event: KeyEvent,
+        shift_held: bool,
+        now_secs: u64,
+    ) -> IpcResponse {
+        let ch = match event.virtual_key {
+            0x30..=0x39 if !shift_held => Some(event.virtual_key as u8 as char),
+            0x60..=0x69 => Some((b'0' + (event.virtual_key - 0x60) as u8) as char),
+            0x35 if shift_held => Some('%'),
+            0x36 if shift_held => Some('^'),
+            0x38 if shift_held => Some('*'),
+            0x39 if shift_held => Some('('),
+            0x30 if shift_held => Some(')'),
+            VK_OEM_PLUS if shift_held => Some('+'),
+            VK_OEM_MINUS if !shift_held => Some('-'),
+            VK_OEM_2 if !shift_held => Some('/'),
+            VK_OEM_PERIOD if !shift_held => Some('.'),
+            0x6A => Some('*'),
+            0x6B => Some('+'),
+            0x6D => Some('-'),
+            0x6E => Some('.'),
+            0x6F => Some('/'),
+            _ => None,
+        };
+        if let Some(c) = ch {
+            self.insert_preedit_char(c);
+            self.refresh_candidates(true, now_secs);
+            return self.consumed(None);
+        }
+        match event.virtual_key {
+            VK_BACK => {
+                self.remove_char_before_caret();
+                if self.preedit.is_empty() {
+                    self.clear_composition();
+                } else {
+                    self.refresh_candidates(true, now_secs);
+                }
+                self.consumed(None)
+            }
+            VK_ESCAPE => {
+                self.clear_composition();
+                self.consumed(None)
+            }
+            VK_SPACE | VK_RETURN => {
+                let commit = self.commit_candidate_at(self.selected_on_page, now_secs);
+                self.consumed(commit)
+            }
+            VK_UP => {
+                self.move_selection(-1);
+                self.consumed(None)
+            }
+            VK_DOWN => {
+                self.move_selection(1);
+                self.consumed(None)
+            }
+            _ => self.passthrough(),
+        }
     }
 
     fn is_slash_font_mode(&self) -> bool {
@@ -887,6 +1083,10 @@ impl InputSession {
         shift_held: bool,
         now_secs: u64,
     ) -> IpcResponse {
+        if self.preedit.starts_with('=') {
+            return self.handle_calculator_key(event, shift_held, now_secs);
+        }
+
         if self.preedit.starts_with('/') {
             return self.handle_slash_key(event, shift_held, now_secs);
         }
@@ -1070,6 +1270,7 @@ impl InputSession {
                 } else {
                     raw
                 };
+                let committed = self.apply_auto_spacing(committed);
                 self.consumed(Some(committed))
             }
             VK_SPACE => {
@@ -1229,6 +1430,7 @@ impl InputSession {
             // Ignore OS auto-repeat key-down events while Shift is already held.
             if !self.shift_down {
                 self.shift_down = true;
+                self.shift_down_at = Some(std::time::Instant::now());
                 self.shift_tap_armed =
                     (event.modifiers & (modifiers::CTRL | modifiers::ALT)) == 0;
             }
@@ -1236,7 +1438,11 @@ impl InputSession {
         }
 
         self.shift_down = false;
-        let should_toggle = self.shift_tap_armed;
+        let held_too_long = self
+            .shift_down_at
+            .take()
+            .is_some_and(|t| t.elapsed() > std::time::Duration::from_millis(550));
+        let should_toggle = self.shift_tap_armed && !held_too_long;
         self.shift_tap_armed = false;
 
         if !should_toggle {
@@ -1289,6 +1495,14 @@ impl InputSession {
     fn refresh_candidates(&mut self, reset_selection: bool, now_secs: u64) {
         if self.preedit.is_empty() {
             self.clear_composition();
+            return;
+        }
+
+        if self.preedit.starts_with('=') {
+            self.formatted_preedit = self.preedit.clone();
+            self.candidates = crate::quick_tools::decode_calculator(&self.preedit);
+            self.page_index = 0;
+            self.selected_on_page = 0;
             return;
         }
 
@@ -1370,6 +1584,20 @@ impl InputSession {
         } else {
             self.formatted_preedit = result.formatted_preedit;
             self.candidates = result.candidates;
+            // Surface inline date/time snippets on page 1 without displacing top Chinese matches.
+            if self.decoder_config.scheme == PinyinScheme::FullPinyin
+                && matches!(decode_input, "rq" | "sj")
+            {
+                let dt = crate::quick_tools::current_local_time();
+                let extra = crate::quick_tools::date_time_candidates(decode_input, decode_input.len(), dt);
+                let mut insert_at = self.candidates.len().min(self.page_size.saturating_sub(3).clamp(1, 3));
+                for item in extra {
+                    if !self.candidates.iter().any(|c| c.text == item.text) {
+                        self.candidates.insert(insert_at, item);
+                        insert_at += 1;
+                    }
+                }
+            }
         }
 
         if reset_selection {
@@ -1429,13 +1657,46 @@ impl InputSession {
             }
 
             if consume_len >= self.preedit.len() {
+                if !self.segmented_text.is_empty() && !self.is_password && !is_slash {
+                    self.segmented_text.push_str(&m.text);
+                    let seg_syl = if !m.syllables.is_empty() {
+                        m.syllables.as_str()
+                    } else {
+                        m.compact_key.as_str()
+                    };
+                    if !seg_syl.is_empty() {
+                        self.segmented_syllables.push(seg_syl.to_owned());
+                    }
+                    let joined_syl = self.segmented_syllables.join(" ");
+                    let compact: String = self
+                        .segmented_syllables
+                        .iter()
+                        .flat_map(|s| s.split_whitespace())
+                        .collect();
+                    let full_phrase = std::mem::take(&mut self.segmented_text);
+                    self.segmented_syllables.clear();
+                    if let Ok(mut h) = self.habits.lock() {
+                        h.record_segmented_phrase(&compact, &joined_syl, &full_phrase, now_secs);
+                    }
+                }
                 self.clear_composition();
             } else {
+                if !self.is_password && !is_slash {
+                    self.segmented_text.push_str(&m.text);
+                    let seg_syl = if !m.syllables.is_empty() {
+                        m.syllables.as_str()
+                    } else {
+                        m.compact_key.as_str()
+                    };
+                    if !seg_syl.is_empty() {
+                        self.segmented_syllables.push(seg_syl.to_owned());
+                    }
+                }
                 self.preedit.drain(..consume_len);
                 self.caret_pos = self.preedit.chars().count();
                 self.refresh_candidates(true, now_secs);
             }
-            Some(m.text)
+            Some(self.apply_auto_spacing(m.text))
         } else if self.candidates.is_empty() && index_on_page == 0 {
             let raw = std::mem::take(&mut self.preedit);
             if !self.is_password && !raw.is_empty() {
@@ -1446,7 +1707,7 @@ impl InputSession {
             }
             self.clear_composition();
             self.last_committed_word = None;
-            Some(raw)
+            Some(self.apply_auto_spacing(raw))
         } else {
             None
         }
@@ -1551,6 +1812,8 @@ impl InputSession {
         self.candidates.clear();
         self.page_index = 0;
         self.selected_on_page = 0;
+        self.segmented_syllables.clear();
+        self.segmented_text.clear();
     }
 
     fn insert_preedit_char(&mut self, ch: char) {
@@ -1662,6 +1925,19 @@ fn map_raw_caret_to_display(display: &str, raw_caret: usize) -> usize {
         seen_raw += 1;
     }
     display.chars().count()
+}
+
+fn char_spacing_class(ch: char) -> u8 {
+    if ch.is_ascii_alphanumeric() {
+        1
+    } else if ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+        || ('\u{3400}'..='\u{4DBF}').contains(&ch)
+        || ('\u{F900}'..='\u{FAFF}').contains(&ch)
+    {
+        2
+    } else {
+        0
+    }
 }
 
 fn is_chinese_punctuation_vk(vk: u16, shift_held: bool) -> bool {
@@ -2945,7 +3221,7 @@ mod tests {
 
         // `/bd` lists Chinese punctuation and '1' commits '，'.
         let _ = session.handle_key(key_down(VK_OEM_2));
-        for ch in [b'B', b'D'] {
+        for ch in *b"BD" {
             let ev = key_down(ch as u16);
             assert!(session.would_consume_key(ev));
             let _ = session.handle_key(ev);
@@ -2964,7 +3240,7 @@ mod tests {
         let _ = session.handle_key(key_down(VK_OEM_2));
         let _ = session.handle_key(key_down(b'F' as u16));
         let _ = session.handle_key(key_down_mod(b'D' as u16, modifiers::SHIFT));
-        for ch in [b'A', b'I', b'M', b'O', b'N'] {
+        for ch in *b"AIMON" {
             let ev = key_down(ch as u16);
             assert!(session.would_consume_key(ev));
             let _ = session.handle_key(ev);
@@ -3062,5 +3338,187 @@ mod tests {
                 mode: InputMode::Chinese,
             }
         );
+    }
+
+    #[test]
+    fn auto_cn_en_space_inserts_space_only_when_enabled() {
+        let lex = Arc::new(Lexicon::new());
+        let mut s_off = InputSession::new(Arc::clone(&lex), InputMode::Chinese);
+        type_ascii(&mut s_off, "nihao");
+        let r1 = s_off.handle_key(key_down(VK_SPACE));
+        assert!(matches!(r1, IpcResponse::StateUpdate { commit_text: Some(ref t), .. } if t == "你好"));
+        type_ascii(&mut s_off, "ok");
+        let r2 = s_off.handle_key(key_down(VK_RETURN));
+        assert!(matches!(r2, IpcResponse::StateUpdate { commit_text: Some(ref t), .. } if t == "ok"));
+
+        let mut s_on = InputSession::new(lex, InputMode::Chinese);
+        s_on.set_auto_cn_en_space(true);
+        type_ascii(&mut s_on, "nihao");
+        let c1 = s_on.handle_key(key_down(VK_SPACE));
+        assert!(matches!(c1, IpcResponse::StateUpdate { commit_text: Some(ref t), .. } if t == "你好"));
+        type_ascii(&mut s_on, "ok");
+        let c2 = s_on.handle_key(key_down(VK_RETURN));
+        assert!(matches!(c2, IpcResponse::StateUpdate { commit_text: Some(ref t), .. } if t == " ok"));
+        type_ascii(&mut s_on, "nihao");
+        let c3 = s_on.handle_key(key_down(VK_SPACE));
+        assert!(matches!(c3, IpcResponse::StateUpdate { commit_text: Some(ref t), .. } if t == " 你好"));
+    }
+
+    #[test]
+    fn inline_calculator_and_rq_datetime_work_end_to_end() {
+        let lex = Arc::new(Lexicon::new());
+        let mut s = InputSession::new(lex, InputMode::Chinese);
+
+        // `=1+2*3` + Space -> "7"
+        assert!(s.would_consume_key(key_down(VK_OEM_PLUS)));
+        let _ = s.handle_key(key_down(VK_OEM_PLUS));
+        let _ = s.handle_key(key_down(b'1' as u16));
+        let _ = s.handle_key(key_down_mod(VK_OEM_PLUS, modifiers::SHIFT));
+        let _ = s.handle_key(key_down(b'2' as u16));
+        let _ = s.handle_key(key_down_mod(b'8' as u16, modifiers::SHIFT));
+        let _ = s.handle_key(key_down(b'3' as u16));
+        assert!(s.would_consume_key(key_down(VK_SPACE)));
+        let out = s.handle_key(key_down(VK_SPACE));
+        assert_eq!(
+            out,
+            IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("7".to_owned()),
+                composition: None,
+                mode: InputMode::Chinese,
+            }
+        );
+
+        // `rq` includes a YYYY-MM-DD candidate alongside Chinese matches.
+        type_ascii(&mut s, "rq");
+        let comp = s.composition().expect("rq composition");
+        assert!(
+            comp.candidates
+                .iter()
+                .any(|c| c.comment.as_deref() == Some("日期") && c.text.contains('-')),
+            "expected date snippet in {:?}",
+            comp.candidates
+        );
+    }
+
+    #[test]
+    fn tsf_observe_test_key_shift_toggle_and_guards() {
+        let tsf_dispatch = |s: &mut InputSession, ev: KeyEvent| -> (bool, Option<IpcResponse>) {
+            if s.observe_test_key(ev) {
+                (true, Some(s.handle_key(ev)))
+            } else {
+                (false, None)
+            }
+        };
+
+        let lex = Arc::new(Lexicon::starter());
+        let mut s = InputSession::new(Arc::clone(&lex), InputMode::Chinese);
+
+        // 1. Idle Chinese -> Shift tap -> English -> Shift tap -> Chinese.
+        let (c1, _) = tsf_dispatch(&mut s, key_down(VK_SHIFT));
+        assert!(!c1);
+        let (c2, _) = tsf_dispatch(&mut s, key_up(VK_SHIFT));
+        assert!(!c2);
+        assert_eq!(s.mode(), InputMode::English);
+
+        // Duplicate Shift-up TestKey must be idempotent.
+        let (c_dup, _) = tsf_dispatch(&mut s, key_up(VK_SHIFT));
+        assert!(!c_dup);
+        assert_eq!(s.mode(), InputMode::English);
+
+        // 2. Shift+A in English does NOT toggle back to Chinese.
+        let _ = tsf_dispatch(&mut s, key_down(VK_SHIFT));
+        let _ = tsf_dispatch(&mut s, key_down_mod(b'A' as u16, modifiers::SHIFT));
+        let _ = tsf_dispatch(&mut s, key_up(VK_SHIFT));
+        assert_eq!(s.mode(), InputMode::English);
+
+        // Second clean Shift tap returns to Chinese.
+        let _ = tsf_dispatch(&mut s, key_down(VK_SHIFT));
+        let _ = tsf_dispatch(&mut s, key_up(VK_SHIFT));
+        assert_eq!(s.mode(), InputMode::Chinese);
+
+        // 3. Shift+A in Chinese does NOT toggle to English.
+        let _ = tsf_dispatch(&mut s, key_down(VK_SHIFT));
+        let _ = tsf_dispatch(&mut s, key_down_mod(b'A' as u16, modifiers::SHIFT));
+        let _ = tsf_dispatch(&mut s, key_up(VK_SHIFT));
+        assert_eq!(s.mode(), InputMode::Chinese);
+
+        // 4. Duplicate observe_test_key('n') x3 + single handle_key('n') yields "n".
+        assert!(s.observe_test_key(key_down(b'N' as u16)));
+        assert!(s.observe_test_key(key_down(b'N' as u16)));
+        assert!(s.observe_test_key(key_down(b'N' as u16)));
+        let _ = s.handle_key(key_down(b'N' as u16));
+        assert_eq!(s.composition().unwrap().preedit, "n");
+        let _ = tsf_dispatch(&mut s, key_down(VK_ESCAPE));
+
+        // 5. Composing "nihao" + Shift tap commits raw "nihao" and switches to English.
+        for ch in ['N', 'I', 'H', 'A', 'O'] {
+            let (c, _) = tsf_dispatch(&mut s, key_down(ch as u16));
+            assert!(c);
+        }
+        let (down_c, _) = tsf_dispatch(&mut s, key_down(VK_SHIFT));
+        assert!(!down_c);
+        let (up_c, up_resp) = tsf_dispatch(&mut s, key_up(VK_SHIFT));
+        assert!(up_c);
+        assert_eq!(
+            up_resp,
+            Some(IpcResponse::StateUpdate {
+                consume: true,
+                commit_text: Some("nihao".to_owned()),
+                composition: None,
+                mode: InputMode::English,
+            })
+        );
+
+        // 6. GamePassThrough never toggles mode on Shift tap.
+        s.set_mode(InputMode::GamePassThrough);
+        let _ = tsf_dispatch(&mut s, key_down(VK_SHIFT));
+        let _ = tsf_dispatch(&mut s, key_up(VK_SHIFT));
+        assert_eq!(s.mode(), InputMode::GamePassThrough);
+
+        // 7. Game profile with block_left_shift_toggle blocks Left Shift tap.
+        s.set_mode(InputMode::Chinese);
+        s.set_game_profile(Some(GameProfile {
+            exe_name: "test.exe".to_owned(),
+            block_left_shift_toggle: true,
+            chat_open_vks: vec![],
+            console_vks: vec![],
+            strict_anticheat_fallback: false,
+            auto_return_to_english_on_send: true,
+        }));
+        s.in_game_chat = true;
+        s.mode = InputMode::Chinese;
+        let left_shift_down = KeyEvent {
+            virtual_key: VK_SHIFT,
+            scan_code: 0x2A,
+            modifiers: modifiers::SHIFT,
+            is_key_up: false,
+        };
+        let left_shift_up = KeyEvent {
+            virtual_key: VK_SHIFT,
+            scan_code: 0x2A,
+            modifiers: 0,
+            is_key_up: true,
+        };
+        let _ = tsf_dispatch(&mut s, left_shift_down);
+        let _ = tsf_dispatch(&mut s, left_shift_up);
+        assert_eq!(s.mode(), InputMode::Chinese);
+    }
+
+    #[test]
+    fn shift_long_hold_does_not_toggle() {
+        let lex = Arc::new(Lexicon::starter());
+        let mut s = InputSession::new(lex, InputMode::Chinese);
+
+        // Long Shift hold (>550ms, e.g. Shift+Click selection) must NOT toggle mode.
+        assert!(!s.observe_test_key(key_down(VK_SHIFT)));
+        s.shift_down_at = Some(std::time::Instant::now() - std::time::Duration::from_millis(620));
+        assert!(!s.observe_test_key(key_up(VK_SHIFT)));
+        assert_eq!(s.mode(), InputMode::Chinese);
+
+        // Normal crisp Shift tap still toggles cleanly.
+        assert!(!s.observe_test_key(key_down(VK_SHIFT)));
+        assert!(!s.observe_test_key(key_up(VK_SHIFT)));
+        assert_eq!(s.mode(), InputMode::English);
     }
 }

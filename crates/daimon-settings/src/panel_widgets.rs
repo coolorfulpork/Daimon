@@ -5,7 +5,7 @@
 //! preview, and zeroized pure-D2D text inputs.
 
 use crate::emblem;
-use crate::panel_math::{approach, saturate, RectF};
+use crate::panel_math::{approach, ease_rise, saturate, AmbientMoteField, AstrolabeRig, RectF};
 use crate::panel_theme::{fade, lerp_color, with_alpha, PanelTheme, UiSkin};
 use crate::settings_store::zeroize_string;
 use std::f32::consts::PI;
@@ -205,12 +205,117 @@ pub fn draw_ripple(
     th: &PanelTheme,
 ) {
     let base = host.w.max(host.h);
-    let r = t01 * base * 1.7 * 0.5;
-    if r <= 0.0 {
+    let t = saturate(t01);
+    let r = t * base * 1.72 * 0.5;
+    if r <= 0.5 {
         return;
     }
-    let a = (1.0 - t01) * 0.9;
-    soft_blob(ctx, center, r, fade(th.ripple, a), 10);
+    let fade_out = (1.0 - t) * (1.0 - t * 0.35);
+    // Soft center radial liquid bloom
+    soft_blob(ctx, center, r * 0.85, fade(th.ripple, fade_out * 0.55), 10);
+    // Dual-ring liquid refraction shockwave (sharp outer specular crest + lagging inner bloom)
+    let r_inner = ((t - 0.14).max(0.0)) * base * 1.62 * 0.5;
+    unsafe {
+        let outer_c = D2D1_COLOR_F {
+            r: if th.night { 1.0 } else { th.accent_a.r },
+            g: if th.night { 0.97 } else { th.accent_a.g },
+            b: if th.night { 1.0 } else { th.accent_a.b },
+            a: (1.0 - t) * (if th.night { 0.42 } else { 0.28 }),
+        };
+        if let Ok(br) = ctx.CreateSolidColorBrush(&outer_c, None) {
+            ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: center.0, y: center.1 },
+                    radiusX: r,
+                    radiusY: r,
+                },
+                &br,
+                1.6 - 0.7 * t,
+                None,
+            );
+        }
+        if r_inner > 1.0 {
+            let inner_c = fade(th.accent_a, (1.0 - t) * 0.36);
+            if let Ok(br2) = ctx.CreateSolidColorBrush(&inner_c, None) {
+                ctx.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: center.0, y: center.1 },
+                        radiusX: r_inner,
+                        radiusY: r_inner,
+                    },
+                    &br2,
+                    2.4 - 1.1 * t,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+/// Renders zero-allocation ambient orbital light motes clipped cleanly inside `bounds`.
+pub fn draw_ambient_motes(
+    factory: &ID2D1Factory1,
+    ctx: &ID2D1DeviceContext,
+    field: &AmbientMoteField,
+    bounds: RectF,
+    th: &PanelTheme,
+    ga: f32,
+    s: f32,
+) {
+    if ga <= 0.01 || bounds.w < 20.0 || bounds.h < 20.0 {
+        return;
+    }
+    unsafe {
+        ctx.PushAxisAlignedClip(&bounds.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
+    let scale_a = if th.night { 0.58 } else { 0.36 } * ga;
+    for (i, m) in field.motes.iter().enumerate() {
+        let px = if m.x == 0.0 && m.y == 0.0 {
+            bounds.x + m.anchor_u * bounds.w
+        } else {
+            m.x
+        };
+        let py = if m.x == 0.0 && m.y == 0.0 {
+            bounds.y + m.anchor_v * bounds.h
+        } else {
+            m.y
+        };
+        let twinkle = 0.58 + 0.42 * (field.time * (1.2 + m.orbit_spd) + m.phase).sin();
+        let alpha = (m.alpha_base * twinkle * scale_a).clamp(0.0, 0.72);
+        if alpha <= 0.015 {
+            continue;
+        }
+        let col = if i % 4 == 0 {
+            th.gold
+        } else if i % 3 == 0 {
+            th.accent_a
+        } else if th.night {
+            D2D1_COLOR_F { r: 0.96, g: 0.94, b: 1.0, a: 1.0 }
+        } else {
+            D2D1_COLOR_F { r: 0.58, g: 0.40, b: 0.16, a: 1.0 }
+        };
+        let r_pt = m.radius * s;
+        if i % 7 == 0 && r_pt >= 1.5 * s {
+            fill_sparkle_star4(factory, ctx, px, py, r_pt * 2.1, r_pt * 0.58, fade(col, alpha * 0.92));
+        } else {
+            soft_blob(ctx, (px, py), r_pt * 2.6, fade(col, alpha * 0.45), 3);
+            unsafe {
+                if let Ok(br) = ctx.CreateSolidColorBrush(&fade(col, alpha), None) {
+                    ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: px, y: py },
+                            radiusX: r_pt * 0.68,
+                            radiusY: r_pt * 0.68,
+                        },
+                        &br,
+                    );
+                }
+            }
+        }
+    }
+    unsafe {
+        ctx.PopAxisAlignedClip();
+    }
 }
 
 pub fn draw_text(
@@ -243,6 +348,7 @@ pub fn draw_text(
     }
 }
 
+#[allow(dead_code)]
 pub fn draw_text_spaced(
     ctx: &ID2D1DeviceContext,
     dwrite: &IDWriteFactory,
@@ -368,23 +474,34 @@ pub fn draw_spring_switch(
         fill_round_rect(ctx, r, rr, D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.05 * ga });
     }
 
-    let knob_h = r.h - 6.0 * s;
-    let knob_w = knob_h + 2.0 * s * press;
+    let base_h = r.h - 6.0 * s;
+    let vel_stretch = (vel.abs() * 0.055).min(0.42);
+    let knob_w = base_h * (1.0 + vel_stretch) + 2.2 * s * press;
+    let knob_h = base_h * (1.0 - vel_stretch * 0.24);
     let margin = 3.0 * s;
-    let travel = r.w - margin * 2.0 - knob_h;
-    let kx = r.x + margin + travel * *anim;
+    let travel = r.w - margin * 2.0 - base_h;
+    let center_x = r.x + margin + base_h * 0.5 + travel * *anim;
+    let kx = center_x - knob_w * 0.5;
     let ky = r.y + (r.h - knob_h) * 0.5;
     let krect = RectF::new(kx, ky, knob_w, knob_h);
 
     soft_blob(
         ctx,
-        (kx + knob_w * 0.5, ky + knob_h * 0.5 + 2.0 * s),
-        knob_h * 0.78,
+        (center_x, ky + knob_h * 0.5 + 2.0 * s),
+        base_h * 0.78,
         D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.48 * ga },
         8,
     );
     let knob_col = fade(lerp_color(th.knob, th.knob_on, t), ga);
     fill_round_rect(ctx, krect, knob_h * 0.5, knob_col);
+    // Crisp specular inner core glint inside thumb
+    let inner_r = RectF::new(kx + 1.5 * s, ky + 1.0 * s, (knob_w - 3.0 * s).max(2.0), (knob_h * 0.46).max(2.0));
+    fill_round_rect(
+        ctx,
+        inner_r,
+        inner_r.h * 0.5,
+        D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: (0.28 + 0.14 * t) * ga },
+    );
 }
 
 /// Leibox liquid-glass slider: clean pill track with a morphing thumb that sits
@@ -469,6 +586,33 @@ pub fn draw_glass_slider(
     };
     draw_accent_fill(x0, track_w, track_h, fill_x, ga);
 
+    // 2b. Traveling luminous sheen crest along filled track when hovered/dragged
+    if (hovered || active) && fill_x > x0 + 12.0 * s {
+        let fw = (fill_x - x0).max(track_h);
+        let travel_u = ((value * 0.37 + stretch * 1.4).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+        let sx = x0 + fw * travel_u;
+        let sw = (fw * 0.34).clamp(12.0 * s, 44.0 * s);
+        let sheen_r = RectF::new((sx - sw * 0.5).max(x0), cy - track_h * 0.5, sw.min(fw), track_h);
+        let sheen_a = if active { 0.42 } else { 0.22 } * ga;
+        let rt: &ID2D1RenderTarget = ctx;
+        let s_stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
+            D2D1_GRADIENT_STOP { position: 0.5, color: D2D1_COLOR_F { r: 1.0, g: 0.98, b: 1.0, a: sheen_a } },
+            D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
+        ];
+        unsafe {
+            if let Ok(col) = rt.CreateGradientStopCollection(&s_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F { x: sheen_r.x, y: cy },
+                    endPoint: D2D_POINT_2F { x: sheen_r.x + sheen_r.w, y: cy },
+                };
+                if let Ok(br) = ctx.CreateLinearGradientBrush(&props, None, &col) {
+                    ctx.FillRoundedRectangle(&sheen_r.rounded(track_h * 0.5), &br);
+                }
+            }
+        }
+    }
+
     // 3. Morphing Leibox Liquid-Glass Pill Thumb (frosted white pill -> wide clear lens)
     let press_raw = press.clamp(-0.12, 1.15);
     let pc = saturate(press_raw);
@@ -549,23 +693,14 @@ pub fn draw_glass_slider(
                     D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.16 * clear * ga },
                     fringe_w,
                 );
-                // Chromatic cyan (left) & crimson/amber (right) edge glints
-                let rt: &ID2D1RenderTarget = ctx;
-                let stops_disp = [
-                    D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 0.48, g: 0.88, b: 1.0, a: 0.52 * clear * ga } },
-                    D2D1_GRADIENT_STOP { position: 0.22, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
-                    D2D1_GRADIENT_STOP { position: 0.78, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 1.0, g: 0.46, b: 0.58, a: 0.48 * clear * ga } },
-                ];
-                if let Ok(col) = rt.CreateGradientStopCollection(&stops_disp, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
-                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: lens.x, y: cy },
-                        endPoint: D2D_POINT_2F { x: lens.x + lens.w, y: cy },
-                    };
-                    if let Ok(br) = ctx.CreateLinearGradientBrush(&props, None, &col) {
-                        ctx.DrawRoundedRectangle(&lens.rounded(lr), &br, 2.0 * s, None);
-                    }
-                }
+                // Clean monochrome specular inner rim (no chromatic dispersion)
+                stroke_round_rect(
+                    ctx,
+                    RectF::new(lens.x + 1.0 * s, lens.y + 1.0 * s, lens.w - 2.0 * s, lens.h - 2.0 * s),
+                    (lr - 1.0 * s).max(1.0),
+                    D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.28 * clear * ga },
+                    1.2 * s,
+                );
 
                 // Bright bottom caustic bounce inside lens
                 if let Some(bg) = make_vgrad(
@@ -1043,7 +1178,7 @@ pub fn draw_glass_sheen(
     }
 }
 
-/// Crisp dual-bevel crystal-cut border with cursor-reactive specular rim glint.
+/// Crisp dual-bevel glass border with neutral monochrome cursor-tracking specular glint.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_crystal_border(
     factory: &ID2D1Factory1,
@@ -1051,7 +1186,7 @@ pub fn draw_crystal_border(
     r: RectF,
     radius: f32,
     th: &PanelTheme,
-    refract: bool,
+    specular_rim: bool,
     cursor_local: (f32, f32),
     ga: f32,
 ) {
@@ -1075,10 +1210,8 @@ pub fn draw_crystal_border(
             0.85,
         );
     }
-    // Cursor-tracking specular / prismatic rim glint
-    if refract && r.w > 24.0 && r.h > 24.0 {
-        let cx = r.x + r.w * 0.5;
-        let cy = r.y + r.h * 0.5;
+    // Cursor-tracking pure-white specular rim highlight (no chromatic tinting)
+    if specular_rim && r.w > 24.0 && r.h > 24.0 {
         let near_x = cursor_local.0.clamp(r.x - 40.0, r.x + r.w + 40.0);
         let near_y = cursor_local.1.clamp(r.y - 40.0, r.y + r.h + 40.0);
         let dist = ((cursor_local.0 - near_x.clamp(r.x, r.x + r.w)).powi(2)
@@ -1089,11 +1222,11 @@ pub fn draw_crystal_border(
             let rad_c = D2D_POINT_2F { x: near_x, y: near_y };
             let span = (r.w.min(r.h) * 0.55).max(40.0);
             let stops = [
-                D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 0.92, g: 0.97, b: 1.0, a: 0.55 * prox * ga } },
-                D2D1_GRADIENT_STOP { position: 0.45, color: fade(th.accent_rim, 0.36 * prox * ga) },
+                D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.46 * prox * ga } },
+                D2D1_GRADIENT_STOP { position: 0.5, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.14 * prox * ga } },
                 D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
             ];
-            let _ = (cx, cy, factory);
+            let _ = factory;
             unsafe {
                 if let Ok(col) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
                     let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
@@ -1103,7 +1236,7 @@ pub fn draw_crystal_border(
                         radiusY: span,
                     };
                     if let Ok(br) = ctx.CreateRadialGradientBrush(&props, None, &col) {
-                        ctx.DrawRoundedRectangle(&r.rounded(radius), &br, 1.45, None);
+                        ctx.DrawRoundedRectangle(&r.rounded(radius), &br, 1.35, None);
                     }
                 }
             }
@@ -1155,7 +1288,11 @@ pub fn fill_sparkle_star4(
 /// 270-degree orbital glass arc dial (25 radial ticks, counter-orbiting micro
 /// sparks, 35 MB threshold pin) with a live 48-sample flowing waveform well
 /// and pulsing radar beacon. Designed for 60/120/144fps VSync smoothness across
-/// `CrimsonObsidian`, `AmethystNight`, and `IvoryGold`.
+/// High-FPS "Celestial Armillary" (3D-projected astrolabe) & live telemetry
+/// dashboard combining three Z-sorted tilted 3D orbital rings, counter-rotating
+/// 48-tick horological vernier bezel, lunar eclipse corona, dynamic constellation
+/// tethers, click/syzygy shockwaves, orbital spark pool, 270-degree RAM gauge,
+/// and a zero-alloc 48-sample waveform oscilloscope. Zero chromatic refraction.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_memory_telemetry_panel(
     factory: &ID2D1Factory1,
@@ -1166,6 +1303,8 @@ pub fn draw_memory_telemetry_panel(
     fmt_sm: &IDWriteTextFormat,
     fmt_xs: &IDWriteTextFormat,
     card: RectF,
+    card_radius: f32,
+    astrolabe: &AstrolabeRig,
     display_mb: f32,
     history: &[f32],
     lat_us: u32,
@@ -1183,7 +1322,7 @@ pub fn draw_memory_telemetry_panel(
         th.ink3
     } else if mem_ok {
         if light {
-            D2D1_COLOR_F { r: 0.68, g: 0.12, b: 0.22, a: 1.0 }
+            D2D1_COLOR_F { r: 0.690, g: 0.110, b: 0.220, a: 1.0 }
         } else {
             th.accent_a
         }
@@ -1193,82 +1332,36 @@ pub fn draw_memory_telemetry_panel(
     let secondary_col = if !online {
         th.ink3
     } else if mem_ok {
-        if light {
-            D2D1_COLOR_F { r: 0.10, g: 0.56, b: 0.36, a: 1.0 }
-        } else {
-            th.success
-        }
+        lerp_color(th.accent_a, th.gold, if light { 0.35 } else { 0.28 })
     } else {
         th.accent_b
     };
+    let gold_col = if !online {
+        th.ink3
+    } else if light {
+        D2D1_COLOR_F { r: 0.596, g: 0.400, b: 0.102, a: 1.0 }
+    } else {
+        th.gold
+    };
+    let silver_col = if light {
+        D2D1_COLOR_F { r: 0.212, g: 0.149, b: 0.110, a: 1.0 }
+    } else {
+        D2D1_COLOR_F { r: 0.973, g: 0.957, b: 0.980, a: 1.0 }
+    };
     let pin_col = if light {
-        D2D1_COLOR_F { r: 0.541, g: 0.361, b: 0.078, a: 0.95 * ga }
+        D2D1_COLOR_F { r: 0.541, g: 0.361, b: 0.078, a: 0.96 * ga }
     } else {
-        fade(th.gold, 0.95 * ga)
+        fade(th.gold, 0.96 * ga)
     };
 
-    // ---------------------------------------------------------------- Left: Orbital Eclipse Arc Dial
-    let dial_w = 158.0 * s;
-    let dial_cx = card.x + 18.0 * s + dial_w * 0.5;
-    let dial_cy = card.y + card.h * 0.5 + 1.0 * s;
-    let r_outer = 68.0 * s;
-    let r_arc = 54.0 * s;
-
-    let disc_stops = if light {
-        [
-            D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 1.0, g: 0.99, b: 0.96, a: 0.92 * ga } },
-            D2D1_GRADIENT_STOP { position: 0.72, color: D2D1_COLOR_F { r: 0.92, g: 0.88, b: 0.82, a: 0.72 * ga } },
-            D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 0.82, g: 0.76, b: 0.68, a: 0.45 * ga } },
-        ]
-    } else {
-        [
-            D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 0.12, g: 0.08, b: 0.11, a: 0.65 * ga } },
-            D2D1_GRADIENT_STOP { position: 0.70, color: D2D1_COLOR_F { r: 0.04, g: 0.03, b: 0.05, a: 0.78 * ga } },
-            D2D1_GRADIENT_STOP { position: 1.0, color: fade(primary_col, if online { 0.16 * ga } else { 0.04 * ga }) },
-        ]
-    };
-    unsafe {
-        if let Ok(col) = rt.CreateGradientStopCollection(&disc_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
-            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                center: D2D_POINT_2F { x: dial_cx, y: dial_cy },
-                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: -r_outer * 0.22 },
-                radiusX: r_outer,
-                radiusY: r_outer,
-            };
-            if let Ok(br) = ctx.CreateRadialGradientBrush(&props, None, &col) {
-                ctx.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: dial_cx, y: dial_cy },
-                        radiusX: r_outer,
-                        radiusY: r_outer,
-                    },
-                    &br,
-                );
-            }
-        }
-        if let Ok(br) = ctx.CreateSolidColorBrush(&fade(th.hair, 0.90 * ga), None) {
-            ctx.DrawEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: dial_cx, y: dial_cy },
-                    radiusX: r_outer,
-                    radiusY: r_outer,
-                },
-                &br,
-                1.0,
-                None,
-            );
-            ctx.DrawEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: dial_cx, y: dial_cy },
-                    radiusX: r_arc - 12.0 * s,
-                    radiusY: r_arc - 12.0 * s,
-                },
-                &br,
-                0.8,
-                None,
-            );
-        }
-    }
+    // ---------------------------------------------------------------- Left: 3D Celestial Armillary ("浑天星轨仪")
+    let dial_w = 178.0 * s;
+    let dial_cx = card.x + 14.0 * s + dial_w * 0.5;
+    let dial_cy = card.y + card.h * 0.5;
+    let r_outer = 66.0 * s;
+    let r_disc = 59.0 * s;
+    let r_arc = 49.0 * s;
+    let r_inner = 36.0 * s;
 
     let draw_arc = |rad: f32, a0: f32, a1: f32, width: f32, col: D2D1_COLOR_F| unsafe {
         if a1 <= a0 + 0.004 || col.a <= 0.002 {
@@ -1276,7 +1369,7 @@ pub fn draw_memory_telemetry_panel(
         }
         let segs = (((a1 - a0) * 18.0).ceil() as usize).clamp(8, 72);
         let base_factory: &ID2D1Factory = factory;
-        let (Ok(geom), Ok(br), Ok(ss)) = (
+        let (Ok(geom), Ok(abr), Ok(ss)) = (
             factory.CreatePathGeometry(),
             ctx.CreateSolidColorBrush(&col, None),
             base_factory.CreateStrokeStyle(
@@ -1307,41 +1400,476 @@ pub fn draw_memory_telemetry_panel(
             }
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
             if sink.Close().is_ok() {
-                ctx.DrawGeometry(&geom, &br, width, &ss);
+                ctx.DrawGeometry(&geom, &abr, width, &ss);
             }
         }
     };
 
+    // Stack-allocated 3D orbit buffers (zero heap allocations per frame)
+    const RING_SEGS: usize = 56;
+    const RING_PTS: usize = RING_SEGS + 1;
+    let mut ring_pts = [[(0.0_f32, 0.0_f32, 0.0_f32); RING_PTS]; 3];
+    let mut sat_pts = [(0.0_f32, 0.0_f32, 0.0_f32); 6];
+    let mut sat_is_gold = [false; 6];
+    let gx = astrolabe.gimbal_x.x;
+    let gy = astrolabe.gimbal_y.x;
+    let tau = std::f32::consts::TAU;
+    for (oi, orb) in astrolabe.orbits.iter().enumerate() {
+        let unfold = ease_rise(((astrolabe.ignition - 0.08 * oi as f32) / 0.72).clamp(0.0, 1.0));
+        for k in 0..RING_PTS {
+            let theta = tau * (k as f32 / RING_SEGS as f32);
+            ring_pts[oi][k] = orb.project_point(theta, gx, gy, unfold, r_outer);
+        }
+        sat_pts[oi * 2] = orb.project_point(orb.sat_angle, gx, gy, unfold, r_outer);
+        sat_pts[oi * 2 + 1] =
+            orb.project_point(orb.sat_angle + orb.sat2_offset, gx, gy, unfold, r_outer);
+        sat_is_gold[oi * 2] = orb.is_gold;
+        sat_is_gold[oi * 2 + 1] = oi == 0;
+    }
+
+    let orbit_color = |oi: usize| -> D2D1_COLOR_F {
+        match oi {
+            0 => gold_col,
+            1 => primary_col,
+            _ => if light { lerp_color(gold_col, silver_col, 0.45) } else { silver_col },
+        }
+    };
+
+    // Clip entire 3D Armillary inside rounded card bounds
+    let mut clip_pushed = false;
+    let mut layer_params: Option<D2D1_LAYER_PARAMETERS> = None;
+    unsafe {
+        if let (Ok(clip_g), Ok(layer)) = (
+            factory.CreateRoundedRectangleGeometry(&card.rounded(card_radius)),
+            ctx.CreateLayer(None),
+        ) {
+            let lp = D2D1_LAYER_PARAMETERS {
+                contentBounds: card.to_d2d(),
+                geometricMask: ManuallyDrop::new(clip_g.cast::<ID2D1Geometry>().ok()),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            ID2D1RenderTarget::PushLayer(ctx, &lp, &layer);
+            layer_params = Some(lp);
+            clip_pushed = true;
+        }
+    }
+
+    // Single reused solid brush for all hot loops (ticks, 3D segments, tethers, sparks)
+    let brush = unsafe { ctx.CreateSolidColorBrush(&fade(th.hair, ga), None) }.ok();
+
+    let draw_orbit_hemisphere = |front: bool| {
+        let Some(ref br) = brush else { return; };
+        let ign_fade = ease_rise((astrolabe.ignition / 0.55).clamp(0.0, 1.0));
+        for oi in 0..3 {
+            let base_c = orbit_color(oi);
+            let hover_boost = 1.0 + 0.22 * astrolabe.hover_energy;
+            let pts = &ring_pts[oi];
+            for k in 0..RING_SEGS {
+                let p0 = pts[k];
+                let p1 = pts[k + 1];
+                let mz = (p0.2 + p1.2) * 0.5;
+                if (mz >= 0.0) != front {
+                    continue;
+                }
+                let depth_t = ((mz + 1.2) / 2.4).clamp(0.0, 1.0);
+                let (alpha, width) = if front {
+                    let a = (0.68 + 0.30 * depth_t) * hover_boost * ign_fade * ga;
+                    let w = (1.25 + (if oi == 0 { 0.80 } else if oi == 1 { 0.62 } else { 0.40 }) * depth_t) * s;
+                    (a.min(0.98), w)
+                } else {
+                    let a = (0.20 + 0.24 * depth_t) * ign_fade * ga;
+                    let w = (0.85 + 0.40 * depth_t) * s;
+                    (a, w)
+                };
+                unsafe {
+                    br.SetColor(&fade(base_c, alpha));
+                    ctx.DrawLine(
+                        D2D_POINT_2F { x: dial_cx + p0.0, y: dial_cy + p0.1 },
+                        D2D_POINT_2F { x: dial_cx + p1.0, y: dial_cy + p1.1 },
+                        br,
+                        width,
+                        None,
+                    );
+                    if front && oi < 2 {
+                        let hilite = if light {
+                            fade(D2D1_COLOR_F { r: 1.0, g: 0.96, b: 0.88, a: 1.0 }, 0.34 * depth_t * ign_fade * ga)
+                        } else {
+                            fade(D2D1_COLOR_F { r: 1.0, g: 0.99, b: 1.0, a: 1.0 }, 0.42 * depth_t * ign_fade * ga)
+                        };
+                        br.SetColor(&hilite);
+                        ctx.DrawLine(
+                            D2D_POINT_2F { x: dial_cx + p0.0, y: dial_cy + p0.1 },
+                            D2D_POINT_2F { x: dial_cx + p1.0, y: dial_cy + p1.1 },
+                            br,
+                            (width * 0.34).max(0.5),
+                            None,
+                        );
+                    }
+                }
+            }
+
+            // Ecliptic vernier pips on Orbit 0 (every 7th point)
+            if oi == 0 {
+                for k in (0..RING_SEGS).step_by(7) {
+                    let p = pts[k];
+                    if (p.2 >= 0.0) != front {
+                        continue;
+                    }
+                    let rad_pip = if front { 1.9 * s } else { 1.2 * s };
+                    let pip_a = if front { 0.90 } else { 0.34 } * ign_fade * ga;
+                    unsafe {
+                        br.SetColor(&fade(gold_col, pip_a));
+                        ctx.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: dial_cx + p.0, y: dial_cy + p.1 },
+                                radiusX: rad_pip,
+                                radiusY: rad_pip,
+                            },
+                            br,
+                        );
+                    }
+                }
+            }
+
+            // 10-segment tapered feathered comet tails behind primary & companion satellites
+            let orb = &astrolabe.orbits[oi];
+            let unfold = ease_rise(((astrolabe.ignition - 0.08 * oi as f32) / 0.72).clamp(0.0, 1.0));
+            let dir = orb.sat_speed.signum();
+            let tail_span = if oi == 0 { 1.38 } else if oi == 1 { 1.18 } else { 0.95 };
+            for sat_sub in 0..2 {
+                let base_ang = if sat_sub == 0 { orb.sat_angle } else { orb.sat_angle + orb.sat2_offset };
+                let tail_col = if sat_sub == 0 { base_c } else { secondary_col };
+                let mut prev = orb.project_point(base_ang, gx, gy, unfold, r_outer);
+                for seg in 1..=10 {
+                    let t = seg as f32 / 10.0;
+                    let ang = base_ang - dir * tail_span * t;
+                    let cur = orb.project_point(ang, gx, gy, unfold, r_outer);
+                    let mz = (prev.2 + cur.2) * 0.5;
+                    if (mz >= 0.0) == front {
+                        let fade_k = (1.0 - t) * (1.0 - t);
+                        let a = (if front { 0.88 } else { 0.34 }) * fade_k * ign_fade * ga;
+                        let w = (if front { 2.6 } else { 1.5 }) * (0.35 + 0.65 * (1.0 - t)) * s;
+                        if a > 0.008 {
+                            unsafe {
+                                br.SetColor(&fade(tail_col, a));
+                                ctx.DrawLine(
+                                    D2D_POINT_2F { x: dial_cx + prev.0, y: dial_cy + prev.1 },
+                                    D2D_POINT_2F { x: dial_cx + cur.0, y: dial_cy + cur.1 },
+                                    br,
+                                    w,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    prev = cur;
+                }
+            }
+        }
+    };
+
+    let draw_satellites_hemisphere = |front: bool| {
+        let Some(ref br) = brush else { return; };
+        let ign_fade = ease_rise((astrolabe.ignition / 0.6).clamp(0.0, 1.0));
+        for si in 0..6 {
+            let p = sat_pts[si];
+            if (p.2 >= 0.0) != front {
+                continue;
+            }
+            let sx = dial_cx + p.0;
+            let sy = dial_cy + p.1;
+            let is_primary = si % 2 == 0;
+            let oi = si / 2;
+            let col = if sat_is_gold[si] { gold_col } else { orbit_color(oi) };
+            if !front {
+                unsafe {
+                    br.SetColor(&fade(col, 0.34 * ign_fade * ga));
+                    let rr = (if is_primary { 2.4 } else { 1.6 }) * s;
+                    ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: sx, y: sy },
+                            radiusX: rr,
+                            radiusY: rr,
+                        },
+                        br,
+                    );
+                }
+                continue;
+            }
+
+            if oi == 0 && is_primary {
+                // Miniature glowing Crescent Moon (outer filled disc + offset eclipse cutout)
+                let mr = 4.6 * s;
+                soft_blob(ctx, (sx, sy), 11.0 * s, fade(gold_col, 0.42 * ign_fade * ga), 6);
+                unsafe {
+                    br.SetColor(&fade(gold_col, 0.98 * ign_fade * ga));
+                    ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: sx, y: sy },
+                            radiusX: mr,
+                            radiusY: mr,
+                        },
+                        br,
+                    );
+                    let cut_col = if light {
+                        D2D1_COLOR_F { r: 0.96, g: 0.93, b: 0.88, a: 0.96 * ign_fade * ga }
+                    } else {
+                        D2D1_COLOR_F { r: 0.06, g: 0.03, b: 0.06, a: 0.95 * ign_fade * ga }
+                    };
+                    br.SetColor(&cut_col);
+                    ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: sx + mr * 0.42, y: sy - mr * 0.24 },
+                            radiusX: mr * 0.82,
+                            radiusY: mr * 0.82,
+                        },
+                        br,
+                    );
+                }
+            } else if oi == 1 && is_primary {
+                // Razor-sharp 4-point concave Sparkle Star + white specular core
+                soft_blob(ctx, (sx, sy), 9.5 * s, fade(primary_col, 0.42 * ign_fade * ga), 5);
+                fill_sparkle_star4(
+                    factory,
+                    ctx,
+                    sx,
+                    sy,
+                    6.0 * s,
+                    1.65 * s,
+                    fade(primary_col, 0.96 * ign_fade * ga),
+                );
+                fill_sparkle_star4(
+                    factory,
+                    ctx,
+                    sx,
+                    sy,
+                    3.2 * s,
+                    0.9 * s,
+                    D2D1_COLOR_F { r: 1.0, g: 0.98, b: 0.99, a: (if light { 0.72 } else { 0.96 }) * ign_fade * ga },
+                );
+            } else {
+                // Crisp pearl/gold starlight bead
+                let rr = (if is_primary { 2.8 } else { 2.0 }) * s;
+                soft_blob(ctx, (sx, sy), rr * 3.1, fade(col, 0.36 * ign_fade * ga), 5);
+                unsafe {
+                    br.SetColor(&fade(col, 0.94 * ign_fade * ga));
+                    ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: sx, y: sy },
+                            radiusX: rr,
+                            radiusY: rr,
+                        },
+                        br,
+                    );
+                    br.SetColor(&D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 0.99,
+                        b: 1.0,
+                        a: (if light { 0.65 } else { 0.95 }) * ign_fade * ga,
+                    });
+                    ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: sx, y: sy },
+                            radiusX: rr * 0.46,
+                            radiusY: rr * 0.46,
+                        },
+                        br,
+                    );
+                }
+            }
+        }
+    };
+
+    // LAYER 1: Ambient Nebula
+    soft_blob(
+        ctx,
+        (dial_cx, dial_cy),
+        r_outer * 1.40,
+        fade(primary_col, if online { if light { 0.14 } else { 0.24 } } else { 0.05 } * ga),
+        10,
+    );
+    soft_blob(
+        ctx,
+        (dial_cx + 22.0 * s, dial_cy - 18.0 * s),
+        r_outer * 0.96,
+        fade(gold_col, if online { if light { 0.10 } else { 0.16 } } else { 0.03 } * ga),
+        8,
+    );
+
+    // LAYER 2: Back Hemisphere 3D Tilted Armillary Orbits (z < 0.0)
+    draw_orbit_hemisphere(false);
+    draw_satellites_hemisphere(false);
+
+    // LAYER 3: Counter-Rotating Horological Vernier Rete & Eclipse Telemetry Core
+    if let Some(ref br) = brush {
+        // Outer watchmaker bezel ring + 48 cascading rotating ticks
+        unsafe {
+            br.SetColor(&fade(if light { silver_col } else { th.hair }, if light { 0.24 } else { 0.92 } * ga));
+            ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: dial_cx, y: dial_cy },
+                    radiusX: r_outer,
+                    radiusY: r_outer,
+                },
+                br,
+                1.0,
+                None,
+            );
+        }
+        for i in 0..48 {
+            let reveal_t = ((astrolabe.ignition * 1.18) - i as f32 / 48.0).clamp(0.0, 1.0);
+            if reveal_t <= 0.01 {
+                continue;
+            }
+            let ang = astrolabe.outer_vernier_angle + tau * (i as f32 / 48.0);
+            let is_major = i % 12 == 0;
+            let is_med = !is_major && i % 4 == 0;
+            let len = if is_major { 6.2 } else if is_med { 4.2 } else { 2.4 } * s * reveal_t;
+            let r1 = r_outer + 0.5 * s;
+            let r0 = r1 - len;
+            let tcol = if is_major {
+                fade(gold_col, (if light { 0.78 } else { 0.85 }) * reveal_t * ga)
+            } else if light {
+                fade(silver_col, (if is_med { 0.42 } else { 0.22 }) * reveal_t * ga)
+            } else {
+                fade(silver_col, (if is_med { 0.36 } else { 0.16 }) * reveal_t * ga)
+            };
+            unsafe {
+                br.SetColor(&tcol);
+                let (sa, ca) = ang.sin_cos();
+                ctx.DrawLine(
+                    D2D_POINT_2F { x: dial_cx + ca * r0, y: dial_cy + sa * r0 },
+                    D2D_POINT_2F { x: dial_cx + ca * r1, y: dial_cy + sa * r1 },
+                    br,
+                    if is_major { 1.35 } else if is_med { 1.0 } else { 0.7 },
+                    None,
+                );
+            }
+        }
+        // 4 cardinal diamond vernier pointers
+        let dp_r = r_outer + 3.5 * s;
+        let dp_sz = 3.0 * s;
+        unsafe {
+            br.SetColor(&fade(gold_col, (if light { 0.88 } else { 0.92 }) * ga));
+            for c in 0..4 {
+                let ang = astrolabe.outer_vernier_angle + c as f32 * (PI * 0.5);
+                let (sa, ca) = ang.sin_cos();
+                let cx = dial_cx + ca * dp_r;
+                let cy = dial_cy + sa * dp_r;
+                let tx = -sa;
+                let ty = ca;
+                if let Ok(dg) = factory.CreatePathGeometry() {
+                    if let Ok(sink) = dg.Open() {
+                        sink.BeginFigure(D2D_POINT_2F { x: cx + ca * dp_sz, y: cy + sa * dp_sz }, D2D1_FIGURE_BEGIN_FILLED);
+                        sink.AddLine(D2D_POINT_2F { x: cx + tx * (dp_sz * 0.58), y: cy + ty * (dp_sz * 0.58) });
+                        sink.AddLine(D2D_POINT_2F { x: cx - ca * dp_sz, y: cy - sa * dp_sz });
+                        sink.AddLine(D2D_POINT_2F { x: cx - tx * (dp_sz * 0.58), y: cy - ty * (dp_sz * 0.58) });
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        if sink.Close().is_ok() {
+                            ctx.FillGeometry(&dg, br, None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Recessed eclipse disc
+    let disc_stops = if light {
+        [
+            D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 1.0, g: 0.99, b: 0.96, a: 0.95 * ga } },
+            D2D1_GRADIENT_STOP { position: 0.72, color: D2D1_COLOR_F { r: 0.93, g: 0.89, b: 0.83, a: 0.82 * ga } },
+            D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 0.84, g: 0.77, b: 0.69, a: 0.58 * ga } },
+        ]
+    } else {
+        [
+            D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 0.11, g: 0.07, b: 0.10, a: 0.82 * ga } },
+            D2D1_GRADIENT_STOP { position: 0.72, color: D2D1_COLOR_F { r: 0.035, g: 0.025, b: 0.045, a: 0.88 * ga } },
+            D2D1_GRADIENT_STOP { position: 1.0, color: fade(primary_col, if online { 0.22 * ga } else { 0.05 * ga }) },
+        ]
+    };
+    unsafe {
+        if let Ok(col) = rt.CreateGradientStopCollection(&disc_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: D2D_POINT_2F { x: dial_cx, y: dial_cy },
+                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: -r_disc * 0.22 },
+                radiusX: r_disc,
+                radiusY: r_disc,
+            };
+            if let Ok(rbr) = ctx.CreateRadialGradientBrush(&props, None, &col) {
+                ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: dial_cx, y: dial_cy },
+                        radiusX: r_disc,
+                        radiusY: r_disc,
+                    },
+                    &rbr,
+                );
+            }
+        }
+    }
+
+    // Rotating asymmetric Lunar Eclipse Corona along r_disc - 1.5 * s
+    let ca0 = astrolabe.inner_corona_angle;
+    draw_arc(
+        r_disc - 1.5 * s,
+        ca0,
+        ca0 + 1.85,
+        2.0 * s,
+        fade(gold_col, if online { if light { 0.56 } else { 0.68 } } else { 0.18 } * ga),
+    );
+    draw_arc(
+        r_disc - 1.5 * s,
+        ca0 + 0.35,
+        ca0 + 1.25,
+        1.1 * s,
+        fade(if light { primary_col } else { silver_col }, if online { 0.72 } else { 0.20 } * ga),
+    );
+    draw_arc(
+        r_disc - 1.5 * s,
+        ca0 + PI + 0.25,
+        ca0 + PI + 1.10,
+        1.4 * s,
+        fade(primary_col, if online { if light { 0.42 } else { 0.52 } } else { 0.14 } * ga),
+    );
+
+    // 270-degree RAM telemetry gauge
     let start_ang = 135.0_f32.to_radians();
     let total_sweep = 270.0_f32.to_radians();
     let track_col = if light {
-        D2D1_COLOR_F { r: 0.24, g: 0.18, b: 0.14, a: 0.14 * ga }
+        D2D1_COLOR_F { r: 0.24, g: 0.18, b: 0.14, a: 0.15 * ga }
     } else {
-        D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.10 * ga }
+        D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.11 * ga }
     };
-    draw_arc(r_arc, start_ang, start_ang + total_sweep, 7.5 * s, track_col);
+    draw_arc(r_arc, start_ang, start_ang + total_sweep, 7.0 * s, track_col);
 
-    for i in 0..=24 {
-        let frac = i as f32 / 24.0;
-        let ang = start_ang + total_sweep * frac;
-        let is_redline = i == 17;
-        let is_major = i % 6 == 0 || is_redline;
-        let r0 = r_outer - (if is_major { 8.5 } else { 5.0 }) * s;
-        let r1 = r_outer - 2.0 * s;
-        let tcol = if is_redline {
-            pin_col
-        } else if light {
-            D2D1_COLOR_F { r: 0.28, g: 0.22, b: 0.18, a: (if is_major { 0.42 } else { 0.18 }) * ga }
-        } else {
-            D2D1_COLOR_F { r: 1.0, g: 0.96, b: 0.98, a: (if is_major { 0.36 } else { 0.14 }) * ga }
-        };
-        unsafe {
-            if let Ok(br) = ctx.CreateSolidColorBrush(&tcol, None) {
+    if let Some(ref br) = brush {
+        for i in 0..=24 {
+            let frac = i as f32 / 24.0;
+            let ang = start_ang + total_sweep * frac;
+            let is_redline = i == 17;
+            let is_major = i % 6 == 0 || is_redline;
+            let r0 = r_arc + 4.5 * s;
+            let r1 = r_arc + (if is_redline { 8.8 } else if is_major { 7.5 } else { 6.2 }) * s;
+            let tcol = if is_redline {
+                pin_col
+            } else if light {
+                D2D1_COLOR_F { r: 0.28, g: 0.22, b: 0.18, a: (if is_major { 0.46 } else { 0.20 }) * ga }
+            } else {
+                D2D1_COLOR_F { r: 1.0, g: 0.96, b: 0.98, a: (if is_major { 0.40 } else { 0.16 }) * ga }
+            };
+            unsafe {
+                br.SetColor(&tcol);
+                let (sa, ca) = ang.sin_cos();
                 ctx.DrawLine(
-                    D2D_POINT_2F { x: dial_cx + ang.cos() * r0, y: dial_cy + ang.sin() * r0 },
-                    D2D_POINT_2F { x: dial_cx + ang.cos() * r1, y: dial_cy + ang.sin() * r1 },
-                    &br,
-                    if is_redline { 1.8 } else if is_major { 1.2 } else { 0.8 },
+                    D2D_POINT_2F { x: dial_cx + ca * r0, y: dial_cy + sa * r0 },
+                    D2D_POINT_2F { x: dial_cx + ca * r1, y: dial_cy + sa * r1 },
+                    br,
+                    if is_redline { 1.8 } else if is_major { 1.1 } else { 0.7 },
                     None,
                 );
             }
@@ -1353,34 +1881,182 @@ pub fn draw_memory_telemetry_panel(
     } else {
         0.03
     };
-    let end_ang = start_ang + total_sweep * ratio;
+    let reveal_k = astrolabe.ring_reveal.x.clamp(0.0, 1.05);
+    let end_ang = start_ang + total_sweep * (ratio * reveal_k).clamp(0.01, 1.0);
     if online {
         let pulse = 0.86 + 0.14 * (phase * 2.4).sin();
-        draw_arc(r_arc, start_ang, end_ang, 15.0 * s, fade(primary_col, 0.14 * pulse * ga));
-        draw_arc(r_arc, start_ang, end_ang, 9.5 * s, fade(primary_col, 0.32 * pulse * ga));
-        draw_arc(r_arc, start_ang, end_ang, 6.2 * s, fade(secondary_col, 0.96 * ga));
-        draw_arc(r_arc, start_ang, end_ang, 2.2 * s, D2D1_COLOR_F { r: 1.0, g: 0.98, b: 0.98, a: 0.65 * ga });
+        draw_arc(r_arc, start_ang, end_ang, 13.5 * s, fade(primary_col, 0.15 * pulse * ga));
+        draw_arc(r_arc, start_ang, end_ang, 8.8 * s, fade(primary_col, 0.34 * pulse * ga));
+        draw_arc(r_arc, start_ang, end_ang, 5.8 * s, fade(secondary_col, 0.96 * ga));
+        draw_arc(r_arc, start_ang, end_ang, 2.0 * s, D2D1_COLOR_F { r: 1.0, g: 0.98, b: 0.98, a: 0.68 * ga });
 
         let tx = dial_cx + end_ang.cos() * r_arc;
         let ty = dial_cy + end_ang.sin() * r_arc;
-        soft_blob(ctx, (tx, ty), 10.5 * s * pulse, fade(secondary_col, 0.45 * ga), 6);
-        unsafe {
-            if let Ok(br) = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.95 * ga }, None) {
-                ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: tx, y: ty }, radiusX: 2.6 * s, radiusY: 2.6 * s }, &br);
+        soft_blob(ctx, (tx, ty), 9.5 * s * pulse, fade(secondary_col, 0.48 * ga), 6);
+        if let Some(ref br) = brush {
+            unsafe {
+                br.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.96 * ga });
+                ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: tx, y: ty }, radiusX: 2.5 * s, radiusY: 2.5 * s }, br);
             }
         }
     }
 
-    let orb1_a = phase * 0.52;
-    let orb2_a = -phase * 0.38 + 2.1;
-    let r_orb = r_outer - 1.0 * s;
-    let s1x = dial_cx + orb1_a.cos() * r_orb;
-    let s1y = dial_cy + orb1_a.sin() * r_orb;
-    let s2x = dial_cx + orb2_a.cos() * (r_arc - 12.0 * s);
-    let s2y = dial_cy + orb2_a.sin() * (r_arc - 12.0 * s);
-    fill_sparkle_star4(factory, ctx, s1x, s1y, 4.4 * s, 1.5 * s, fade(if online { th.gold } else { th.ink3 }, 0.85 * ga));
-    soft_blob(ctx, (s2x, s2y), 5.0 * s, fade(primary_col, if online { 0.45 * ga } else { 0.14 * ga }), 4);
+    // Inner eclipse aperture backing so centered percentage readout stays razor-sharp
+    if let Some(ref br) = brush {
+        unsafe {
+            br.SetColor(&if light {
+                D2D1_COLOR_F { r: 0.99, g: 0.97, b: 0.94, a: 0.88 * ga }
+            } else {
+                D2D1_COLOR_F { r: 0.04, g: 0.025, b: 0.045, a: 0.84 * ga }
+            });
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: dial_cx, y: dial_cy },
+                    radiusX: r_inner,
+                    radiusY: r_inner,
+                },
+                br,
+            );
+            br.SetColor(&fade(if light { gold_col } else { th.hair }, if light { 0.34 } else { 0.95 } * ga));
+            ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: dial_cx, y: dial_cy },
+                    radiusX: r_inner,
+                    radiusY: r_inner,
+                },
+                br,
+                0.9,
+                None,
+            );
+            // 4 ultra-fine rotating mechanical astrolabe reticle spokes in annular band
+            br.SetColor(&fade(silver_col, if light { 0.18 } else { 0.14 } * ga));
+            for c in 0..4 {
+                let ang = -astrolabe.outer_vernier_angle * 0.6 + c as f32 * (PI * 0.5);
+                let (sa, ca) = ang.sin_cos();
+                ctx.DrawLine(
+                    D2D_POINT_2F {
+                        x: dial_cx + ca * (r_inner + 2.0 * s),
+                        y: dial_cy + sa * (r_inner + 2.0 * s),
+                    },
+                    D2D_POINT_2F {
+                        x: dial_cx + ca * (r_disc - 3.0 * s),
+                        y: dial_cy + sa * (r_disc - 3.0 * s),
+                    },
+                    br,
+                    0.7 * s,
+                    None,
+                );
+            }
+        }
+    }
+    // Rotating gold notch arc hugging inner aperture ring
+    let notch_a = astrolabe.inner_corona_angle + PI;
+    draw_arc(
+        r_inner,
+        notch_a,
+        notch_a + 0.55,
+        1.2 * s,
+        fade(gold_col, if online { if light { 0.72 } else { 0.80 } } else { 0.22 } * ga),
+    );
 
+    // LAYER 4: Dynamic Star-Constellation Lattice between all 6 satellites
+    if let Some(ref br) = brush {
+        let tether_r = (58.0 + 18.0 * astrolabe.hover_energy) * s;
+        let ign_fade = ease_rise((astrolabe.ignition / 0.7).clamp(0.0, 1.0));
+        let tether_col = if light { gold_col } else { lerp_color(gold_col, silver_col, 0.35) };
+        for a in 0..6 {
+            for b in (a + 1)..6 {
+                let pa = sat_pts[a];
+                let pb = sat_pts[b];
+                let dx = pb.0 - pa.0;
+                let dy = pb.1 - pa.1;
+                let d = dx.hypot(dy);
+                if d < tether_r && d > 4.0 * s {
+                    let k = (1.0 - d / tether_r).powi(2);
+                    let alpha = k * (if light { 0.44 } else { 0.36 }) * ign_fade * ga;
+                    if alpha > 0.01 {
+                        unsafe {
+                            br.SetColor(&fade(tether_col, alpha));
+                            ctx.DrawLine(
+                                D2D_POINT_2F { x: dial_cx + pa.0, y: dial_cy + pa.1 },
+                                D2D_POINT_2F { x: dial_cx + pb.0, y: dial_cy + pb.1 },
+                                br,
+                                0.75 * s,
+                                None,
+                            );
+                            if d < tether_r * 0.65 {
+                                let mx = dial_cx + (pa.0 + pb.0) * 0.5;
+                                let my = dial_cy + (pa.1 + pb.1) * 0.5;
+                                br.SetColor(&fade(gold_col, alpha * 1.45));
+                                ctx.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: D2D_POINT_2F { x: mx, y: my },
+                                        radiusX: 1.35 * s,
+                                        radiusY: 1.35 * s,
+                                    },
+                                    br,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // LAYER 5: Front Hemisphere 3D Tilted Armillary Orbits (z >= 0.0) & Luminous Satellites
+    draw_orbit_hemisphere(true);
+    draw_satellites_hemisphere(true);
+
+    // Expanding shockwave pulse rings burst cleanly above bezel edge
+    if let Some(ref br) = brush {
+        for &pt in &astrolabe.pulse_rings {
+            if !(0.0..=1.0).contains(&pt) {
+                continue;
+            }
+            let r_pulse = r_outer * 0.82 + pt * (r_outer * 0.74);
+            let p_alpha = (1.0 - pt).powi(2) * (if light { 0.72 } else { 0.78 }) * ga;
+            let echo_r = r_pulse * 0.86;
+            unsafe {
+                br.SetColor(&fade(gold_col, p_alpha));
+                ctx.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: dial_cx, y: dial_cy },
+                        radiusX: r_pulse,
+                        radiusY: r_pulse,
+                    },
+                    br,
+                    1.75 * s,
+                    None,
+                );
+                br.SetColor(&fade(primary_col, p_alpha * 0.62));
+                ctx.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: dial_cx, y: dial_cy },
+                        radiusX: echo_r,
+                        radiusY: echo_r,
+                    },
+                    br,
+                    1.1 * s,
+                    None,
+                );
+                br.SetColor(&fade(gold_col, p_alpha * 0.94));
+                for c in 0..4 {
+                    let ang = astrolabe.outer_vernier_angle * 0.5 + c as f32 * (PI * 0.5);
+                    let (sa, ca) = ang.sin_cos();
+                    ctx.DrawLine(
+                        D2D_POINT_2F { x: dial_cx + ca * (r_pulse - 4.0 * s), y: dial_cy + sa * (r_pulse - 4.0 * s) },
+                        D2D_POINT_2F { x: dial_cx + ca * (r_pulse + 4.0 * s), y: dial_cy + sa * (r_pulse + 4.0 * s) },
+                        br,
+                        1.45 * s,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    // Center telemetry readout rendered cleanly above Layer 5 so digits stay 100% unobstructed
     let pct_str = if online {
         format!("{}%", ((display_mb / 35.0) * 100.0).round().clamp(1.0, 999.0) as u32)
     } else {
@@ -1391,7 +2067,7 @@ pub fn draw_memory_telemetry_panel(
         dwrite,
         fmt_sm,
         &pct_str,
-        RectF::new(dial_cx - 42.0 * s, dial_cy - 18.0 * s, 84.0 * s, 26.0 * s),
+        RectF::new(dial_cx - 34.0 * s, dial_cy - 17.0 * s, 68.0 * s, 24.0 * s),
         fade(th.ink, ga),
     );
     draw_text_centered(
@@ -1399,42 +2075,99 @@ pub fn draw_memory_telemetry_panel(
         dwrite,
         fmt_xs,
         tr_lbl(en, "红线占比", "OF 35M"),
-        RectF::new(dial_cx - 44.0 * s, dial_cy + 5.0 * s, 88.0 * s, 16.0 * s),
+        RectF::new(dial_cx - 36.0 * s, dial_cy + 5.0 * s, 72.0 * s, 15.0 * s),
         fade(th.ink3, ga),
     );
-    let mark_a = start_ang + total_sweep * (35.0 / 50.0);
-    draw_text_centered(
-        ctx,
-        dwrite,
-        fmt_xs,
-        "35M",
-        RectF::new(
-            dial_cx + mark_a.cos() * (r_outer + 15.0 * s) - 14.0 * s,
-            dial_cy + mark_a.sin() * (r_outer - 6.0 * s) - 7.0 * s,
-            28.0 * s,
-            14.0 * s,
-        ),
-        pin_col,
-    );
 
-    // ---------------------------------------------------------------- Right: Hero Readout + Live Waveform Oscilloscope
-    let info_x = card.x + 18.0 * s + dial_w + 22.0 * s;
-    let info_w = (card.x + card.w - info_x - 18.0 * s).max(150.0 * s);
+    // Crisp 35M threshold micro-pill badge outside bezel pin
+    let mark_a = start_ang + total_sweep * (35.0 / 50.0);
+    let badge_35 = RectF::new(
+        dial_cx + mark_a.cos() * (r_outer + 15.0 * s) - 11.0 * s,
+        dial_cy + mark_a.sin() * (r_outer - 5.0 * s) - 8.0 * s,
+        30.0 * s,
+        14.0 * s,
+    );
+    let badge_35_bg = if light {
+        D2D1_COLOR_F { r: 1.0, g: 0.988, b: 0.965, a: 0.92 * ga }
+    } else {
+        D2D1_COLOR_F { r: 0.063, g: 0.031, b: 0.047, a: 0.88 * ga }
+    };
+    fill_round_rect(ctx, badge_35, 5.0 * s, badge_35_bg);
+    stroke_round_rect(ctx, badge_35, 5.0 * s, fade(pin_col, 0.55), 0.8);
+    draw_text_centered(ctx, dwrite, fmt_xs, "35M", badge_35, pin_col);
+
+    // LAYER 6: Tangential Orbital Spark Pool
+    if let Some(ref br) = brush {
+        for sp in &astrolabe.sparks {
+            if !sp.active {
+                continue;
+            }
+            let t = (sp.age / sp.life.max(0.01)).clamp(0.0, 1.0);
+            let a = (1.0 - t) * (1.0 - t) * (if light { 0.85 } else { 0.94 }) * ga;
+            if a <= 0.01 {
+                continue;
+            }
+            let r_now = sp.radius * r_outer;
+            let sx = dial_cx + sp.angle.cos() * r_now;
+            let sy = dial_cy + sp.angle.sin() * r_now;
+            let prev_ang = sp.angle - sp.v_angle * 0.045;
+            let prev_r = (sp.radius - sp.v_radius * 0.025).max(0.1) * r_outer;
+            let px = dial_cx + prev_ang.cos() * prev_r;
+            let py = dial_cy + prev_ang.sin() * prev_r;
+            unsafe {
+                br.SetColor(&fade(gold_col, a * 0.72));
+                ctx.DrawLine(
+                    D2D_POINT_2F { x: px, y: py },
+                    D2D_POINT_2F { x: sx, y: sy },
+                    br,
+                    (sp.size * 0.75).max(0.8) * s,
+                    None,
+                );
+                br.SetColor(&if light {
+                    fade(primary_col, a)
+                } else {
+                    D2D1_COLOR_F { r: 1.0, g: 0.97, b: 0.92, a }
+                });
+                ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: sx, y: sy },
+                        radiusX: (sp.size * 0.72).max(0.9) * s,
+                        radiusY: (sp.size * 0.72).max(0.9) * s,
+                    },
+                    br,
+                );
+            }
+        }
+    }
+
+    if clip_pushed {
+        unsafe {
+            ctx.PopLayer();
+            if let Some(mut lp) = layer_params {
+                ManuallyDrop::drop(&mut lp.geometricMask);
+                ManuallyDrop::drop(&mut lp.opacityBrush);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- LAYER 7: Right Hero Readout + Zero-Alloc Live Waveform Oscilloscope
+    let info_x = card.x + 14.0 * s + dial_w + 16.0 * s;
+    let info_w = (card.x + card.w - info_x - 16.0 * s).max(150.0 * s);
 
     draw_text(
         ctx,
         dwrite,
         fmt_sec,
         tr_lbl(en, "常驻内存", "Resident RAM"),
-        (info_x, card.y + 15.0 * s),
+        (info_x, card.y + 16.0 * s),
         info_w * 0.55,
         18.0 * s,
         fade(th.ink2, ga),
     );
 
     let badge_w = if en { 134.0 } else { 114.0 } * s;
-    let br = RectF::new(info_x + info_w - badge_w, card.y + 14.0 * s, badge_w, 20.0 * s);
-    fill_round_rect(ctx, br, 10.0 * s, fade(if online && mem_ok { th.success_bg } else { th.danger_bg }, ga));
+    let br_badge = RectF::new(info_x + info_w - badge_w, card.y + 15.0 * s, badge_w, 20.0 * s);
+    fill_round_rect(ctx, br_badge, 10.0 * s, fade(if online && mem_ok { th.success_bg } else { th.danger_bg }, ga));
     draw_text_centered(
         ctx,
         dwrite,
@@ -1446,19 +2179,19 @@ pub fn draw_memory_telemetry_panel(
         } else {
             tr_lbl(en, "⚠ 内存偏高", "⚠ High RAM")
         },
-        br,
+        br_badge,
         fade(if online && mem_ok { th.success } else { th.danger }, ga),
     );
 
     let num = if online { format!("{display_mb:.1} MB") } else { "-- MB".to_owned() };
-    draw_text(ctx, dwrite, fmt_hero, &num, (info_x, card.y + 35.0 * s), info_w * 0.68, 42.0 * s, fade(th.ink, ga));
+    draw_text(ctx, dwrite, fmt_hero, &num, (info_x, card.y + 37.0 * s), info_w * 0.68, 42.0 * s, fade(th.ink, ga));
     let lat_w = 72.0 * s;
-    let lat_r = RectF::new(info_x + info_w - lat_w, card.y + 47.0 * s, lat_w, 22.0 * s);
+    let lat_r = RectF::new(info_x + info_w - lat_w, card.y + 49.0 * s, lat_w, 22.0 * s);
     fill_round_rect(ctx, lat_r, 6.0 * s, fade(th.chip_bg, ga));
     stroke_round_rect(ctx, lat_r, 6.0 * s, fade(th.hair, ga), 0.9);
     draw_text_centered(ctx, dwrite, fmt_xs, &format!("{lat_us} us"), lat_r, fade(th.ink2, ga));
 
-    let wave_r = RectF::new(info_x, card.y + 84.0 * s, info_w, 66.0 * s);
+    let wave_r = RectF::new(info_x, card.y + 88.0 * s, info_w, 70.0 * s);
     let well_bg = if light {
         D2D1_COLOR_F { r: 0.94, g: 0.91, b: 0.86, a: 0.72 * ga }
     } else {
@@ -1475,27 +2208,27 @@ pub fn draw_memory_telemetry_panel(
     let plot_h = (wave_r.h - pad_wy * 2.0).max(16.0);
     let max_mb = 50.0_f32;
     let y_35 = plot_y + plot_h * (1.0 - 35.0 / max_mb);
-    unsafe {
-        if let Ok(gbr) = ctx.CreateSolidColorBrush(&fade(th.hair, 0.55 * ga), None) {
+    if let Some(ref br) = brush {
+        unsafe {
+            br.SetColor(&fade(th.hair, 0.55 * ga));
             for f in [0.25_f32, 0.5, 0.75] {
                 let gy = plot_y + plot_h * f;
-                ctx.DrawLine(D2D_POINT_2F { x: plot_x, y: gy }, D2D_POINT_2F { x: plot_x + plot_w, y: gy }, &gbr, 0.6, None);
+                ctx.DrawLine(D2D_POINT_2F { x: plot_x, y: gy }, D2D_POINT_2F { x: plot_x + plot_w, y: gy }, br, 0.6, None);
             }
-        }
-        if let Ok(rbr) = ctx.CreateSolidColorBrush(&fade(pin_col, 0.65), None) {
+            br.SetColor(&fade(pin_col, 0.65));
             ctx.DrawLine(
                 D2D_POINT_2F { x: plot_x, y: y_35 },
                 D2D_POINT_2F { x: plot_x + plot_w, y: y_35 },
-                &rbr,
+                br,
                 1.0,
                 None,
             );
         }
     }
 
-    let n = history.len().max(2);
-    let mut pts: Vec<D2D_POINT_2F> = Vec::with_capacity(n);
-    for i in 0..n {
+    let n = history.len().clamp(2, 48);
+    let mut pts = [D2D_POINT_2F::default(); 48];
+    for (i, pt) in pts.iter_mut().enumerate().take(n) {
         let t = i as f32 / (n - 1) as f32;
         let base_mb = history.get(i).copied().unwrap_or(0.0);
         let shimmer = if online {
@@ -1505,10 +2238,10 @@ pub fn draw_memory_telemetry_panel(
             0.0
         };
         let mb = if online { (base_mb + shimmer).clamp(0.5, max_mb) } else { 1.2 };
-        pts.push(D2D_POINT_2F {
+        *pt = D2D_POINT_2F {
             x: plot_x + t * plot_w,
             y: plot_y + plot_h * (1.0 - mb / max_mb),
-        });
+        };
     }
 
     unsafe {
@@ -1518,10 +2251,10 @@ pub fn draw_memory_telemetry_panel(
                     D2D_POINT_2F { x: pts[0].x, y: plot_y + plot_h },
                     D2D1_FIGURE_BEGIN_FILLED,
                 );
-                for &p in &pts {
+                for &p in &pts[..n] {
                     sink.AddLine(p);
                 }
-                sink.AddLine(D2D_POINT_2F { x: pts[pts.len() - 1].x, y: plot_y + plot_h });
+                sink.AddLine(D2D_POINT_2F { x: pts[n - 1].x, y: plot_y + plot_h });
                 sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                 if sink.Close().is_ok() {
                     if let Some(vg) = make_vgrad(
@@ -1537,18 +2270,18 @@ pub fn draw_memory_telemetry_panel(
             }
             if let Ok(sink) = line_g.Open() {
                 sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
-                for &p in &pts[1..] {
+                for &p in &pts[1..n] {
                     sink.AddLine(p);
                 }
                 sink.EndFigure(D2D1_FIGURE_END_OPEN);
                 if sink.Close().is_ok() {
-                    if online {
-                        if let Ok(glow_br) = ctx.CreateSolidColorBrush(&fade(secondary_col, 0.28 * ga), None) {
-                            ctx.DrawGeometry(&line_g, &glow_br, 4.2, None);
+                    if let Some(ref br) = brush {
+                        if online {
+                            br.SetColor(&fade(secondary_col, 0.28 * ga));
+                            ctx.DrawGeometry(&line_g, br, 4.2, None);
                         }
-                    }
-                    if let Ok(core_br) = ctx.CreateSolidColorBrush(&fade(secondary_col, if online { 0.96 * ga } else { 0.40 * ga }), None) {
-                        ctx.DrawGeometry(&line_g, &core_br, 1.8, None);
+                        br.SetColor(&fade(secondary_col, if online { 0.96 * ga } else { 0.40 * ga }));
+                        ctx.DrawGeometry(&line_g, br, 1.8, None);
                     }
                 }
             }
@@ -1556,15 +2289,50 @@ pub fn draw_memory_telemetry_panel(
     }
 
     if online {
-        let tip = pts[pts.len() - 1];
+        // Traveling luminous scanner pulse with phosphorescent tail sweeping the waveform
+        let scan_t = (phase * 0.34).fract();
+        let scan_x = plot_x + scan_t * plot_w;
+        let tail_w = plot_w * 0.24;
+        let x_left = (scan_x - tail_w).max(plot_x);
+        if scan_x > x_left + 1.0 {
+            let tail_stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: fade(gold_col, 0.0) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: fade(gold_col, if light { 0.18 * ga } else { 0.20 * ga }) },
+            ];
+            unsafe {
+                if let Ok(col) = rt.CreateGradientStopCollection(&tail_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: D2D_POINT_2F { x: x_left, y: plot_y },
+                        endPoint: D2D_POINT_2F { x: scan_x, y: plot_y },
+                    };
+                    if let Ok(g_br) = ctx.CreateLinearGradientBrush(&props, None, &col) {
+                        ctx.FillRectangle(
+                            &RectF::new(x_left, plot_y, scan_x - x_left, plot_h).to_d2d(),
+                            &g_br,
+                        );
+                    }
+                }
+                if let Some(ref br) = brush {
+                    br.SetColor(&fade(gold_col, 0.55 * ga));
+                    ctx.DrawLine(
+                        D2D_POINT_2F { x: scan_x, y: plot_y },
+                        D2D_POINT_2F { x: scan_x, y: plot_y + plot_h },
+                        br,
+                        1.0,
+                        None,
+                    );
+                }
+            }
+        }
+        let tip = pts[n - 1];
         let wave_t = (phase * 0.85).fract();
         let ring_r = (3.5 + wave_t * 11.0) * s;
-        unsafe {
-            if let Ok(rb) = ctx.CreateSolidColorBrush(&fade(secondary_col, (1.0 - wave_t) * 0.65 * ga), None) {
-                ctx.DrawEllipse(&D2D1_ELLIPSE { point: tip, radiusX: ring_r, radiusY: ring_r }, &rb, 1.2, None);
-            }
-            if let Ok(db) = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.96 * ga }, None) {
-                ctx.FillEllipse(&D2D1_ELLIPSE { point: tip, radiusX: 2.8 * s, radiusY: 2.8 * s }, &db);
+        if let Some(ref br) = brush {
+            unsafe {
+                br.SetColor(&fade(secondary_col, (1.0 - wave_t) * 0.65 * ga));
+                ctx.DrawEllipse(&D2D1_ELLIPSE { point: tip, radiusX: ring_r, radiusY: ring_r }, br, 1.2, None);
+                br.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.96 * ga });
+                ctx.FillEllipse(&D2D1_ELLIPSE { point: tip, radiusX: 2.8 * s, radiusY: 2.8 * s }, br);
             }
         }
     }
@@ -1573,8 +2341,8 @@ pub fn draw_memory_telemetry_panel(
         ctx,
         dwrite,
         fmt_xs,
-        tr_lbl(en, "OS mmap 零拷贝 · 空闲 0% CPU · 实时高帧率遥测", "OS mmap zero-copy · 0% idle CPU · Live telemetry"),
-        (info_x, card.y + 160.0 * s),
+        tr_lbl(en, "OS mmap 零拷贝 · 空闲 0% CPU · 点击星轨激发共振", "OS mmap zero-copy · 0% idle CPU · Click astrolabe"),
+        (info_x, card.y + 170.0 * s),
         info_w,
         16.0 * s,
         fade(th.ink3, ga),
@@ -1587,7 +2355,7 @@ fn tr_lbl<'a>(en: bool, zh: &'a str, en_s: &'a str) -> &'a str {
 }
 
 
-/// Live Daimon candidate bar preview reflecting skin, smoke opacity, layout & corner radius.
+/// Live Daimon candidate bar preview reflecting skin, smoke opacity, layout, corner radius & motion showcase.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_candidate_preview(
     factory: &ID2D1Factory1,
@@ -1602,69 +2370,96 @@ pub fn draw_candidate_preview(
     vertical: bool,
     compact: bool,
     ga: f32,
+    active_pos: f32,
+    caret_phase: f32,
+    star_angle: f32,
 ) {
     let smoke = (opacity_pct.clamp(50, 95) as f32) / 100.0;
     let rad = (radius_px.clamp(6, 20) as f32).min(16.0);
-    let (bg_t, bg_b, border, crest_mid, pill_t, pill_b, acc, pre_fg, txt_fg, idx_fg, badge_fg, badge_bg) =
+    let (bg_t, bg_b, border, _crest_mid, pill_t, pill_b, acc, pre_fg, txt_fg, idx_fg, badge_fg, badge_bg) =
         match skin {
             UiSkin::AmethystNight => (
                 D2D1_COLOR_F { r: 0.10, g: 0.07, b: 0.19, a: smoke * ga },
                 D2D1_COLOR_F { r: 0.04, g: 0.03, b: 0.09, a: (smoke + 0.05).min(0.98) * ga },
                 D2D1_COLOR_F { r: 0.69, g: 0.53, b: 1.00, a: 0.58 * ga },
                 D2D1_COLOR_F { r: 0.80, g: 0.68, b: 1.00, a: 0.90 * ga },
-                D2D1_COLOR_F { r: 0.25, g: 0.16, b: 0.43, a: 0.94 * ga },
-                D2D1_COLOR_F { r: 0.13, g: 0.09, b: 0.24, a: 0.96 * ga },
-                D2D1_COLOR_F { r: 0.71, g: 0.54, b: 1.00, a: ga },
-                D2D1_COLOR_F { r: 0.95, g: 0.93, b: 1.00, a: ga },
-                D2D1_COLOR_F { r: 0.92, g: 0.89, b: 0.97, a: ga },
-                D2D1_COLOR_F { r: 0.86, g: 0.78, b: 1.00, a: ga },
-                D2D1_COLOR_F { r: 0.83, g: 0.75, b: 1.00, a: ga },
-                D2D1_COLOR_F { r: 0.16, g: 0.11, b: 0.29, a: 0.92 * ga },
+                D2D1_COLOR_F { r: 0.28, g: 0.19, b: 0.48, a: 0.92 * ga },
+                D2D1_COLOR_F { r: 0.14, g: 0.09, b: 0.26, a: 0.94 * ga },
+                D2D1_COLOR_F { r: 0.72, g: 0.56, b: 1.00, a: 0.85 * ga },
+                D2D1_COLOR_F { r: 0.96, g: 0.94, b: 1.00, a: ga },
+                D2D1_COLOR_F { r: 0.94, g: 0.92, b: 0.98, a: ga },
+                D2D1_COLOR_F { r: 0.88, g: 0.80, b: 1.00, a: ga },
+                D2D1_COLOR_F { r: 0.84, g: 0.76, b: 1.00, a: ga },
+                D2D1_COLOR_F { r: 0.18, g: 0.11, b: 0.34, a: 0.90 * ga },
             ),
             UiSkin::IvoryGold => (
-                D2D1_COLOR_F { r: 0.99, g: 0.98, b: 0.95, a: (smoke + 0.08).min(0.98) * ga },
-                D2D1_COLOR_F { r: 0.93, g: 0.90, b: 0.84, a: (smoke + 0.10).min(0.98) * ga },
-                D2D1_COLOR_F { r: 0.71, g: 0.54, b: 0.24, a: 0.62 * ga },
-                D2D1_COLOR_F { r: 0.78, g: 0.21, b: 0.32, a: 0.86 * ga },
-                D2D1_COLOR_F { r: 1.00, g: 1.00, b: 0.98, a: 0.98 * ga },
-                D2D1_COLOR_F { r: 0.95, g: 0.91, b: 0.85, a: 0.96 * ga },
+                D2D1_COLOR_F { r: 1.00, g: 0.99, b: 0.97, a: (smoke + 0.08).min(0.98) * ga },
+                D2D1_COLOR_F { r: 0.93, g: 0.90, b: 0.85, a: (smoke + 0.10).min(0.98) * ga },
+                D2D1_COLOR_F { r: 0.72, g: 0.55, b: 0.26, a: 0.58 * ga },
+                D2D1_COLOR_F { r: 0.77, g: 0.20, b: 0.31, a: 0.80 * ga },
+                D2D1_COLOR_F { r: 1.00, g: 1.00, b: 0.99, a: 0.98 * ga },
+                D2D1_COLOR_F { r: 0.96, g: 0.92, b: 0.86, a: 0.96 * ga },
                 D2D1_COLOR_F { r: 0.77, g: 0.16, b: 0.28, a: ga },
-                D2D1_COLOR_F { r: 0.12, g: 0.09, b: 0.11, a: ga },
-                D2D1_COLOR_F { r: 0.16, g: 0.13, b: 0.14, a: ga },
+                D2D1_COLOR_F { r: 0.10, g: 0.08, b: 0.10, a: ga },
+                D2D1_COLOR_F { r: 0.13, g: 0.11, b: 0.12, a: ga },
                 D2D1_COLOR_F { r: 0.64, g: 0.13, b: 0.24, a: ga },
                 D2D1_COLOR_F { r: 0.64, g: 0.13, b: 0.24, a: ga },
-                D2D1_COLOR_F { r: 0.95, g: 0.89, b: 0.81, a: 0.96 * ga },
+                D2D1_COLOR_F { r: 0.96, g: 0.90, b: 0.82, a: 0.96 * ga },
             ),
             UiSkin::CrimsonObsidian => (
-                D2D1_COLOR_F { r: 0.05, g: 0.025, b: 0.035, a: smoke * ga },
-                D2D1_COLOR_F { r: 0.02, g: 0.012, b: 0.018, a: (smoke + 0.06).min(0.99) * ga },
-                D2D1_COLOR_F { r: 0.84, g: 0.12, b: 0.22, a: 0.60 * ga },
-                D2D1_COLOR_F { r: 0.94, g: 0.16, b: 0.26, a: 0.92 * ga },
-                D2D1_COLOR_F { r: 0.24, g: 0.04, b: 0.07, a: 0.96 * ga },
-                D2D1_COLOR_F { r: 0.11, g: 0.02, b: 0.035, a: 0.98 * ga },
-                D2D1_COLOR_F { r: 0.90, g: 0.12, b: 0.22, a: ga },
+                D2D1_COLOR_F { r: 0.075, g: 0.035, b: 0.055, a: smoke * ga },
+                D2D1_COLOR_F { r: 0.020, g: 0.012, b: 0.024, a: (smoke + 0.06).min(0.98) * ga },
+                D2D1_COLOR_F { r: 0.91, g: 0.30, b: 0.38, a: 0.48 * ga },
+                D2D1_COLOR_F { r: 0.92, g: 0.16, b: 0.26, a: 0.84 * ga },
+                D2D1_COLOR_F { r: 0.32, g: 0.055, b: 0.11, a: 0.94 * ga },
+                D2D1_COLOR_F { r: 0.13, g: 0.02, b: 0.045, a: 0.96 * ga },
+                D2D1_COLOR_F { r: 0.92, g: 0.15, b: 0.24, a: ga },
                 D2D1_COLOR_F { r: 0.98, g: 0.94, b: 0.95, a: ga },
-                D2D1_COLOR_F { r: 0.95, g: 0.91, b: 0.92, a: ga },
-                D2D1_COLOR_F { r: 0.96, g: 0.34, b: 0.42, a: ga },
-                D2D1_COLOR_F { r: 0.96, g: 0.34, b: 0.42, a: ga },
-                D2D1_COLOR_F { r: 0.18, g: 0.03, b: 0.05, a: 0.94 * ga },
+                D2D1_COLOR_F { r: 0.96, g: 0.92, b: 0.93, a: ga },
+                D2D1_COLOR_F { r: 1.00, g: 0.54, b: 0.60, a: ga },
+                D2D1_COLOR_F { r: 1.00, g: 0.54, b: 0.60, a: ga },
+                D2D1_COLOR_F { r: 0.21, g: 0.04, b: 0.08, a: 0.92 * ga },
             ),
         };
 
     fill_round_rect_vgrad(ctx, pv, rad, bg_t, bg_b);
+    // Feathered liquid-glass top crown mist matching v2 Candidate Window & Tray
+    let mist_h = (pv.h * 0.40).clamp(14.0, 28.0);
+    let mist_col = if matches!(skin, UiSkin::IvoryGold) {
+        D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.38 * ga }
+    } else {
+        D2D1_COLOR_F { r: 1.0, g: 0.92, b: 0.95, a: 0.065 * ga }
+    };
+    fill_round_rect_vgrad(
+        ctx,
+        RectF::new(pv.x + 1.0, pv.y + 1.0, pv.w - 2.0, mist_h),
+        (rad - 1.0).max(2.0),
+        mist_col,
+        D2D1_COLOR_F { a: 0.0, ..mist_col },
+    );
     let Ok(br_acc) = (unsafe { ctx.CreateSolidColorBrush(&acc, None) }) else {
         return;
     };
-    emblem::draw_star_divider(
-        factory,
-        ctx,
-        pv.x + pv.w * 0.14,
-        pv.x + pv.w * 0.86,
-        pv.y + 1.0,
-        0.0,
-        crest_mid,
-        &br_acc,
-    );
+    // Clean specular top inner rim instead of legacy star line
+    let rim_pad = (rad * 0.7).clamp(6.0, 12.0);
+    if pv.w > rim_pad * 2.0 + 10.0 {
+        let rim_c = if matches!(skin, UiSkin::IvoryGold) {
+            D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.80 * ga }
+        } else {
+            D2D1_COLOR_F { r: 1.0, g: 0.90, b: 0.94, a: 0.28 * ga }
+        };
+        unsafe {
+            if let Ok(br_rim) = ctx.CreateSolidColorBrush(&rim_c, None) {
+                ctx.DrawLine(
+                    D2D_POINT_2F { x: pv.x + rim_pad, y: pv.y + 1.2 },
+                    D2D_POINT_2F { x: pv.x + pv.w - rim_pad, y: pv.y + 1.2 },
+                    &br_rim,
+                    1.0,
+                    None,
+                );
+            }
+        }
+    }
     stroke_round_rect(ctx, pv, rad, border, 1.0);
 
     let measure_w = |fmt: &IDWriteTextFormat, txt: &str| -> f32 {
@@ -1697,7 +2492,12 @@ pub fn draw_candidate_preview(
     );
     let pre_w = measure_w(pre_fmt, pre_txt);
     let cx = pv.x + 10.0 + pre_w + 3.0;
-    fill_round_rect(ctx, RectF::new(cx, py + 1.5, 1.6, 12.0), 0.8, acc);
+    let caret_alpha = if caret_phase == 0.0 {
+        1.0
+    } else {
+        0.38 + 0.62 * (0.5 + 0.5 * caret_phase.sin())
+    };
+    fill_round_rect(ctx, RectF::new(cx, py + 1.5, 1.8, 12.0), 0.9, fade(acc, caret_alpha));
 
     let br_rect = RectF::new(pv.x + pv.w - 28.0, py, 19.0, 14.0);
     fill_round_rect(ctx, br_rect, 4.0, badge_bg);
@@ -1712,14 +2512,15 @@ pub fn draw_candidate_preview(
             ("2. 拟好", false),
             ("3. 你好吗", true),
         ];
+        let ap = active_pos.clamp(0.0, 2.0);
+        let pill_r = RectF::new(pv.x + 8.0, div_y + 6.0 + ap * 24.0, pv.w - 16.0, 21.0);
+        fill_round_rect_vgrad(ctx, pill_r, 5.0, pill_t, pill_b);
+        stroke_round_rect(ctx, pill_r, 5.0, acc, 0.85);
+        fill_round_rect(ctx, RectF::new(pill_r.x + 1.5, pill_r.y + 3.5, 2.0, pill_r.h - 7.0), 1.0, acc);
+        let sel_nearest = ap.round() as usize;
         for (i, (label, is_star)) in rows.iter().enumerate() {
             let ry = div_y + 6.0 + i as f32 * 24.0;
             let row_r = RectF::new(pv.x + 8.0, ry, pv.w - 16.0, 21.0);
-            if i == 0 {
-                fill_round_rect_vgrad(ctx, row_r, 5.0, pill_t, pill_b);
-                stroke_round_rect(ctx, row_r, 5.0, acc, 0.85);
-                fill_round_rect(ctx, RectF::new(row_r.x + 1.5, row_r.y + 3.5, 2.0, row_r.h - 7.0), 1.0, acc);
-            }
             draw_text(
                 ctx,
                 dwrite,
@@ -1728,23 +2529,25 @@ pub fn draw_candidate_preview(
                 (row_r.x + 8.0, row_r.y + 3.0),
                 row_r.w - 28.0,
                 16.0,
-                if i == 0 { idx_fg } else { txt_fg },
+                if i == sel_nearest { idx_fg } else { txt_fg },
             );
             if *is_star {
+                let pulse = 0.82 + 0.18 * (star_angle * 2.0).sin();
+                let (so, co) = star_angle.sin_cos();
                 fill_sparkle_star4(
                     factory,
                     ctx,
                     row_r.x + row_r.w - 12.0,
                     row_r.y + row_r.h * 0.5,
-                    4.6,
-                    1.5,
+                    4.6 * pulse,
+                    1.5 * pulse,
                     badge_fg,
                 );
                 fill_sparkle_star4(
                     factory,
                     ctx,
-                    row_r.x + row_r.w - 6.6,
-                    row_r.y + row_r.h * 0.5 - 4.2,
+                    row_r.x + row_r.w - 12.0 + co * 5.8,
+                    row_r.y + row_r.h * 0.5 + so * 4.4,
                     2.1,
                     0.7,
                     badge_fg,
@@ -1758,33 +2561,69 @@ pub fn draw_candidate_preview(
         let c3 = if compact { "3.你好吗" } else { "3. 你好吗" };
         let c4 = "4. 尼好";
         let pill_h = if compact { 20.0 } else { 24.0 };
-        let mp_w = measure_w(c_fmt, c1) + if compact { 12.0 } else { 18.0 };
-        let mp = RectF::new(pv.x + 8.0, div_y + if compact { 7.0 } else { 9.0 }, mp_w, pill_h);
-        fill_round_rect_vgrad(ctx, mp, 6.0, pill_t, pill_b);
-        stroke_round_rect(ctx, mp, 6.0, acc, 0.85);
-        let ty = mp.y + if compact { 3.0 } else { 4.0 };
-        draw_text_centered(ctx, dwrite, c_fmt, c1, mp, idx_fg);
-
-        let gap_c = if compact { 6.0 } else { 12.0 };
-        let mut cx_cur = mp.x + mp.w + gap_c;
-        let w2 = measure_w(c_fmt, c2);
-        draw_text(ctx, dwrite, c_fmt, c2, (cx_cur, ty), w2 + 8.0, 16.0, txt_fg);
-        cx_cur += w2 + gap_c;
-
-        let w3 = measure_w(c_fmt, c3);
+        let py_pill = div_y + if compact { 7.0 } else { 9.0 };
+        let ty = py_pill + if compact { 3.0 } else { 4.0 };
+        let gap_c = if compact { 6.0 } else { 11.0 };
+        let pad_x = if compact { 6.0 } else { 9.0 };
         let right_lim = pv.x + pv.w - 10.0;
-        if cx_cur + 18.0 < right_lim {
-            draw_text(ctx, dwrite, c_fmt, c3, (cx_cur, ty), (right_lim - cx_cur).max(16.0), 16.0, badge_fg);
-            let sx = (cx_cur + w3 + if compact { 5.0 } else { 7.0 }).min(right_lim - 6.0);
-            let sy = ty + if compact { 7.0 } else { 8.0 };
-            fill_sparkle_star4(factory, ctx, sx, sy, if compact { 3.6 } else { 4.6 }, if compact { 1.2 } else { 1.5 }, badge_fg);
-            fill_sparkle_star4(factory, ctx, sx + 4.8, sy - 4.0, if compact { 1.7 } else { 2.1 }, 0.65, badge_fg);
-            cx_cur = sx + if compact { 8.0 } else { 14.0 };
+
+        let labels = [c1, c2, c3, c4];
+        let mut slots: [(f32, f32, bool); 4] = [(0.0, 0.0, false); 4];
+        let mut cx_cur = pv.x + 8.0;
+        let mut visible_count = 0usize;
+        for (i, lbl) in labels.iter().enumerate() {
+            if compact && i == 3 {
+                break;
+            }
+            let tw = measure_w(c_fmt, lbl);
+            let extra_star = if i == 2 { if compact { 12.0 } else { 18.0 } } else { 0.0 };
+            let sw = tw + pad_x * 2.0 + extra_star;
+            if i > 0 && cx_cur + tw + extra_star > right_lim {
+                break;
+            }
+            slots[i] = (cx_cur, sw, true);
+            cx_cur += sw + gap_c - (if i == 0 { 0.0 } else { 2.0 });
+            visible_count = i + 1;
         }
-        if !compact {
-            let w4 = measure_w(c_fmt, c4);
-            if cx_cur + w4 <= right_lim {
-                draw_text(ctx, dwrite, c_fmt, c4, (cx_cur, ty), w4 + 8.0, 16.0, txt_fg);
+
+        // Smoothly interpolate active liquid-glass pill across visible candidate slots
+        if visible_count > 0 {
+            let ap = active_pos.clamp(0.0, (visible_count - 1) as f32);
+            let idx0 = ap.floor() as usize;
+            let idx1 = (idx0 + 1).min(visible_count - 1);
+            let frac = ap - idx0 as f32;
+            let mx = slots[idx0].0 + (slots[idx1].0 - slots[idx0].0) * frac;
+            let mw = slots[idx0].1 + (slots[idx1].1 - slots[idx0].1) * frac;
+            let mp = RectF::new(mx, py_pill, mw, pill_h);
+            fill_round_rect_vgrad(ctx, mp, 6.0, pill_t, pill_b);
+            stroke_round_rect(ctx, mp, 6.0, acc, 0.85);
+            fill_round_rect(ctx, RectF::new(mp.x + 1.5, mp.y + 4.0, 2.0, mp.h - 8.0), 1.0, acc);
+
+            let sel_nearest = ap.round() as usize;
+            for (i, lbl) in labels.iter().enumerate().take(visible_count) {
+                let (sx0, sw, vis) = slots[i];
+                if !vis {
+                    continue;
+                }
+                let col = if i == sel_nearest {
+                    idx_fg
+                } else if i == 2 {
+                    badge_fg
+                } else {
+                    txt_fg
+                };
+                if i == 2 {
+                    let tw = measure_w(c_fmt, lbl);
+                    draw_text(ctx, dwrite, c_fmt, lbl, (sx0 + pad_x, ty), (sw - pad_x).max(16.0), 16.0, col);
+                    let pulse = 0.84 + 0.16 * (star_angle * 2.0).sin();
+                    let (so, co) = star_angle.sin_cos();
+                    let stx = (sx0 + pad_x + tw + if compact { 5.0 } else { 7.0 }).min(right_lim - 6.0);
+                    let sty = ty + if compact { 7.0 } else { 8.0 };
+                    fill_sparkle_star4(factory, ctx, stx, sty, (if compact { 3.6 } else { 4.6 }) * pulse, (if compact { 1.2 } else { 1.5 }) * pulse, badge_fg);
+                    fill_sparkle_star4(factory, ctx, stx + co * 4.8, sty + so * 4.0, if compact { 1.7 } else { 2.1 }, 0.65, badge_fg);
+                } else {
+                    draw_text_centered(ctx, dwrite, c_fmt, lbl, RectF::new(sx0, py_pill, sw, pill_h), col);
+                }
             }
         }
     }

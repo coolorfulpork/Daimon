@@ -20,7 +20,7 @@ use daimon_ipc::protocol::{
 };
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -45,7 +45,7 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 
 const PIPE_BUFFER_SIZE: u32 = MAX_FRAME_LEN as u32;
 const MAX_CONCURRENT_CLIENTS: usize = 64;
-const HABIT_SAVE_INTERVAL: Duration = Duration::from_secs(5);
+const HABIT_SAVE_INTERVAL: Duration = Duration::from_secs(8);
 const VK_TAB: u16 = 0x09;
 const VK_ESCAPE: u16 = 0x1B;
 
@@ -195,7 +195,10 @@ pub fn run_pipe_server(
     aux_provider: Arc<AuxProvider>,
     metrics: Arc<DaemonMetrics>,
     ui: Option<CandidateUiHandle>,
+    tray_handle: Option<crate::tray::TrayHandle>,
     config_generation: Arc<AtomicU64>,
+    mode_override_gen: Arc<AtomicU64>,
+    mode_override_val: Arc<AtomicU8>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let pipe_name_w = HSTRING::from(pipe_name);
@@ -225,8 +228,8 @@ pub fn run_pipe_server(
     let active_client_id = Arc::new(AtomicU64::new(0));
     let active_client_count = Arc::new(AtomicUsize::new(0));
     let habits_dirty = Arc::new(AtomicBool::new(false));
+    let habits_flushing = Arc::new(AtomicBool::new(false));
     let last_habit_save = Arc::new(Mutex::new(Instant::now()));
-    let last_ws_trim = Arc::new(Mutex::new(Instant::now()));
     let next_client_id = AtomicU64::new(1);
     let data_dir_shared = Arc::new(data_dir);
     let mut first_instance = true;
@@ -290,10 +293,13 @@ pub fn run_pipe_server(
         let metrics_clone = Arc::clone(&metrics);
         let active_clone = Arc::clone(&active_client_id);
         let cfg_gen_clone = Arc::clone(&config_generation);
+        let mode_gen_clone = Arc::clone(&mode_override_gen);
+        let mode_val_clone = Arc::clone(&mode_override_val);
         let dirty_clone = Arc::clone(&habits_dirty);
+        let flushing_clone = Arc::clone(&habits_flushing);
         let last_save_clone = Arc::clone(&last_habit_save);
-        let last_trim_clone = Arc::clone(&last_ws_trim);
         let ui_clone = ui.clone();
+        let tray_clone = tray_handle.clone();
         let stop_clone = Arc::clone(&stop_flag);
         let _ = thread::Builder::new()
             .name("daimon-pipe-client".to_owned())
@@ -311,10 +317,13 @@ pub fn run_pipe_server(
                     metrics_clone,
                     active_clone,
                     cfg_gen_clone,
+                    mode_gen_clone,
+                    mode_val_clone,
                     dirty_clone,
+                    flushing_clone,
                     last_save_clone,
-                    last_trim_clone,
                     ui_clone,
+                    tray_clone,
                     stop_clone,
                 );
             });
@@ -353,40 +362,74 @@ fn response_has_commit(resp: &IpcResponse) -> bool {
 }
 
 fn maybe_flush_habits(
-    engine: &Engine,
-    habits_dirty: &AtomicBool,
-    last_habit_save: &Mutex<Instant>,
+    engine: &Arc<Engine>,
+    habits_dirty: &Arc<AtomicBool>,
+    habits_flushing: &Arc<AtomicBool>,
+    last_habit_save: &Arc<Mutex<Instant>>,
     force: bool,
 ) {
     if !habits_dirty.load(Ordering::Acquire) {
         return;
     }
-    let Ok(mut last_save) = last_habit_save.lock() else {
+    if force {
+        if !habits_dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        match engine.save_habits() {
+            Ok(()) => {
+                if let Ok(mut last_save) = last_habit_save.lock() {
+                    *last_save = Instant::now();
+                }
+                log_diag("habits.save_disconnect", None, Some(0));
+            }
+            Err(_) => {
+                habits_dirty.store(true, Ordering::Release);
+                log_diag("habits.save_failed", None, Some(-1));
+            }
+        }
         return;
-    };
-    if !force && last_save.elapsed() < HABIT_SAVE_INTERVAL {
+    }
+
+    let elapsed_ok = last_habit_save
+        .lock()
+        .map(|g| g.elapsed() >= HABIT_SAVE_INTERVAL)
+        .unwrap_or(false);
+    if !elapsed_ok {
+        return;
+    }
+    if habits_flushing.swap(true, Ordering::AcqRel) {
         return;
     }
     if !habits_dirty.swap(false, Ordering::AcqRel) {
+        habits_flushing.store(false, Ordering::Release);
         return;
     }
-    match engine.save_habits() {
-        Ok(()) => {
-            *last_save = Instant::now();
-            log_diag(
-                if force {
-                    "habits.save_disconnect"
-                } else {
-                    "habits.save_periodic"
-                },
-                None,
-                Some(0),
-            );
-        }
-        Err(_) => {
-            habits_dirty.store(true, Ordering::Release);
-            log_diag("habits.save_failed", None, Some(-1));
-        }
+
+    // Offload disk persistence off the IPC key-event thread so typing stays stutter-free.
+    let engine_bg = Arc::clone(engine);
+    let dirty_bg = Arc::clone(habits_dirty);
+    let flushing_bg = Arc::clone(habits_flushing);
+    let last_save_bg = Arc::clone(last_habit_save);
+    let spawn_res = thread::Builder::new()
+        .name("daimon-habit-save".to_owned())
+        .spawn(move || {
+            match engine_bg.save_habits() {
+                Ok(()) => {
+                    if let Ok(mut last_save) = last_save_bg.lock() {
+                        *last_save = Instant::now();
+                    }
+                    log_diag("habits.save_periodic", None, Some(0));
+                }
+                Err(_) => {
+                    dirty_bg.store(true, Ordering::Release);
+                    log_diag("habits.save_failed", None, Some(-1));
+                }
+            }
+            flushing_bg.store(false, Ordering::Release);
+        });
+    if spawn_res.is_err() {
+        habits_dirty.store(true, Ordering::Release);
+        habits_flushing.store(false, Ordering::Release);
     }
 }
 
@@ -403,16 +446,21 @@ fn handle_client(
     metrics: Arc<DaemonMetrics>,
     active_client_id: Arc<AtomicU64>,
     config_generation: Arc<AtomicU64>,
+    mode_override_gen: Arc<AtomicU64>,
+    mode_override_val: Arc<AtomicU8>,
     habits_dirty: Arc<AtomicBool>,
+    habits_flushing: Arc<AtomicBool>,
     last_habit_save: Arc<Mutex<Instant>>,
-    last_ws_trim: Arc<Mutex<Instant>>,
     ui: Option<CandidateUiHandle>,
+    tray_handle: Option<crate::tray::TrayHandle>,
     stop_flag: Arc<AtomicBool>,
 ) {
     let pipe = pipe_guard.as_raw();
     let (verified_pid, is_privileged_client) = verify_pipe_client_integrity(pipe);
     let mut session = engine.new_session(InputMode::Chinese);
     let mut synced_config_gen = config_generation.load(Ordering::Acquire);
+    let mut synced_mode_gen = mode_override_gen.load(Ordering::Acquire);
+    let mut last_reported_mode: Option<InputMode> = None;
     let mut client_protocol_version = IPC_PROTOCOL_VERSION;
     let mut client_pid: u32 = verified_pid;
     let mut client_exe: Option<String> = None;
@@ -489,6 +537,19 @@ fn handle_client(
                 })
             }
             IpcRequest::TestKey(ev) => {
+                let cur_mode_gen = mode_override_gen.load(Ordering::Acquire);
+                if cur_mode_gen != synced_mode_gen {
+                    if !session.is_game_shield_active() {
+                        let m = if mode_override_val.load(Ordering::Acquire) != 0 {
+                            InputMode::English
+                        } else {
+                            InputMode::Chinese
+                        };
+                        session.set_mode(m);
+                        last_reported_mode = Some(m);
+                    }
+                    synced_mode_gen = cur_mode_gen;
+                }
                 let cur_cfg_gen = config_generation.load(Ordering::Acquire);
                 if cur_cfg_gen != synced_config_gen {
                     let ecfg = engine.config();
@@ -502,14 +563,40 @@ fn handle_client(
                     session.set_chinese_punctuation(ecfg.chinese_punctuation);
                     session.set_special_font(ecfg.special_font);
                     session.set_page_size(ecfg.max_candidates);
+                    session.set_auto_cn_en_space(ecfg.auto_cn_en_space);
                     synced_config_gen = cur_cfg_gen;
+                }
+                if has_focus {
+                    active_client_id.store(client_id, Ordering::Release);
                 }
                 let ctrl_or_alt = (ev.modifiers & (modifiers::CTRL | modifiers::ALT)) != 0;
                 let is_composing_chinese = !is_password
                     && session.mode() == InputMode::Chinese
                     && session.has_active_preedit();
+                let prev_mode = session.mode();
                 let consume = (ev.virtual_key == VK_TAB && !ctrl_or_alt && is_composing_chinese)
-                    || session.would_consume_key(ev);
+                    || session.observe_test_key(ev);
+                let new_mode = session.mode();
+                if prev_mode != new_mode {
+                    if should_record_app_mode(prev_mode, new_mode, session.is_game_shield_active())
+                    {
+                        if let Some(ref exe) = client_exe {
+                            if let Ok(mut mem) = app_memory.lock() {
+                                let _ = mem.record_mode(exe, new_mode);
+                            }
+                        }
+                    }
+                    if let Some(ref handle) = ui {
+                        handle.update_with_aux(
+                            session.composition(),
+                            caret,
+                            new_mode,
+                            has_focus && !is_password,
+                            uiless_requested || host_renders_ui,
+                            aux_provider.current_slot_for(client_id),
+                        );
+                    }
+                }
                 IpcResponse::Action(if consume {
                     KeyAction::Consumed { commit_text: None }
                 } else {
@@ -518,6 +605,19 @@ fn handle_client(
             }
             IpcRequest::Key(ev) => {
                 let key_started = Instant::now();
+                let cur_mode_gen = mode_override_gen.load(Ordering::Acquire);
+                if cur_mode_gen != synced_mode_gen {
+                    if !session.is_game_shield_active() {
+                        let m = if mode_override_val.load(Ordering::Acquire) != 0 {
+                            InputMode::English
+                        } else {
+                            InputMode::Chinese
+                        };
+                        session.set_mode(m);
+                        last_reported_mode = Some(m);
+                    }
+                    synced_mode_gen = cur_mode_gen;
+                }
                 let cur_cfg_gen = config_generation.load(Ordering::Acquire);
                 if cur_cfg_gen != synced_config_gen {
                     let ecfg = engine.config();
@@ -531,6 +631,7 @@ fn handle_client(
                     session.set_chinese_punctuation(ecfg.chinese_punctuation);
                     session.set_special_font(ecfg.special_font);
                     session.set_page_size(ecfg.max_candidates);
+                    session.set_auto_cn_en_space(ecfg.auto_cn_en_space);
                     synced_config_gen = cur_cfg_gen;
                 }
                 active_client_id.store(client_id, Ordering::Release);
@@ -637,25 +738,7 @@ fn handle_client(
 
                     if !is_password && response_has_commit(&resp) {
                         habits_dirty.store(true, Ordering::Release);
-                        maybe_flush_habits(&engine, &habits_dirty, &last_habit_save, false);
-                    }
-                    if session.composition().is_none() {
-                        if let Ok(mut lt) = last_ws_trim.lock() {
-                            if lt.elapsed().as_secs() >= 4 && query_working_set_kb() > 20 * 1024 {
-                                *lt = Instant::now();
-                                unsafe {
-                                    use windows::Win32::System::Memory::{
-                                        SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS,
-                                    };
-                                    let _ = SetProcessWorkingSetSizeEx(
-                                        GetCurrentProcess(),
-                                        usize::MAX,
-                                        usize::MAX,
-                                        SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
-                                    );
-                                }
-                            }
-                        }
+                        maybe_flush_habits(&engine, &habits_dirty, &habits_flushing, &last_habit_save, false);
                     }
 
                     if let IpcResponse::StateUpdate {
@@ -689,7 +772,7 @@ fn handle_client(
                 is_password = ip;
                 if !hf || ip {
                     aux_provider.invalidate_client(client_id);
-                    maybe_flush_habits(&engine, &habits_dirty, &last_habit_save, true);
+                    maybe_flush_habits(&engine, &habits_dirty, &habits_flushing, &last_habit_save, true);
                 }
                 if client_pid != 0 {
                     handshake_registry.record_activity(client_pid);
@@ -697,6 +780,7 @@ fn handle_client(
                 session.set_focus(hf, ip);
                 if hf {
                     active_client_id.store(client_id, Ordering::Release);
+                    last_reported_mode = None;
                     if ip {
                         if let Some(ref handle) = ui {
                             handle.hide();
@@ -818,6 +902,9 @@ fn handle_client(
                             crate::candidate_ui::CandidateAppearance::from_config(&cfg),
                         );
                     }
+                    if let Some(ref tray) = tray_handle {
+                        tray.sync_config();
+                    }
                     config_generation.fetch_add(1, Ordering::AcqRel);
                     log_diag("ipc.reload_config_ok", None, Some(0));
                     IpcResponse::Ok
@@ -848,6 +935,17 @@ fn handle_client(
             }
         };
 
+        let cur_mode = session.mode();
+        if matches!(cur_mode, InputMode::Chinese | InputMode::English)
+            && is_active_client(&active_client_id, client_id)
+            && last_reported_mode != Some(cur_mode)
+        {
+            if let Some(ref tray) = tray_handle {
+                tray.set_live_mode(cur_mode);
+            }
+            last_reported_mode = Some(cur_mode);
+        }
+
         let framed = match response.encode_framed_for_version(client_protocol_version) {
             Ok(f) => f,
             Err(_) => break,
@@ -861,7 +959,7 @@ fn handle_client(
     aux_provider.invalidate_client(client_id);
 
     // Flush dirty user habits when a client disconnects.
-    maybe_flush_habits(&engine, &habits_dirty, &last_habit_save, true);
+    maybe_flush_habits(&engine, &habits_dirty, &habits_flushing, &last_habit_save, true);
 
     // Never hide the foreground candidate window when an inactive background client disconnects.
     if release_if_active(&active_client_id, client_id) {

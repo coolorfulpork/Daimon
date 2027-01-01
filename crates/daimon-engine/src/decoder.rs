@@ -422,6 +422,38 @@ impl LatticeDecoder {
                 });
             }
 
+            if let Some(h) = habits {
+                // Always surface user-learned English/mixed completions when input >= 2 ASCII chars,
+                // so a single commit of e.g. `antigravity` recalls immediately on `antigr`.
+                if input.len() >= 2 && input.is_ascii() {
+                    for (idx, (word, habit_score)) in
+                        h.lookup_english_prefix(&input, now_secs, 5).into_iter().enumerate()
+                    {
+                        if english_items.iter().any(|e| e.text.eq_ignore_ascii_case(&word)) {
+                            continue;
+                        }
+                        let exact = word.eq_ignore_ascii_case(&input);
+                        let base = if exact {
+                            5_200
+                        } else if is_english_like || !has_chinese_full {
+                            4_200 - (idx as i32 * 40)
+                        } else {
+                            1_800 - (idx as i32 * 40)
+                        };
+                        english_items.push(DecodedCandidate {
+                            text: word,
+                            matched_len: raw_trimmed.len(),
+                            syllables: String::new(),
+                            compact_key: input.clone(),
+                            score: base + habit_score,
+                            comment: Some("EN".to_owned()),
+                            has_abbrev: false,
+                            is_typo: false,
+                        });
+                    }
+                }
+            }
+
             if is_english_like || !has_chinese_full || lookup_english_exact(&input).is_some() {
                 for (idx, word) in lookup_english_prefix(&input, 4).into_iter().enumerate() {
                     let display = if has_explicit_upper_or_digit && word.eq_ignore_ascii_case(raw_trimmed) {
@@ -429,7 +461,7 @@ impl LatticeDecoder {
                     } else {
                         word.to_owned()
                     };
-                    if english_items.iter().any(|e| e.text == display) {
+                    if english_items.iter().any(|e| e.text.eq_ignore_ascii_case(&display)) {
                         continue;
                     }
                     let exact = word.eq_ignore_ascii_case(&input);
@@ -488,6 +520,10 @@ impl LatticeDecoder {
                         let el = e.text.to_ascii_lowercase();
                         (lookup_english_exact(&el).is_some() && (el == input || (input.len() >= 3 && el.starts_with(&input))))
                             || has_explicit_upper_or_digit
+                            || (input.len() >= 2
+                                && habits.is_some_and(|h| {
+                                    !h.lookup_english_prefix(&input, now_secs, 1).is_empty()
+                                }))
                     });
                 if has_exact_english || !has_chinese_full {
                     let mut combined = english_items;
@@ -509,9 +545,15 @@ impl LatticeDecoder {
                 }
             } else {
                 // Append English option cleanly inside the visible page if not already present.
+                let mut learned_prefix_slot = 1usize;
                 for item in english_items {
                     if !candidates.iter().any(|c| c.text == item.text) {
-                        candidates.push(item);
+                        if item.score >= 1_800 && candidates.len() >= learned_prefix_slot {
+                            candidates.insert(learned_prefix_slot, item);
+                            learned_prefix_slot = (learned_prefix_slot + 1).min(4);
+                        } else {
+                            candidates.push(item);
+                        }
                     }
                 }
                 // Always keep raw English token reachable on page 1 if not already in top 6.
@@ -2427,5 +2469,31 @@ mod tests {
         assert_eq!(res.candidates[1].text, "幸运");
         assert_eq!(res.candidates[2].text, "星云图");
         assert_eq!(res.candidates[2].comment.as_deref(), Some("荐"));
+    }
+
+    #[test]
+    fn learned_english_word_recalls_on_prefix_after_single_commit() {
+        let records = [
+            ("啊", "a", 500_000),
+            ("安", "an", 400_000),
+            ("题", "ti", 300_000),
+        ];
+        let dict = CompiledDict::from_bytes(CompiledDict::compile_records(records.iter().copied()))
+            .expect("valid dict");
+        let mut habits = HabitStore::in_memory();
+        habits.record_english_commit("antigravity", "antigravity", 1_000);
+        let res = LatticeDecoder::decode(
+            &dict.view(),
+            Some(&habits),
+            None,
+            "antigr",
+            1_005,
+            &DecoderConfig::default(),
+        );
+        assert!(
+            res.candidates.iter().take(4).any(|c| c.text == "antigravity"),
+            "expected antigravity in top 4 for 'antigr', got {:?}",
+            res.candidates.iter().take(6).map(|c| &c.text).collect::<Vec<_>>()
+        );
     }
 }

@@ -1,13 +1,13 @@
 {
-  "version": "1.2.1",
-  "title_zh": "Daimon IME v1.2.1",
-  "title_en": "Daimon IME v1.2.1",
-  "notes_zh": "修复 5E 对战平台等桌面大厅无法打字的问题，优化游戏护盾优先回退系统中文输入法；修复 GitHub CI 构建顺序并上线全新中文 README 与实机细节动效。",
-  "notes_en": "Fixed input lockout in 5E Arena and desktop matchmaking launchers, prioritized zh-CN system IME during Game Shield fallback, fixed CI integration test build ordering, and refreshed Chinese README with live showcase animations.",
-  "github_url": "https://github.com/coolorfulpork/Daimon/releases/tag/v1.2.1",
-  "download_url": "https://github.com/coolorfulpork/Daimon/releases/download/v1.2.1/DaimonIME-Setup-v1.2.1-x64.exe",
+  "version": "1.3.0",
+  "title_zh": "Daimon IME v1.3.0",
+  "title_en": "Daimon IME v1.3.0",
+  "notes_zh": "新增控制台专属 3D 投影浑天星轨仪（前/后半球遮挡穿插、48 刻反向游标、动态星座连线、进场展开与点击共振脉冲、磁吸 3D 云台倾斜，零折射零后台占用）；零重启/零强关应用热升级安装包；修复浮窗下 Shift 切换与焦点同步、新增 34×34 极简悬浮微标；新增英文单次前缀记忆与新词即时提权、异步习惯落盘与即时呈现消除卡顿、= 计算器、rq/sj 日期时间、可选中英自动空格、搜狗 .scel 细胞词库导入与跟随系统深浅色。",
+  "notes_en": "Added console-only 3D Celestial Armillary astrolabe centerpiece (front/back hemisphere occlusion, 48-tick counter-rotating bezel, dynamic constellation tethers, ignition & click resonance shockwaves, cursor magnetic gimbal tilt; zero refraction & zero background overhead); zero-restart/zero-close-apps hot upgrade installer; fixed Shift toggle & focus sync with 34×34 non-activating floating badge; single-commit English prefix recall & slang promotion, async habit saves & immediate D2D present, inline = calculator, rq/sj date/time, optional CN/EN auto-spacing, Sogou .scel import, and follow-system theme.",
+  "github_url": "https://github.com/coolorfulpork/Daimon/releases/tag/v1.3.0",
+  "download_url": "https://github.com/coolorfulpork/Daimon/releases/download/v1.3.0/DaimonIME-Setup-v1.3.0-x64.exe",
   "mirror_urls": [
-    "https://ghfast.top/https://github.com/coolorfulpork/Daimon/releases/download/v1.2.1/DaimonIME-Setup-v1.2.1-x64.exe",
-    "https://gh-proxy.com/https://github.com/coolorfulpork/Daimon/releases/download/v1.2.1/DaimonIME-Setup-v1.2.1-x64.exe"
+    "https://ghfast.top/https://github.com/coolorfulpork/Daimon/releases/download/v1.3.0/DaimonIME-Setup-v1.3.0-x64.exe",
+    "https://gh-proxy.com/https://github.com/coolorfulpork/Daimon/releases/download/v1.3.0/DaimonIME-Setup-v1.3.0-x64.exe"
   ]
 }

@@ -11,13 +11,13 @@
 [![Release](https://img.shields.io/github/v/release/coolorfulpork/Daimon?label=Release&color=c92a3e&style=flat-square)](https://github.com/coolorfulpork/Daimon/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/coolorfulpork/Daimon/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/coolorfulpork/Daimon/actions)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20(x64%20%2B%20x86)-0078D4?style=flat-square)](#download--install-v121)
-[![RAM](https://img.shields.io/badge/Resident%20RAM-~10.5%20MB-2ea44f?style=flat-square)](#architecture--process-footprint)
+[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20(x64%20%2B%20x86)-0078D4?style=flat-square)](#download--install-v130)
+[![RAM](https://img.shields.io/badge/Resident%20RAM-~9.9%20MB-2ea44f?style=flat-square)](#architecture--process-footprint)
 [![CPU](https://img.shields.io/badge/Idle%20CPU-0%25-2ea44f?style=flat-square)](#architecture--process-footprint)
 
 <p>
   <a href="#live-motion--feature-showcase">Showcase</a> ·
-  <a href="#download--install-v121">Download</a> ·
+  <a href="#download--install-v130">Download</a> ·
   <a href="#key-features">Features</a> ·
   <a href="#shortcuts">Shortcuts</a> ·
   <a href="#architecture--process-footprint">Architecture</a> ·
@@ -30,7 +30,7 @@
 
 ---
 
-> **Daimon IME** is built from scratch in pure Rust (`windows-rs` 0.58) on native Windows APIs (TSF / Direct2D / DirectWrite / D3D11 / DirectComposition / DWM). Compiled with a static CRT (`+crt-static`), it ships with **zero WebView2, zero Electron, and zero VC++ redistributable dependencies**, running at **`~10.5 MB` resident RAM** and **`0%` idle CPU**.
+> **Daimon IME** is built from scratch in pure Rust (`windows-rs` 0.58) on native Windows APIs (TSF / Direct2D / DirectWrite / D3D11 / DirectComposition / DWM). Compiled with a static CRT (`+crt-static`), it ships with **zero WebView2, zero Electron, and zero VC++ redistributable dependencies**, running at **`~9.9 MB` resident RAM** and **`0%` idle CPU**.
 
 ## Live Motion & Feature Showcase
 
@@ -71,13 +71,13 @@
 
 ---
 
-## Download & Install (v1.2.1)
+## Download & Install (v1.3.0)
 
 Download the latest release from [GitHub Releases](https://github.com/coolorfulpork/Daimon/releases/latest):
 
 | Artifact | Description |
 | :--- | :--- |
-| **`DaimonIME-Setup-v1.2.1-x64.exe`** | **Recommended installer**: double-click to install or upgrade, register x64 + x86 TSF DLLs, configure autostart, and open the Control Center |
+| **`DaimonIME-Setup-v1.3.0-x64.exe`** | **Recommended installer**: double-click to install or hot-upgrade with zero forced app-close dialogs or restarts; registers x64 + x86 TSF DLLs, configures `HKCU` autostart, and opens the Control Center |
 | `daimon-ime-windows-x64.zip` | Portable archive: extract and run `scripts/install.ps1` from an elevated PowerShell |
 | `SHA256SUMS.txt` | SHA-256 verification checksums for all release artifacts |
 
@@ -94,7 +94,9 @@ Download the latest release from [GitHub Releases](https://github.com/coolorfulp
 - **Ultra-Light & Network-Isolated**: Pure Win32 / Direct2D with static CRT. All networking (`winhttp.dll` / `crypt32.dll`) is isolated inside the one-shot `daimon-sync.exe` helper; `daimon-daemon.exe`, `daimon-settings.exe`, and both TSF DLLs carry **zero network DLLs**.
 - **7 Input Schemes + Mixed CN/EN**: Full Pinyin, Xiaohe, Ziranma, Microsoft Double Pinyin, Wubi 86, Japanese Romaji, and Korean 2-Set in one decoder with lightweight typo tolerance and mixed Chinese/English input.
 - **Symbol Palette & 10 Special Fonts**: Type `/` for quick symbol categories (`/bd`, `/fh`, `/jt`, `/sx`, `/xh`, `/xl`, `/dw`, `/bq`), `/f<text>` for 10 instant Unicode font styles, and `Ctrl + .` to toggle Chinese/English punctuation.
-- **Liquid-Glass Control Center & Eclipse Telemetry**: 3 curated themes, bilingual Chinese / English UI, real DWM frosted glass blur, 3D perspective cursor tilt, refractive sliders, and high-FPS 270° live RAM gauge (automatically sleeps when minimized or on other tabs).
+- **Liquid-Glass Control Center & 3D Celestial Armillary**: 3 curated themes with follow-system light/dark switching, bilingual Chinese / English UI, real DWM frosted glass blur, 3D perspective cursor tilt, and a console-only **3D Celestial Armillary** (front/back hemisphere orbital occlusion, 48-tick counter-rotating bezel, dynamic constellation tethers, ignition & click resonance shockwaves; zero refraction & zero background overhead when closed).
+- **Minimal Floating Badge & Zero-Stutter Typing**: Non-activating `34×34 DIP` mode badge (strictly mutually exclusive with tray icon; fixed idle `Shift` toggle & cross-window focus sync with `550ms` hold guard), async background habit persistence, and `D2D1_PRESENT_OPTIONS_IMMEDIATELY`.
+- **Productivity Tools & Sogou `.scel` Import**: Single-commit English prefix recall, instant 2–8 char slang promotion, inline `=` calculator, `rq`/`sj` date/time snippets, optional CN/EN auto-spacing (`auto_cn_en_space`), and pure-Rust Sogou `.scel` cell-dictionary import.
 - **Auto-Expanding Candidate Bar**: Dynamically widens up to `84%` of the current monitor work area (capped at `1480 DIP`) with emergency preedit wrapping, 2D spring carets, and multi-row horizontal candidate flow.
 - **Windows 11 Acrylic Tray Menu**: Frameless `DWMSBT_TRANSIENTWINDOW` popover (Win10 acrylic fallback) for quick skin, layout, scheme, punctuation, font style, offline mode, and dictionary sync toggles.
 - **Local Habit Learning**: Exponential half-life frequency decay, bigram boosts, automatic new-word formation, `Ctrl + Del` suppression, and backspace-after-commit demotion—all stored strictly locally.
@@ -117,6 +119,8 @@ Download the latest release from [GitHub Releases](https://github.com/coolorfulp
 | `/` + code | Open symbol palette (`/bd`, `/fh`, `/jt`, `/sx`, `/bq`, etc.) |
 | `/f` + text | Convert text into one of 10 Unicode special font styles |
 | `Tab` / `Shift + Tab` | Trigger AI translation / continuation slot (press again to commit) |
+| `=` + expr | Inline arithmetic calculator |
+| `rq` / `sj` | Instant current date / time candidates |
 | `Ctrl + Del` | Suppress or delete the currently selected learned candidate |
 
 ---
@@ -126,7 +130,7 @@ Download the latest release from [GitHub Releases](https://github.com/coolorfulp
 | Artifact | Arch | Role | Steady-State Footprint |
 | :--- | :---: | :--- | :--- |
 | `daimon_tsf_x64.dll` / `daimon_tsf_x86.dll` | `x64` / `x86` | Stateless TSF COM shell (UILess, fail-open IPC, 4 standard exports, 0 network DLLs) | `< 330 KB` binary |
-| `daimon-daemon.exe` | `x64` | Sole resident engine, Direct2D UI, Acrylic tray, Game Shield, IPC server (0 `winhttp.dll` / `crypt32.dll`) | `~10.5 MB` RAM, `0%` idle CPU |
+| `daimon-daemon.exe` | `x64` | Sole resident engine, Direct2D UI, Acrylic tray, Game Shield, IPC server (0 `winhttp.dll` / `crypt32.dll`) | `~9.9 MB` RAM, `0%` idle CPU |
 | `daimon-sync.exe` | `x64` | Network-isolated helper for dict sync, multi-channel update checks, and AI bridge (`--aux-stdin`) | `0 MB` (exits after run) |
 | `daimon-settings.exe` | `x64` | Native Win32 liquid-glass Control Center & Eclipse telemetry (0 network DLLs) | `0 MB` (exits on close) |
 
@@ -178,11 +182,11 @@ Thanks to the open-source projects, engineering references, and creators whose w
 
 See [CHANGELOG.md](CHANGELOG.md) for the full release history.
 
-**Latest `v1.2.1` (2026-12-31)**:
-- Fixed input lockout in 5E Arena and desktop matchmaking launchers by removing launcher binaries from `games.toml`.
-- Prioritized enabled zh-CN system IMEs (`LANGID_ZH_CN`) during Game Shield fallback.
-- Fixed GitHub Actions CI integration test ordering (`daimon-sync` built before tests) and automated release notes extraction from `CHANGELOG.md`.
-- Added 5-language READMEs, live AI translation & 3D tilt animations, and references/credits.
+**Latest `v1.3.0` (2027-01-01)**:
+- Added console-only **3D Celestial Armillary** astrolabe centerpiece (front/back hemisphere occlusion, 48-tick counter-rotating bezel, constellation tethers, ignition & click resonance shockwaves; zero refraction & zero background overhead).
+- Zero-restart / zero-close-apps hot upgrade installer (`CloseApplications=no`, SHA-256 skip, `HKCU` autostart with legacy cleanup).
+- Added non-activating `34×34 DIP` floating badge; fixed idle `Shift` toggle & cross-window focus sync with `550ms` hold guard.
+- Added single-commit English prefix recall, slang promotion, async habit saves, `=` calculator, `rq`/`sj` date/time, optional CN/EN auto-spacing, pure-Rust `.scel` import, and follow-system theme.
 
 ---
 

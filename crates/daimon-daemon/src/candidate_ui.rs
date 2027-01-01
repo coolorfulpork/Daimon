@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
     D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
@@ -53,6 +53,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS};
+use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -72,7 +74,7 @@ const WM_APP_QUIT: u32 = WM_APP + 2;
 const TIMER_ANIM: usize = 1;
 const TIMER_TRIM_MEM: usize = 2;
 const ANIM_TICK_MS: u32 = 16;
-const IDLE_TRIM_MS: u32 = 2_500;
+const IDLE_TRIM_MS: u32 = 30_000;
 
 // Spring frequencies (rad/s) and motion timings per docs/MOTION_SPEC.md.
 const PILL_SPRING_OMEGA: f32 = 36.0;
@@ -213,104 +215,104 @@ fn palette_for(theme: DaimonTheme) -> DaimonPalette {
     match theme {
         // 绯黑 · 血月 (Crimson Obsidian — deep pitch obsidian + arterial blood-crimson)
         DaimonTheme::CrimsonObsidian => DaimonPalette {
-            bg: color_rgba(0x07, 0x05, 0x07, 0.88),
-            bg_top: color_rgba(0x0D, 0x06, 0x09, 0.86),
-            bg_bot: color_rgba(0x04, 0x02, 0x04, 0.92),
-            border: color_rgba(0xC6, 0x16, 0x2C, 0.54),
-            inner_glow: color_rgba(0xFF, 0xC8, 0xD0, 0.11),
-            crest_edge: color_rgba(0xA6, 0x0A, 0x1C, 0.0),
-            crest_mid: color_rgba(0xE0, 0x1B, 0x32, 0.90),
-            filigree: color_rgba(0xE8, 0x52, 0x66, 0.56),
-            divider: color_rgba(0xFF, 0xB2, 0xBE, 0.13),
-            preedit: color_rgb(0xF8, 0xEF, 0xF0),
-            caret: color_rgb(0xE2, 0x18, 0x30),
-            caret_core: color_rgb(0xFF, 0xF4, 0xF5),
-            caret_halo: color_rgba(0xE2, 0x18, 0x30, 0.42),
-            mode_zh_bg: color_rgba(0x2B, 0x07, 0x0F, 0.92),
-            mode_zh_fg: color_rgb(0xF4, 0x4C, 0x60),
-            mode_en_bg: color_rgba(0x14, 0x1E, 0x32, 0.92),
-            mode_en_fg: color_rgb(0x9C, 0xC8, 0xFF),
-            index: color_rgb(0x8E, 0x7A, 0x80),
-            index_sel: color_rgb(0xFF, 0x5C, 0x70),
-            text: color_rgb(0xF2, 0xE8, 0xEA),
+            bg: color_rgba(0x0B, 0x07, 0x0A, 0.84),
+            bg_top: color_rgba(0x13, 0x09, 0x0E, 0.82),
+            bg_bot: color_rgba(0x05, 0x03, 0x06, 0.88),
+            border: color_rgba(0xE8, 0x4C, 0x62, 0.42),
+            inner_glow: color_rgba(0xFF, 0xDC, 0xE2, 0.28),
+            crest_edge: color_rgba(0xC6, 0x16, 0x2C, 0.0),
+            crest_mid: color_rgba(0xE8, 0x2A, 0x42, 0.72),
+            filigree: color_rgba(0xFF, 0x9C, 0xAA, 0.46),
+            divider: color_rgba(0xFF, 0xCC, 0xD4, 0.12),
+            preedit: color_rgb(0xF8, 0xF1, 0xF2),
+            caret: color_rgb(0xE6, 0x22, 0x3A),
+            caret_core: color_rgb(0xFF, 0xF6, 0xF7),
+            caret_halo: color_rgba(0xE6, 0x22, 0x3A, 0.40),
+            mode_zh_bg: color_rgba(0x36, 0x0A, 0x14, 0.88),
+            mode_zh_fg: color_rgb(0xFF, 0x8A, 0x9A),
+            mode_en_bg: color_rgba(0x14, 0x20, 0x36, 0.88),
+            mode_en_fg: color_rgb(0xA4, 0xCE, 0xFF),
+            index: color_rgb(0x98, 0x84, 0x8A),
+            index_sel: color_rgb(0xFF, 0x7A, 0x8C),
+            text: color_rgb(0xF4, 0xEC, 0xEE),
             text_sel: color_rgb(0xFF, 0xFF, 0xFF),
-            pill_bg: color_rgba(0x2D, 0x08, 0x10, 0.94),
-            pill_bg_top: color_rgba(0x3C, 0x0A, 0x14, 0.94),
-            pill_bg_bot: color_rgba(0x1A, 0x04, 0x08, 0.96),
-            pill_top_rim: color_rgba(0xFF, 0xB8, 0xC4, 0.34),
-            pill_border: color_rgba(0xD8, 0x1A, 0x32, 0.84),
-            pill_accent_bar: color_rgb(0xE2, 0x18, 0x30),
-            aux_text: color_rgb(0xF0, 0xDE, 0xE2),
-            aux_label: color_rgb(0xF2, 0x4A, 0x5E),
-            aux_shimmer: color_rgb(0xE8, 0x26, 0x3E),
+            pill_bg: color_rgba(0x34, 0x09, 0x14, 0.92),
+            pill_bg_top: color_rgba(0x52, 0x0E, 0x1E, 0.90),
+            pill_bg_bot: color_rgba(0x22, 0x05, 0x0C, 0.92),
+            pill_top_rim: color_rgba(0xFF, 0xD0, 0xD8, 0.46),
+            pill_border: color_rgba(0xE2, 0x28, 0x42, 0.78),
+            pill_accent_bar: color_rgb(0xEA, 0x26, 0x3E),
+            aux_text: color_rgb(0xF2, 0xE4, 0xE8),
+            aux_label: color_rgb(0xFF, 0x70, 0x82),
+            aux_shimmer: color_rgb(0xEA, 0x2E, 0x46),
             game_bg: color_rgb(0x06, 0x04, 0x06),
             game_border: color_rgb(0xE0, 0x1B, 0x32),
             game_pill_bg: color_rgb(0x38, 0x09, 0x12),
         },
         // 紫黑 · 幽月 (Amethyst Night — subtle frosted plum glass)
         DaimonTheme::AmethystNight => DaimonPalette {
-            bg: color_rgba(0x0C, 0x09, 0x16, 0.82),
-            bg_top: color_rgba(0x16, 0x10, 0x28, 0.80),
-            bg_bot: color_rgba(0x09, 0x07, 0x12, 0.86),
-            border: color_rgba(0x9E, 0x78, 0xFF, 0.44),
-            inner_glow: color_rgba(0xDC, 0xCC, 0xFF, 0.14),
+            bg: color_rgba(0x0E, 0x0A, 0x18, 0.80),
+            bg_top: color_rgba(0x18, 0x12, 0x2E, 0.78),
+            bg_bot: color_rgba(0x08, 0x06, 0x12, 0.86),
+            border: color_rgba(0xB8, 0x9A, 0xFF, 0.44),
+            inner_glow: color_rgba(0xEE, 0xE4, 0xFF, 0.30),
             crest_edge: color_rgba(0x88, 0x5A, 0xFF, 0.0),
-            crest_mid: color_rgba(0xB8, 0x98, 0xFF, 0.88),
-            filigree: color_rgba(0xD4, 0xC2, 0xFF, 0.58),
-            divider: color_rgba(0xB8, 0x98, 0xFF, 0.16),
-            preedit: color_rgb(0xF0, 0xEB, 0xFF),
-            caret: color_rgb(0xA8, 0x7E, 0xFF),
+            crest_mid: color_rgba(0xBE, 0xA0, 0xFF, 0.76),
+            filigree: color_rgba(0xDC, 0xCE, 0xFF, 0.50),
+            divider: color_rgba(0xCA, 0xB2, 0xFF, 0.14),
+            preedit: color_rgb(0xF4, 0xF0, 0xFE),
+            caret: color_rgb(0xB2, 0x8A, 0xFF),
             caret_core: color_rgb(0xFC, 0xFA, 0xFF),
-            caret_halo: color_rgba(0xA8, 0x7E, 0xFF, 0.36),
-            mode_zh_bg: color_rgba(0x28, 0x1A, 0x4A, 0.90),
-            mode_zh_fg: color_rgb(0xCE, 0xB8, 0xFF),
-            mode_en_bg: color_rgba(0x16, 0x22, 0x3A, 0.90),
+            caret_halo: color_rgba(0xB2, 0x8A, 0xFF, 0.38),
+            mode_zh_bg: color_rgba(0x2E, 0x1D, 0x56, 0.88),
+            mode_zh_fg: color_rgb(0xDE, 0xCE, 0xFF),
+            mode_en_bg: color_rgba(0x16, 0x22, 0x3C, 0.88),
             mode_en_fg: color_rgb(0xA8, 0xCE, 0xFF),
-            index: color_rgb(0x88, 0x7E, 0x9E),
-            index_sel: color_rgb(0xD8, 0xC4, 0xFF),
-            text: color_rgb(0xEE, 0xEA, 0xF8),
+            index: color_rgb(0x94, 0x88, 0xAE),
+            index_sel: color_rgb(0xE0, 0xCE, 0xFF),
+            text: color_rgb(0xF0, 0xEC, 0xFA),
             text_sel: color_rgb(0xFF, 0xFF, 0xFF),
-            pill_bg: color_rgba(0x2C, 0x1E, 0x4E, 0.92),
-            pill_bg_top: color_rgba(0x3A, 0x26, 0x64, 0.92),
-            pill_bg_bot: color_rgba(0x1F, 0x15, 0x38, 0.94),
-            pill_top_rim: color_rgba(0xE0, 0xD2, 0xFF, 0.36),
-            pill_border: color_rgba(0xB0, 0x86, 0xFF, 0.80),
-            pill_accent_bar: color_rgb(0xA8, 0x7E, 0xFF),
-            aux_text: color_rgb(0xE2, 0xDA, 0xF5),
-            aux_label: color_rgb(0xC8, 0xAE, 0xFF),
-            aux_shimmer: color_rgb(0xB8, 0x98, 0xFF),
+            pill_bg: color_rgba(0x32, 0x22, 0x5A, 0.90),
+            pill_bg_top: color_rgba(0x4A, 0x32, 0x7E, 0.90),
+            pill_bg_bot: color_rgba(0x24, 0x18, 0x42, 0.92),
+            pill_top_rim: color_rgba(0xEE, 0xE2, 0xFF, 0.48),
+            pill_border: color_rgba(0xBA, 0x94, 0xFF, 0.78),
+            pill_accent_bar: color_rgb(0xB4, 0x8C, 0xFF),
+            aux_text: color_rgb(0xE8, 0xE0, 0xF8),
+            aux_label: color_rgb(0xD2, 0xBA, 0xFF),
+            aux_shimmer: color_rgb(0xC0, 0xA2, 0xFF),
             game_bg: color_rgb(0x0B, 0x09, 0x12),
             game_border: color_rgb(0xA8, 0x7E, 0xFF),
             game_pill_bg: color_rgb(0x2A, 0x1C, 0x4B),
         },
         // 白金 · 圣月 (Ivory Gold — translucent warm porcelain glass, crisp dark ink)
         DaimonTheme::IvoryGold => DaimonPalette {
-            bg: color_rgba(0xF6, 0xF2, 0xE8, 0.88),
-            bg_top: color_rgba(0xFC, 0xF9, 0xF2, 0.88),
-            bg_bot: color_rgba(0xED, 0xE5, 0xD6, 0.91),
-            border: color_rgba(0xB6, 0x8A, 0x3E, 0.56),
-            inner_glow: color_rgba(0xFF, 0xFF, 0xFF, 0.65),
+            bg: color_rgba(0xF8, 0xF4, 0xEC, 0.88),
+            bg_top: color_rgba(0xFF, 0xFD, 0xF8, 0.90),
+            bg_bot: color_rgba(0xEE, 0xE6, 0xD8, 0.92),
+            border: color_rgba(0xB8, 0x8C, 0x42, 0.54),
+            inner_glow: color_rgba(0xFF, 0xFF, 0xFF, 0.82),
             crest_edge: color_rgba(0xC4, 0x96, 0x42, 0.0),
-            crest_mid: color_rgba(0xC8, 0x36, 0x52, 0.82),
-            filigree: color_rgba(0xB6, 0x8A, 0x3E, 0.62),
-            divider: color_rgba(0x2A, 0x20, 0x18, 0.12),
-            preedit: color_rgb(0x1E, 0x17, 0x1C),
+            crest_mid: color_rgba(0xC4, 0x32, 0x4E, 0.74),
+            filigree: color_rgba(0xB6, 0x8A, 0x3E, 0.58),
+            divider: color_rgba(0x2A, 0x20, 0x18, 0.10),
+            preedit: color_rgb(0x1A, 0x15, 0x1A),
             caret: color_rgb(0xC4, 0x2A, 0x48),
-            caret_core: color_rgb(0xFF, 0xE8, 0xEC),
+            caret_core: color_rgb(0xFF, 0xF0, 0xF2),
             caret_halo: color_rgba(0xC4, 0x2A, 0x48, 0.24),
-            mode_zh_bg: color_rgba(0xF2, 0xE4, 0xCE, 0.95),
+            mode_zh_bg: color_rgba(0xF4, 0xE6, 0xD2, 0.95),
             mode_zh_fg: color_rgb(0xA4, 0x20, 0x3C),
-            mode_en_bg: color_rgba(0xE2, 0xE8, 0xF2, 0.95),
-            mode_en_fg: color_rgb(0x2A, 0x4E, 0x82),
-            index: color_rgb(0x7D, 0x71, 0x66),
+            mode_en_bg: color_rgba(0xE2, 0xE8, 0xF4, 0.95),
+            mode_en_fg: color_rgb(0x26, 0x4A, 0x7E),
+            index: color_rgb(0x76, 0x6A, 0x60),
             index_sel: color_rgb(0xA4, 0x20, 0x3C),
-            text: color_rgb(0x26, 0x1F, 0x24),
+            text: color_rgb(0x22, 0x1B, 0x20),
             text_sel: color_rgb(0x12, 0x0C, 0x10),
-            pill_bg: color_rgba(0xFF, 0xFC, 0xF5, 0.95),
-            pill_bg_top: color_rgba(0xFF, 0xFE, 0xFA, 0.96),
-            pill_bg_bot: color_rgba(0xF3, 0xEA, 0xDA, 0.95),
-            pill_top_rim: color_rgba(0xFF, 0xFF, 0xFF, 0.85),
-            pill_border: color_rgba(0xB8, 0x86, 0x38, 0.72),
+            pill_bg: color_rgba(0xFF, 0xFC, 0xF6, 0.96),
+            pill_bg_top: color_rgba(0xFF, 0xFF, 0xFC, 0.98),
+            pill_bg_bot: color_rgba(0xF4, 0xEC, 0xDE, 0.96),
+            pill_top_rim: color_rgba(0xFF, 0xFF, 0xFF, 0.92),
+            pill_border: color_rgba(0xBA, 0x8A, 0x3C, 0.72),
             pill_accent_bar: color_rgb(0xC4, 0x2A, 0x48),
             aux_text: color_rgb(0x36, 0x2B, 0x28),
             aux_label: color_rgb(0xA4, 0x20, 0x3C),
@@ -437,27 +439,33 @@ fn fill_sparkle_star4(
     }
 }
 
-fn draw_corner_ticks(
-    rt: &ID2D1HwndRenderTarget,
-    rect: D2D_RECT_F,
-    arm: f32,
-    inset: f32,
-    brush: &ID2D1SolidColorBrush,
-    stroke: f32,
-) {
-    let x0 = rect.left + inset;
-    let y0 = rect.top + inset;
-    let x1 = rect.right - inset;
-    let y1 = rect.bottom - inset;
-    unsafe {
-        rt.DrawLine(D2D_POINT_2F { x: x0, y: y0 }, D2D_POINT_2F { x: x0 + arm, y: y0 }, brush, stroke, None);
-        rt.DrawLine(D2D_POINT_2F { x: x0, y: y0 }, D2D_POINT_2F { x: x0, y: y0 + arm }, brush, stroke, None);
-        rt.DrawLine(D2D_POINT_2F { x: x1 - arm, y: y0 }, D2D_POINT_2F { x: x1, y: y0 }, brush, stroke, None);
-        rt.DrawLine(D2D_POINT_2F { x: x1, y: y0 }, D2D_POINT_2F { x: x1, y: y0 + arm }, brush, stroke, None);
-        rt.DrawLine(D2D_POINT_2F { x: x0, y: y1 }, D2D_POINT_2F { x: x0 + arm, y: y1 }, brush, stroke, None);
-        rt.DrawLine(D2D_POINT_2F { x: x0, y: y1 - arm }, D2D_POINT_2F { x: x0, y: y1 }, brush, stroke, None);
-        rt.DrawLine(D2D_POINT_2F { x: x1 - arm, y: y1 }, D2D_POINT_2F { x: x1, y: y1 }, brush, stroke, None);
-        rt.DrawLine(D2D_POINT_2F { x: x1, y: y1 - arm }, D2D_POINT_2F { x: x1, y: y1 }, brush, stroke, None);
+fn is_os_light_theme() -> bool {
+    let mut val: u32 = 0;
+    let mut size: u32 = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut c_void),
+            Some(&mut size),
+        )
+    };
+    status.is_ok() && val == 1
+}
+
+pub fn resolve_effective_theme(base_theme: &str, follow_system: bool) -> String {
+    if !follow_system {
+        return base_theme.to_owned();
+    }
+    if is_os_light_theme() {
+        "ivory_gold".to_owned()
+    } else if matches!(base_theme.trim(), "amethyst_night" | "lunar_frost") {
+        "amethyst_night".to_owned()
+    } else {
+        "crimson_obsidian".to_owned()
     }
 }
 
@@ -474,7 +482,7 @@ pub struct CandidateAppearance {
 impl CandidateAppearance {
     pub fn from_config(cfg: &crate::config::DaemonConfig) -> Self {
         Self {
-            theme: cfg.theme.clone(),
+            theme: resolve_effective_theme(&cfg.theme, cfg.follow_system_theme),
             layout: cfg.candidate_layout.clone(),
             caret_smoothness: cfg.caret_smoothness.clamp(1, 3),
             glass_opacity: cfg.glass_opacity.clamp(50, 95),
@@ -1049,7 +1057,7 @@ impl WindowResources {
         let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
             hwnd,
             pixelSize: size,
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
         };
         let rt = unsafe {
             self.d2d_factory
@@ -1919,7 +1927,6 @@ fn paint_window(
     let (
         Some(bg_brush),
         Some(border_brush),
-        Some(glow_brush),
         Some(filigree_brush),
         Some(div_brush),
         Some(pre_brush),
@@ -1946,7 +1953,6 @@ fn paint_window(
     ) = (
         make_brush(bg_color),
         make_brush(border_color),
-        make_brush(scale_alpha(pal.inner_glow, content_alpha)),
         make_brush(scale_alpha(pal.filigree, content_alpha)),
         make_brush(scale_alpha(pal.divider, content_alpha)),
         make_brush(scale_alpha(pal.preedit, content_alpha)),
@@ -2027,38 +2033,49 @@ fn paint_window(
         }
 
         if !is_game_mode {
-            let inner_glow = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: 1.5,
-                    top: 1.5,
-                    right: dip_w - 1.5,
-                    bottom: dip_h - 1.5,
-                },
-                radiusX: (radius - 1.0).max(2.0),
-                radiusY: (radius - 1.0).max(2.0),
+            // Soft feathered liquid-glass top crown mist (unified with Tray & Control Center).
+            let mist_h = (dip_h * 0.46).clamp(20.0, 48.0);
+            let mist_top = D2D1_COLOR_F {
+                r: pal.inner_glow.r,
+                g: pal.inner_glow.g,
+                b: pal.inner_glow.b,
+                a: pal.inner_glow.a * (if snap.theme.is_light() { 0.40 } else { 0.16 }) * content_alpha,
             };
-            rt.DrawRoundedRectangle(&inner_glow, &glow_brush, 0.9, None);
-
-            // Top Crown Light Crest (3-stop gradient bar)
-            if let Some(crown_grad) = make_linear_grad_h3(
-                &rt,
-                dip_w * 0.16,
-                dip_w * 0.84,
-                1.2,
-                pal.crest_edge,
-                scale_alpha(pal.crest_mid, content_alpha),
-            ) {
-                rt.DrawLine(
-                    D2D_POINT_2F { x: dip_w * 0.16, y: 1.2 },
-                    D2D_POINT_2F { x: dip_w * 0.84, y: 1.2 },
-                    &crown_grad,
-                    2.0,
-                    None,
-                );
+            let mist_bot = D2D1_COLOR_F { a: 0.0, ..mist_top };
+            if let Some(mist_grad) = make_linear_grad_v(&rt, 1.0, mist_h, mist_top, mist_bot) {
+                let mist_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 1.0,
+                        top: 1.0,
+                        right: dip_w - 1.0,
+                        bottom: mist_h,
+                    },
+                    radiusX: (radius - 1.0).max(2.0),
+                    radiusY: (radius - 1.0).max(2.0),
+                };
+                rt.FillRoundedRectangle(&mist_rr, &mist_grad);
             }
 
-            // Four subtle corner filigree L-ticks
-            draw_corner_ticks(&rt, outer_rect, 5.5, 4.5, &filigree_brush, 1.0);
+            // Crisp top inner specular rim (eliminates dated corner brackets).
+            let rim_pad = (radius * 0.65).clamp(8.0, 14.0);
+            if dip_w > rim_pad * 2.0 + 12.0 {
+                if let Some(rim_grad) = make_linear_grad_h3(
+                    &rt,
+                    rim_pad,
+                    dip_w - rim_pad,
+                    1.2,
+                    D2D1_COLOR_F { a: 0.0, ..pal.inner_glow },
+                    scale_alpha(pal.inner_glow, content_alpha * 0.92),
+                ) {
+                    rt.DrawLine(
+                        D2D_POINT_2F { x: rim_pad, y: 1.2 },
+                        D2D_POINT_2F { x: dip_w - rim_pad, y: 1.2 },
+                        &rim_grad,
+                        1.1,
+                        None,
+                    );
+                }
+            }
         }
         rt.DrawRoundedRectangle(&outer, &border_brush, border_stroke, None);
 
@@ -2654,12 +2671,24 @@ unsafe extern "system" fn wnd_proc(
                 if !ptr.is_null() {
                     (*ptr).motion.trim_timer_active = false;
                     if !(*ptr).last_visible {
-                        let _ = SetProcessWorkingSetSizeEx(
+                        let mut pmc = PROCESS_MEMORY_COUNTERS {
+                            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                            ..Default::default()
+                        };
+                        let ok = K32GetProcessMemoryInfo(
                             GetCurrentProcess(),
-                            usize::MAX,
-                            usize::MAX,
-                            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
-                        );
+                            &mut pmc,
+                            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                        )
+                        .as_bool();
+                        if ok && (pmc.WorkingSetSize as u64) > 24 * 1024 * 1024 {
+                            let _ = SetProcessWorkingSetSizeEx(
+                                GetCurrentProcess(),
+                                usize::MAX,
+                                usize::MAX,
+                                SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+                            );
+                        }
                     }
                 }
             }

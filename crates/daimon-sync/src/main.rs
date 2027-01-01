@@ -4,6 +4,7 @@
 mod ai_bridge;
 mod compiler;
 mod fetcher;
+mod scel;
 mod sync_card;
 mod updater;
 

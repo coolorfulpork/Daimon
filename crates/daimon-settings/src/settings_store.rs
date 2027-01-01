@@ -40,6 +40,9 @@ pub struct SettingsConfig {
     pub mixed_english: bool,
     pub chinese_punctuation: bool,
     pub special_font: SpecialFontStyle,
+    pub auto_cn_en_space: bool,
+    pub follow_system_theme: bool,
+    pub show_floating_bar: bool,
     pub default_mode: InputMode,
     pub theme: String,
     pub candidate_layout: String,
@@ -70,6 +73,9 @@ impl Default for SettingsConfig {
             mixed_english: true,
             chinese_punctuation: true,
             special_font: SpecialFontStyle::Normal,
+            auto_cn_en_space: false,
+            follow_system_theme: false,
+            show_floating_bar: false,
             default_mode: InputMode::Chinese,
             theme: "crimson_obsidian".to_owned(),
             candidate_layout: "horizontal".to_owned(),
@@ -170,6 +176,21 @@ impl SettingsConfig {
                 "mixed_english" => {
                     if let Some(b) = parse_bool(&val) {
                         cfg.mixed_english = b;
+                    }
+                }
+                "auto_cn_en_space" => {
+                    if let Some(b) = parse_bool(&val) {
+                        cfg.auto_cn_en_space = b;
+                    }
+                }
+                "follow_system_theme" => {
+                    if let Some(b) = parse_bool(&val) {
+                        cfg.follow_system_theme = b;
+                    }
+                }
+                "show_floating_bar" => {
+                    if let Some(b) = parse_bool(&val) {
+                        cfg.show_floating_bar = b;
                     }
                 }
                 "chinese_punctuation" => {
@@ -309,7 +330,10 @@ impl SettingsConfig {
              aux_auto_debounce_ms = {}\n\
              ai_timeout_ms = {}\n\
              ai_continuation_enabled = {}\n\
-             ai_cache_enabled = {}\n",
+             ai_cache_enabled = {}\n\
+             auto_cn_en_space = {}\n\
+             follow_system_theme = {}\n\
+             show_floating_bar = {}\n",
             self.offline_only,
             self.game_shield,
             format_scheme(self.scheme),
@@ -335,6 +359,9 @@ impl SettingsConfig {
             self.ai_timeout_ms.clamp(2000, 15000),
             self.ai_continuation_enabled,
             self.ai_cache_enabled,
+            self.auto_cn_en_space,
+            self.follow_system_theme,
+            self.show_floating_bar,
         )
     }
 
@@ -841,6 +868,9 @@ mod tests {
             mixed_english: false,
             chinese_punctuation: false,
             special_font: SpecialFontStyle::Script,
+            auto_cn_en_space: false,
+            follow_system_theme: false,
+            show_floating_bar: true,
             default_mode: InputMode::English,
             theme: "aurelia_gold".to_owned(),
             candidate_layout: "vertical".to_owned(),
@@ -934,6 +964,9 @@ mod tests {
             mixed_english: true,
             chinese_punctuation: true,
             special_font: SpecialFontStyle::Normal,
+            auto_cn_en_space: false,
+            follow_system_theme: false,
+            show_floating_bar: false,
             default_mode: InputMode::Chinese,
             theme: "crimson_obsidian".to_owned(),
             candidate_layout: "horizontal".to_owned(),

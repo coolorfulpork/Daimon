@@ -30,6 +30,9 @@ pub struct DaemonConfig {
     pub mixed_english: bool,
     pub chinese_punctuation: bool,
     pub special_font: SpecialFontStyle,
+    pub auto_cn_en_space: bool,
+    pub follow_system_theme: bool,
+    pub show_floating_bar: bool,
     pub default_mode: InputMode,
     pub game_shield: bool,
     pub theme: String,
@@ -60,6 +63,9 @@ impl Default for DaemonConfig {
             mixed_english: true,
             chinese_punctuation: true,
             special_font: SpecialFontStyle::Normal,
+            auto_cn_en_space: false,
+            follow_system_theme: false,
+            show_floating_bar: false,
             default_mode: InputMode::Chinese,
             game_shield: true,
             theme: "crimson_obsidian".to_owned(),
@@ -235,6 +241,21 @@ impl DaemonConfig {
                         cfg.aux_auto_debounce_ms = ms;
                     }
                 }
+                "auto_cn_en_space" => {
+                    if let Some(b) = parse_bool(&val) {
+                        cfg.auto_cn_en_space = b;
+                    }
+                }
+                "follow_system_theme" => {
+                    if let Some(b) = parse_bool(&val) {
+                        cfg.follow_system_theme = b;
+                    }
+                }
+                "show_floating_bar" => {
+                    if let Some(b) = parse_bool(&val) {
+                        cfg.show_floating_bar = b;
+                    }
+                }
                 _ => {}
             }
         }
@@ -270,7 +291,10 @@ impl DaemonConfig {
              aux_auto_debounce_ms = {}\n\
              ai_timeout_ms = {}\n\
              ai_continuation_enabled = {}\n\
-             ai_cache_enabled = {}\n",
+             ai_cache_enabled = {}\n\
+             auto_cn_en_space = {}\n\
+             follow_system_theme = {}\n\
+             show_floating_bar = {}\n",
             self.offline_only,
             format_scheme(self.scheme),
             self.fuzzy_pinyin,
@@ -296,6 +320,9 @@ impl DaemonConfig {
             self.ai_timeout_ms.clamp(2000, 15000),
             self.ai_continuation_enabled,
             self.ai_cache_enabled,
+            self.auto_cn_en_space,
+            self.follow_system_theme,
+            self.show_floating_bar,
         )
     }
 
@@ -309,15 +336,16 @@ impl DaemonConfig {
 
     /// Converts daemon config into the core engine configuration.
     pub fn to_engine_config(&self) -> EngineConfig {
-        let mut engine_cfg = EngineConfig::default();
-        engine_cfg.scheme = self.scheme;
-        engine_cfg.fuzzy_pinyin = self.fuzzy_pinyin;
-        engine_cfg.enable_typo_correction = self.enable_typo_correction;
-        engine_cfg.mixed_english = self.mixed_english;
-        engine_cfg.chinese_punctuation = self.chinese_punctuation;
-        engine_cfg.special_font = self.special_font;
-        engine_cfg.max_candidates = self.page_size.clamp(5, 9) as usize;
-        engine_cfg
+        EngineConfig {
+            scheme: self.scheme,
+            fuzzy_pinyin: self.fuzzy_pinyin,
+            enable_typo_correction: self.enable_typo_correction,
+            mixed_english: self.mixed_english,
+            chinese_punctuation: self.chinese_punctuation,
+            special_font: self.special_font,
+            auto_cn_en_space: self.auto_cn_en_space,
+            max_candidates: self.page_size.clamp(5, 9) as usize,
+        }
     }
 }
 
@@ -565,6 +593,9 @@ mod tests {
             mixed_english: false,
             chinese_punctuation: false,
             special_font: SpecialFontStyle::Gothic,
+            auto_cn_en_space: false,
+            follow_system_theme: false,
+            show_floating_bar: true,
             default_mode: InputMode::English,
             game_shield: false,
             theme: "aurelia_gold".to_owned(),
@@ -651,6 +682,9 @@ mod tests {
             mixed_english: true,
             chinese_punctuation: true,
             special_font: SpecialFontStyle::Normal,
+            auto_cn_en_space: false,
+            follow_system_theme: false,
+            show_floating_bar: false,
             default_mode: InputMode::Chinese,
             game_shield: true,
             theme: "lunar_frost".to_owned(),

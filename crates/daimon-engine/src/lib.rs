@@ -8,6 +8,7 @@ pub mod english;
 pub mod game_profile;
 pub mod habits;
 pub mod lexicon;
+pub mod quick_tools;
 pub mod scheme;
 pub mod session;
 pub mod symbols_fonts;
@@ -21,6 +22,7 @@ pub use english::{is_english_exact, lookup_english_exact, lookup_english_prefix,
 pub use game_profile::{GameProfile, GameProfileRegistry};
 pub use habits::{HabitError, HabitLoadReport, HabitStore, LastCommit, LearnedWord};
 pub use lexicon::{Lexicon, LexiconMatch};
+pub use quick_tools::{current_local_time, date_time_candidates, decode_calculator, eval_calculator, LocalDateTime};
 pub use scheme::PinyinScheme;
 pub use session::{is_url_or_email, InputSession, DEFAULT_PAGE_SIZE};
 pub use symbols_fonts::{decode_slash_command, transform_special_font, SpecialFontStyle};
@@ -44,6 +46,7 @@ pub struct EngineConfig {
     pub chinese_punctuation: bool,
     pub special_font: SpecialFontStyle,
     pub max_candidates: usize,
+    pub auto_cn_en_space: bool,
 }
 
 impl Default for EngineConfig {
@@ -56,6 +59,7 @@ impl Default for EngineConfig {
             chinese_punctuation: true,
             special_font: SpecialFontStyle::Normal,
             max_candidates: 7,
+            auto_cn_en_space: false,
         }
     }
 }
@@ -174,13 +178,15 @@ impl Engine {
     }
 
     pub fn new_session(&self, initial_mode: daimon_ipc::protocol::InputMode) -> InputSession {
-        InputSession::with_engine(
+        let mut session = InputSession::with_engine(
             self.lexicon(),
             Arc::clone(&self.dict),
             Arc::clone(&self.habits),
             self.decoder_config(),
             initial_mode,
-        )
+        );
+        session.set_auto_cn_en_space(self.config().auto_cn_en_space);
+        session
     }
 
     /// Decodes a preedit string into full `DecodeResult` (candidates + formatted preedit).
